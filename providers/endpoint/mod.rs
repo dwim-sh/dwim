@@ -13,7 +13,16 @@ use crate::{
     },
 };
 
-pub const HOST: Host = Host {
+/// The user's server, which dwim reads the calls of a reply for.
+pub static HOST: Host = SERVER;
+
+/// The user's server, where it reads the calls of a reply itself.
+pub static PARSING: Host = Host {
+    ask: ask_parsing,
+    ..SERVER
+};
+
+const SERVER: Host = Host {
     kind: Kind::Endpoint,
     name: "Endpoint",
     url: "",
@@ -22,6 +31,10 @@ pub const HOST: Host = Host {
     key: "",
     refused: "/login takes a key the server takes",
 };
+
+const THOUGHT_IN_TEXT: &str = "reads the tool calls of a reply but sends its thought in the \
+     text, and may make a call the model only thought of: start it with a --reasoning-parser for the model, \
+     such as qwen3 for Qwen3.8";
 
 /// Where the user's server is, and the model's name there if it serves several.
 #[derive(Clone, Debug, PartialEq)]
@@ -39,7 +52,7 @@ impl Address {
 const ASKING: Duration = Duration::from_secs(5);
 
 /// What the server says it serves.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Served {
     pub base: String,
     pub answered: bool,
@@ -48,6 +61,10 @@ pub struct Served {
     /// Which of dwim's models that is, if any.
     pub model: Option<Model>,
     pub context: Option<usize>,
+    /// How the server is asked.
+    pub host: &'static Host,
+    /// What the user is warned of.
+    pub warning: Option<&'static str>,
 }
 
 pub fn nowhere() -> String {
@@ -78,7 +95,7 @@ pub fn open(
         .clone()
         .unwrap_or_else(|| model.name().to_string());
     let url = format!("{}/chat/completions", served.base);
-    Hosted::new(&HOST, key, model, effort, context, temperature)
+    Hosted::new(served.host, key, model, effort, context, temperature)
         .at(url, name)
         .tagged()
 }
@@ -117,6 +134,8 @@ fn ask_server(base: String, named: Option<String>, key: &str) -> Served {
             name,
             model,
             context: None,
+            host: &HOST,
+            warning: None,
         };
     };
     let (name, listed) = listed(&listing, named);
@@ -127,13 +146,71 @@ fn ask_server(base: String, named: Option<String>, key: &str) -> Served {
             props["default_generation_settings"]["n_ctx"].as_u64()
         })
         .map(|tokens| tokens as usize);
+    let answer = name
+        .as_deref()
+        .and_then(|name| reading_calls(&agent, &base, name, key));
     Served {
         model: name.as_deref().and_then(recognize),
         base,
         answered: true,
         name,
         context,
+        host: answer.as_ref().map_or(&HOST, |_| &PARSING),
+        warning: answer
+            .filter(|events| !thought_apart(events))
+            .map(|_| THOUGHT_IN_TEXT),
     }
+}
+
+/// The server's answer to a short request that leaves the calls to it, if
+/// it takes one.
+fn reading_calls(agent: &Agent, base: &str, name: &str, key: &str) -> Option<String> {
+    let mut body = json!({
+        "model": name,
+        "messages": [{ "role": "user", "content": "Hi." }],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "noop",
+                "description": "Does nothing.",
+                "parameters": { "type": "object", "properties": {} },
+            },
+        }],
+        "stream": true,
+        "max_tokens": PROBE_TOKENS,
+    });
+    let model = recognize(name).unwrap_or_default();
+    (PARSING.ask)(&mut body, &model.sampling(), Some(Effort::Low));
+    let mut request = agent.post(format!("{base}/chat/completions"));
+    if !key.is_empty() {
+        request = request.header("Authorization", format!("Bearer {key}"));
+    }
+    request
+        .header("Content-Type", "application/json")
+        .send(body.to_string())
+        .ok()?
+        .into_body()
+        .read_to_string()
+        .ok()
+}
+
+/// Enough tokens for a thought to begin.
+const PROBE_TOKENS: usize = 8;
+
+/// Whether a streamed reply sends its thought apart from the text.
+fn thought_apart(events: &str) -> bool {
+    events
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .filter_map(|data| serde_json::from_str::<Value>(data.trim()).ok())
+        .any(|event| {
+            let delta = &event["choices"][0]["delta"];
+            ["reasoning", "reasoning_content"].iter().any(|field| {
+                delta[field]
+                    .as_str()
+                    .is_some_and(|thought| !thought.is_empty())
+            })
+        })
 }
 
 /// The model named, or else the only one listed, and its entry.
@@ -165,6 +242,14 @@ fn letters(text: &str) -> String {
         .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_lowercase())
         .collect()
+}
+
+/// Asks as [`ask`] does, and leaves the calls to the server.
+fn ask_parsing(body: &mut Value, sampling: &Sampling, effort: Option<Effort>) {
+    ask(body, sampling, effort);
+    if body.get("tools").is_some() {
+        body["tool_choice"] = json!("auto");
+    }
 }
 
 fn ask(body: &mut Value, sampling: &Sampling, effort: Option<Effort>) {
@@ -199,13 +284,19 @@ fn ask(body: &mut Value, sampling: &Sampling, effort: Option<Effort>) {
 
 #[cfg(test)]
 mod tests {
-    use std::{env, ops::ControlFlow};
+    use std::{
+        env,
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        ops::ControlFlow,
+        ptr, thread,
+    };
 
     use super::*;
     use crate::{
         harness,
-        model::{Chat, Chunk, Generation, Turn},
-        providers::Provider,
+        model::{Chat, Chunk, Generation, Session, Turn},
+        providers::{Conversation, Provider},
         tools::ToolCall,
     };
 
@@ -279,6 +370,105 @@ mod tests {
         assert_eq!(body["messages"][0].get("reasoning_content"), None);
     }
 
+    #[test]
+    fn a_server_reads_the_calls_if_it_can_and_the_user_is_warned_if_it_sends_the_thought_in_the_text()
+     {
+        let apart = json!({ "reasoning_content": "The" });
+        let in_text = json!({ "content": "The" });
+        for (server, host, warning) in [
+            (Server::Parsing(apart.clone()), &PARSING, None),
+            (Server::Parsing(in_text), &PARSING, Some(THOUGHT_IN_TEXT)),
+            (Server::NotParsing(apart), &HOST, None),
+        ] {
+            let served = served(&Address {
+                url: server.clone().start(),
+                model: None,
+            });
+            assert!(served.answered, "{served:?}");
+            assert!(ptr::eq(served.host, host), "{server:?}: {served:?}");
+            assert_eq!(served.warning, warning, "{server:?}");
+        }
+    }
+
+    /// A server that lists one model and streams `delta` for a reply.
+    #[derive(Clone, Debug)]
+    enum Server {
+        /// Takes `"auto"`.
+        Parsing(Value),
+        /// Refuses `"auto"`.
+        NotParsing(Value),
+    }
+
+    impl Server {
+        /// Starts the server, and returns its address.
+        fn start(self) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let mut reader = BufReader::new(stream.unwrap());
+                    let (first, asked) = request(&mut reader);
+                    let answer = self.answer(&first, &asked);
+                    let _ = reader.get_mut().write_all(answer.as_bytes());
+                }
+            });
+            url
+        }
+
+        /// The answer to a request whose first line is `first`.
+        fn answer(&self, first: &str, asked: &Value) -> String {
+            let (Server::Parsing(delta) | Server::NotParsing(delta)) = self;
+            let parsing = asked["tool_choice"] == "auto";
+            let (status, kind, body) = match self {
+                _ if first.starts_with("GET /v1/models") => (
+                    "200 OK",
+                    "application/json",
+                    json!({ "data": [{ "id": "Qwen/Qwen3.8-27B", "max_model_len": 32768 }] })
+                        .to_string(),
+                ),
+                Server::NotParsing(_) if parsing => (
+                    "400 Bad Request",
+                    "application/json",
+                    json!({ "error": { "message": "\"auto\" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set" } })
+                        .to_string(),
+                ),
+                _ => (
+                    "200 OK",
+                    "text/event-stream",
+                    format!(
+                        "data: {}\n\ndata: [DONE]\n\n",
+                        json!({ "choices": [{ "delta": delta }] })
+                    ),
+                ),
+            };
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        }
+    }
+
+    /// The first line of a request, and its body.
+    fn request(reader: &mut BufReader<std::net::TcpStream>) -> (String, Value) {
+        let mut first = String::new();
+        reader.read_line(&mut first).unwrap();
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let line = line.trim().to_ascii_lowercase();
+            if let Some(value) = line.strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+            if line.is_empty() {
+                break;
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        (first, serde_json::from_slice(&body).unwrap_or_default())
+    }
+
     const TEST_SERVER: &str = "DWIM_TEST_ENDPOINT";
 
     /// The model at the server in `DWIM_TEST_ENDPOINT`, run as `DWIM_TEST_MODEL` or Qwen3.8-27B.
@@ -326,22 +516,42 @@ mod tests {
 
     #[test]
     #[ignore = "needs a server at DWIM_TEST_ENDPOINT"]
-    fn real_endpoint_calls_a_tool_the_system_prompt_declares() {
-        let Some((mut provider, model)) = real_endpoint() else {
+    fn real_endpoint_calls_a_tool_and_uses_its_result() {
+        let Some((provider, model)) = real_endpoint() else {
             return;
         };
-        let chat = chat(
-            model,
-            "Count the lines of Cargo.toml with `wc -l Cargo.toml`, using the bash tool.",
-        );
-        let completion = provider
-            .reply(&chat, &Generation::default(), |_| ControlFlow::Continue(()))
+        let system = harness::system_prompt(&env::current_dir().unwrap(), model, None);
+        let mut session = Conversation::new(provider);
+        session.start(&system, |_, _| {}).unwrap();
+        let reply = session
+            .send(
+                "Use the bash tool to run `wc -l Cargo.toml`, then report the line count from its output.",
+                |_| ControlFlow::Continue(()),
+            )
             .unwrap();
 
-        assert_eq!(completion.reply.calls.len(), 1, "{completion:?}");
-        let call = ToolCall::parse(&completion.reply.calls[0]).unwrap();
+        assert_eq!(reply.calls.len(), 1, "{reply:?}");
+        let call = ToolCall::parse(&reply.calls[0]).unwrap();
         assert_eq!(call.name, "bash");
-        assert!(call.arguments.to_string().contains("wc -l"), "{call:?}");
+        assert!(
+            call.arguments["command"]
+                .as_str()
+                .is_some_and(|command| command.contains("wc -l Cargo.toml")),
+            "{call:?}"
+        );
+
+        // Supply a result the model cannot infer from the request.
+        let mut text = String::new();
+        let reply = session
+            .respond(&["137 Cargo.toml".to_string()], |chunk| {
+                if let Chunk::Text(piece) = chunk {
+                    text.push_str(piece);
+                }
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert!(reply.calls.is_empty(), "{reply:?}");
+        assert!(text.contains("137"), "{text:?}");
     }
 
     #[test]

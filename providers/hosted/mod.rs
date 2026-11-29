@@ -53,6 +53,7 @@ use stream::{Failure, Outcome, Thinking, Usage};
 
 /// Who a model is hosted by: where it is asked, and what is asked there
 /// in the host's own way.
+#[derive(Debug)]
 pub struct Host {
     /// Which provider of a session's model this is.
     pub kind: Kind,
@@ -696,7 +697,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::providers::openrouter;
+    use crate::providers::{endpoint, openrouter};
 
     /// A reply as a provider streams it: an event for each delta, and
     /// then what it used.
@@ -720,6 +721,20 @@ mod tests {
     }
 
     fn provider_at(model: Model, replies: Vec<String>) -> (Hosted, thread::JoinHandle<Vec<Value>>) {
+        let (url, serving) = server(replies);
+        let mut provider = Hosted::new(
+            &openrouter::HOST,
+            "key".to_string(),
+            model,
+            Effort::Xhigh,
+            None,
+            None,
+        );
+        provider.url = url;
+        (provider, serving)
+    }
+
+    fn server(replies: Vec<String>) -> (String, thread::JoinHandle<Vec<Value>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let serving = thread::spawn(move || {
@@ -750,16 +765,7 @@ mod tests {
             }
             asked
         });
-        let mut provider = Hosted::new(
-            &openrouter::HOST,
-            "key".to_string(),
-            model,
-            Effort::Xhigh,
-            None,
-            None,
-        );
-        provider.url = url;
-        (provider, serving)
+        (url, serving)
     }
 
     #[test]
@@ -1041,6 +1047,39 @@ mod tests {
 
     /// A system prompt that declares a tool as the harness does.
     const SYSTEM: &str = "# Tools\n\nYou have access to the following functions:\n\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\", \"description\": \"Run.\", \"parameters\": {\"type\": \"object\", \"properties\": {}, \"required\": []}}}\n</tools>\n\nIf you choose to call a function ONLY reply in the following format:\n\n<tool_call>\n</tool_call>\n\n<IMPORTANT>\nReminder\n</IMPORTANT>\n\nBe brief.";
+
+    #[test]
+    fn the_users_server_can_choose_a_tool_for_a_reply() {
+        let (url, serving) = server(vec![events(&[json!({
+            "tool_calls": [{ "index": 0, "function": { "name": "bash", "arguments": "{}" } }]
+        })])]);
+        let model = Model::Qwen27b;
+        let mut provider = Hosted::new(
+            &endpoint::PARSING,
+            String::new(),
+            model,
+            Effort::Low,
+            None,
+            None,
+        )
+        .at(url, model.name().to_string())
+        .tagged();
+        let chat = Chat {
+            system: SYSTEM.to_string(),
+            turns: vec![Turn::User("Call bash.".to_string())],
+        };
+        let completion = provider
+            .reply(&chat, &Generation::default(), |_| ControlFlow::Continue(()))
+            .unwrap();
+        let asked = serving.join().unwrap();
+        assert_eq!(asked[0]["tools"][0]["function"]["name"], "bash");
+        let choice = &asked[0]["tool_choice"];
+        assert!(choice.is_null() || choice == "auto", "{choice}");
+        let [call] = completion.reply.calls.as_slice() else {
+            panic!("expected one tool call: {completion:?}");
+        };
+        assert_eq!(ToolCall::parse(call).unwrap().name, "bash");
+    }
 
     #[test]
     fn the_tools_are_declared_to_the_provider_and_not_twice() {

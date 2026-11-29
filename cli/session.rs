@@ -320,7 +320,10 @@ pub fn follow_server(
         return None;
     }
     let served = endpoint::served(&server_address()?);
-    let note = follow(settings, &served, model_given, effort_given);
+    let mut note = follow(settings, &served, model_given, effort_given);
+    if let Some(warning) = served.warning {
+        note.push_str(&format!("\nwarning: {} {warning}", served.base));
+    }
     settings.served = Some(served);
     Some(note)
 }
@@ -536,6 +539,10 @@ pub fn accounting(stats: &harness::Stats, loading: Duration, total: Duration) ->
 
 #[cfg(test)]
 mod tests {
+    use std::ops::ControlFlow;
+
+    use dwim::harness::Event;
+
     use super::*;
 
     #[test]
@@ -546,20 +553,10 @@ mod tests {
             name: Some("Qwen/Qwen3.8-27B".to_string()),
             model: Some(Model::Qwen27b),
             context: Some(32_768),
+            host: &endpoint::HOST,
+            warning: None,
         };
-        let mut settings = Settings {
-            model: Model::InklingMini,
-            provider: Some(Kind::Endpoint),
-            device: Device::Cpu,
-            context: None,
-            sessions: None,
-            thinking_budget: None,
-            effort: Model::InklingMini.default_effort(),
-            temperature: None,
-            speculate: 0,
-            shell: None,
-            served: None,
-        };
+        let mut settings = endpoint_settings(Model::InklingMini);
         follow(&mut settings, &served, false, false);
         let hosted = endpoint::open(
             &served,
@@ -573,5 +570,94 @@ mod tests {
         assert_eq!(settings.effort, Model::Qwen27b.default_effort());
         assert_eq!(hosted.model(), "Qwen/Qwen3.8-27B");
         assert_eq!(dwim::providers::Provider::capacity(&hosted), 32_768);
+    }
+
+    #[test]
+    #[ignore = "needs servers at DWIM_TEST_ENDPOINT and DWIM_TEST_SECOND_ENDPOINT"]
+    fn real_endpoints_switch_without_losing_the_conversation() {
+        let (Ok(first), Ok(second)) = (
+            env::var("DWIM_TEST_ENDPOINT"),
+            env::var("DWIM_TEST_SECOND_ENDPOINT"),
+        ) else {
+            eprintln!("skipped: set DWIM_TEST_ENDPOINT and DWIM_TEST_SECOND_ENDPOINT");
+            return;
+        };
+        let settings_at = |url| {
+            let served = endpoint::served(&endpoint::Address { url, model: None });
+            assert!(served.answered, "{} did not answer /models", served.base);
+            let mut settings = endpoint_settings(Model::Qwen27b);
+            follow(&mut settings, &served, false, false);
+            settings.temperature = Some(0.0);
+            settings.served = Some(served);
+            settings
+        };
+        let first = settings_at(first);
+        let second = settings_at(second);
+        assert_ne!(
+            first.served.as_ref().unwrap().base,
+            second.served.as_ref().unwrap().base,
+            "use two distinct endpoints"
+        );
+
+        let mut ready = load(&first, Transcript::none(), |_| {}).unwrap();
+        let harness = &mut ready.harness;
+        let ask = |harness: &mut Harness<Session>, prompt| {
+            let mut text = String::new();
+            harness
+                .send(prompt, |event| {
+                    match event {
+                        Event::Text(piece) => text.push_str(&piece),
+                        Event::Call { name, .. } => panic!("unexpected tool call: {name}"),
+                        _ => {}
+                    }
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+            text
+        };
+        ask(
+            harness,
+            "Remember the label spruce-417 for my next question. Reply with OK.",
+        );
+        for (settings, prompt, label) in [
+            (
+                &second,
+                "What label did I ask you to remember? Also remember the new label amber-826 for my next question.",
+                "spruce-417",
+            ),
+            (
+                &first,
+                "What new label did I ask you to remember?",
+                "amber-826",
+            ),
+        ] {
+            switch(settings, harness, |_| {}).unwrap();
+            let Any::Hosted(hosted) = harness.session().provider() else {
+                panic!("the session did not switch to a hosted model");
+            };
+            let served = settings.served.as_ref().unwrap();
+            assert_eq!(
+                hosted.model(),
+                served.name.as_deref().unwrap_or(settings.model.name())
+            );
+            let text = ask(harness, prompt);
+            assert!(text.contains(label), "{text:?}");
+        }
+    }
+
+    fn endpoint_settings(model: Model) -> Settings {
+        Settings {
+            model,
+            provider: Some(Kind::Endpoint),
+            device: Device::Cpu,
+            context: None,
+            sessions: None,
+            thinking_budget: None,
+            effort: model.default_effort(),
+            temperature: None,
+            speculate: 0,
+            shell: None,
+            served: None,
+        }
     }
 }

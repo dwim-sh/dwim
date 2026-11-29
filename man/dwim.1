@@ -130,6 +130,20 @@ server is asked which model it serves, which runs unless
 names another, and how much room it has, which
 .B \-\-context
 cannot exceed.
+It is also asked whether it reads the tool calls of a reply itself, as
+vLLM does when started with
+.BR \-\-enable\-auto\-tool\-choice ,
+a
+.B \-\-tool\-call\-parser
+for the model, such as
+.B qwen3_coder
+for Qwen3.8, and a
+.BR \-\-reasoning\-parser ,
+such as
+.BR qwen3 ;
+otherwise dwim reads them.
+A vLLM server given a tool call parser without a reasoning parser may
+make a call the model only thought of, and dwim warns of it.
 .TP
 .BI \-\-sessions " n"
 Most sessions the server has room for at once (default: 2). The weights

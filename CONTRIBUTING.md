@@ -84,6 +84,22 @@ cargo fmt --check
 CI runs these with the toolchain `rust-toolchain.toml` pins, which `rustup`
 picks up here too.
 
+Run the live endpoint tests against each server. They cover streamed answers,
+tool calls and their results, and reasoning:
+
+```sh
+DWIM_TEST_ENDPOINT=http://localhost:8000/v1 cargo test real_endpoint_ -- --ignored --nocapture --test-threads=1
+```
+
+With both servers running, check that a session can switch between them and
+back while keeping its conversation:
+
+```sh
+DWIM_TEST_ENDPOINT=http://localhost:8000/v1 \
+  DWIM_TEST_SECOND_ENDPOINT=http://localhost:8080/v1 \
+  cargo test real_endpoints_switch -- --ignored --nocapture
+```
+
 `make check` runs them all, then checks the Lean specs in `specs/`, their
 examples and their proofs, and runs `difftest compaction`, which checks
 compaction's code against its spec on generated conversations: where
