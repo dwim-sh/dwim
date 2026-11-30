@@ -32,17 +32,17 @@ pub mod protocol;
 
 use std::{
     cell::RefCell,
-    collections::{HashMap, hash_map::Entry},
+    collections::HashMap,
     env,
     error::Error,
     fs,
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Lines, Write},
     ops::ControlFlow,
     path::{Path, PathBuf},
     process,
     rc::Rc,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
@@ -120,8 +120,26 @@ impl Peer {
     }
 }
 
+/// A connection, as the thread that reads it has it: its number, the
+/// requests yet to be read from it, and where they are answered.
+struct Reader {
+    id: usize,
+    lines: Lines<BufReader<Stream>>,
+    peer: Peer,
+    inner: Arc<Inner>,
+    inbox: Sender<(usize, Message)>,
+}
+
 /// What a connection's reader sends the model's thread.
 enum Message {
+    /// The client asked for a session. The connection comes with it: the
+    /// model's thread answers, and has it read on from there.
+    Open {
+        connection: Reader,
+        temperature: Option<f32>,
+        speculate: usize,
+    },
+    /// A request of the connection's session.
     Request(Request),
     /// The connection is gone.
     Closed,
@@ -133,8 +151,6 @@ struct Inner {
     hello: Hello,
     build: String,
     peers: Mutex<HashMap<usize, Peer>>,
-    /// The chat format, once the model is loaded, for measuring turns.
-    format: OnceLock<Arc<dyn Format>>,
     /// How many sessions are open.
     sessions: AtomicUsize,
     /// Whose request the model is on, if any.
@@ -187,7 +203,6 @@ impl Server {
             hello,
             build: build(),
             peers: Mutex::new(HashMap::new()),
-            format: OnceLock::new(),
             sessions: AtomicUsize::new(0),
             serving: Mutex::new(None),
             retiring: AtomicBool::new(false),
@@ -252,9 +267,6 @@ impl Server {
         sampler: impl Fn(Option<f32>) -> Sampler,
     ) -> Result<(), Box<dyn Error>> {
         let inner = &self.inner;
-        if inner.format.set(format.clone()).is_err() {
-            return Err("the server has run already".into());
-        }
         let mut free = vec![0];
         for _ in 1..size.sessions {
             free.push(model.add_sequence()?);
@@ -278,6 +290,54 @@ impl Server {
             };
             let request = match message {
                 Message::Request(request) => request,
+                Message::Open {
+                    connection,
+                    temperature,
+                    speculate,
+                } => {
+                    *inner.serving.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
+                    let session = Shared::take(&pool).and_then(|shared| {
+                        Local::new(shared, format.clone(), sampler(temperature))
+                    });
+                    *inner.serving.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    let mut session = match session {
+                        Ok(session) => session,
+                        Err(e) => {
+                            // The connection is as it was: without a
+                            // session, and free to ask for one again.
+                            let _ = connection.peer.write(&Response::Error {
+                                message: e.to_string(),
+                            });
+                            connection.read();
+                            continue;
+                        }
+                    };
+                    session.set_drafts(speculate);
+                    let opened = Response::Opened(Opened {
+                        device: device.clone(),
+                        size,
+                        capacity: session.capacity(),
+                        sampling: session.sampling(),
+                    });
+                    // Nothing read the connection while it waited, so a
+                    // client that left meanwhile is found out here, and
+                    // its sequence goes back for the next to take.
+                    if connection.peer.write(&opened).is_err() {
+                        connection.close();
+                        continue;
+                    }
+                    eprintln!("session {id} opened on sequence {}", shared_id(&session));
+                    sessions.insert(
+                        id,
+                        Served {
+                            session,
+                            read: None,
+                        },
+                    );
+                    inner.sessions.store(sessions.len(), Ordering::Relaxed);
+                    connection.read_session(format.clone());
+                    continue;
+                }
                 Message::Closed => {
                     if sessions.remove(&id).is_some() {
                         eprintln!("session {id} closed");
@@ -290,56 +350,23 @@ impl Server {
                 continue;
             };
             *inner.serving.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
-            let response = match request {
-                Request::Open {
-                    temperature,
-                    speculate,
-                } => match sessions.entry(id) {
-                    Entry::Occupied(_) => {
-                        Err("a session is already open on this connection".into())
+            let response = match sessions.get_mut(&id) {
+                Some(served) => {
+                    let states = self.states.then_some(inner.hello.model.as_str());
+                    let response = serve(served, request, &peer, states);
+                    // A reply that failed part way may leave a batch
+                    // being verified: it is committed before another
+                    // session has the model. What the model has read
+                    // is then not known to be a conversation's, so the
+                    // next request is read from its start.
+                    served.session.settle();
+                    if response.is_err() {
+                        served.read = None;
                     }
-                    Entry::Vacant(entry) => Shared::take(&pool).and_then(|shared| {
-                        Local::new(shared, format.clone(), sampler(temperature)).map(
-                            |mut session| {
-                                session.set_drafts(speculate);
-                                let opened = Opened {
-                                    device: device.clone(),
-                                    size,
-                                    capacity: session.capacity(),
-                                    sampling: session.sampling(),
-                                };
-                                eprintln!(
-                                    "session {id} opened on sequence {}",
-                                    shared_id(&session)
-                                );
-                                entry.insert(Served {
-                                    session,
-                                    read: None,
-                                });
-                                Response::Opened(opened)
-                            },
-                        )
-                    }),
-                },
-                request => match sessions.get_mut(&id) {
-                    Some(served) => {
-                        let states = self.states.then_some(inner.hello.model.as_str());
-                        let response = serve(served, request, &peer, states);
-                        // A reply that failed part way may leave a batch
-                        // being verified: it is committed before another
-                        // session has the model. What the model has read
-                        // is then not known to be a conversation's, so the
-                        // next request is read from its start.
-                        served.session.settle();
-                        if response.is_err() {
-                            served.read = None;
-                        }
-                        response
-                    }
-                    None => Err("no session is open on this connection".into()),
-                },
+                    response
+                }
+                None => Err("no session is open on this connection".into()),
             };
-            inner.sessions.store(sessions.len(), Ordering::Relaxed);
             *inner.serving.lock().unwrap_or_else(|e| e.into_inner()) = None;
             let response = response.unwrap_or_else(|e: Box<dyn Error>| Response::Error {
                 message: e.to_string(),
@@ -361,20 +388,6 @@ impl Drop for Server {
     }
 }
 
-impl Inner {
-    fn peers(&self) -> std::sync::MutexGuard<'_, HashMap<usize, Peer>> {
-        self.peers.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Whether the model is on another connection's request.
-    fn busy_for(&self, id: usize) -> bool {
-        self.serving
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some_and(|serving| serving != id)
-    }
-}
-
 /// Takes connections as they come, and reads each on a thread of its own.
 fn accept(listener: &Listener, inner: &Arc<Inner>, inbox: &Sender<(usize, Message)>) {
     for (id, stream) in listener.incoming().enumerate() {
@@ -389,80 +402,174 @@ fn accept(listener: &Listener, inner: &Arc<Inner>, inbox: &Sender<(usize, Messag
             interrupted: Arc::new(AtomicBool::new(false)),
         };
         inner.peers().insert(id, peer.clone());
-        thread::spawn({
-            let inner = inner.clone();
-            let inbox = inbox.clone();
-            move || {
-                read(id, reading, &peer, &inner, &inbox);
-                inner.peers().remove(&id);
-                let _ = inbox.send((id, Message::Closed));
-            }
-        });
+        let connection = Reader {
+            id,
+            lines: BufReader::new(reading).lines(),
+            peer,
+            inner: inner.clone(),
+            inbox: inbox.clone(),
+        };
+        connection.read();
     }
 }
 
-/// Reads a connection's requests until it closes: answers the ones that
-/// need no model, and passes the rest to the model's thread, telling the
-/// client when they must wait for another session's.
-fn read(id: usize, stream: Stream, peer: &Peer, inner: &Inner, inbox: &Sender<(usize, Message)>) {
-    for line in BufReader::new(stream).lines() {
-        let Ok(line) = line else {
-            break;
-        };
-        let request: Request = match serde_json::from_str(&line) {
-            Ok(request) => request,
-            Err(e) => {
-                let _ = peer.write(&Response::Error {
-                    message: format!("malformed request: {e}"),
-                });
-                continue;
-            }
-        };
-        let response = match request {
-            Request::Hello { .. } => Response::Welcome(Welcome {
-                build: inner.build.clone(),
-                pid: process::id(),
-                model: inner.hello.model.clone(),
-                device: inner.hello.device.clone(),
-                context: inner.hello.context,
-                room: inner.hello.room,
-                sessions: inner.sessions.load(Ordering::Relaxed),
-            }),
-            Request::Retire => {
-                inner.retiring.store(true, Ordering::Relaxed);
-                let _ = fs::remove_file(&inner.path);
-                Response::Retired {
-                    sessions: inner.sessions.load(Ordering::Relaxed),
-                }
-            }
-            Request::Measure { turn } => match inner.format.get() {
-                Some(format) => count(format.measure(&turn)),
-                None => not_loaded(),
-            },
-            Request::AnswerTokens { message, limit } => match inner.format.get() {
-                Some(format) => count(format.answer_tokens(&message, limit)),
-                None => not_loaded(),
-            },
-            Request::Interrupt => {
-                peer.interrupted.store(true, Ordering::Relaxed);
-                continue;
-            }
-            request => {
-                if matches!(request, Request::Reply { .. } | Request::Answer { .. }) {
-                    peer.interrupted.store(false, Ordering::Relaxed);
-                }
-                if inner.busy_for(id) {
-                    let _ = peer.write(&Response::Status(Status::Busy));
-                }
-                if inbox.send((id, Message::Request(request))).is_err() {
+impl Reader {
+    /// Reads the connection, which has no session, on a thread of its own:
+    /// says who the server is, and has it go, when asked to. When the
+    /// client asks for a session the reading ends, and the connection goes
+    /// to the model's thread, which opens the session.
+    fn read(mut self) {
+        thread::spawn(move || {
+            while let Some(request) = self.next() {
+                let response = match request {
+                    Request::Hello { .. } => self.inner.welcome(),
+                    Request::Retire => self.inner.retire(),
+                    Request::Open {
+                        temperature,
+                        speculate,
+                    } => {
+                        self.wait();
+                        let (id, inbox) = (self.id, self.inbox.clone());
+                        // A server that is exiting opens no session, and
+                        // the connection ends with it.
+                        let _ = inbox.send((
+                            id,
+                            Message::Open {
+                                connection: self,
+                                temperature,
+                                speculate,
+                            },
+                        ));
+                        return;
+                    }
+                    Request::Interrupt => continue,
+                    Request::Read { .. }
+                    | Request::Measure { .. }
+                    | Request::AnswerTokens { .. }
+                    | Request::Reply { .. }
+                    | Request::Answer { .. } => Response::Error {
+                        message: "no session is open on this connection".to_string(),
+                    },
+                };
+                if self.peer.write(&response).is_err() {
                     break;
                 }
-                continue;
             }
-        };
-        if peer.write(&response).is_err() {
-            break;
+            self.close();
+        });
+    }
+
+    /// Reads the connection, which has a session, on a thread of its own,
+    /// until it closes: answers the requests that need no model, measuring
+    /// in `format`, and passes the rest to the model's thread.
+    fn read_session(mut self, format: Arc<dyn Format>) {
+        thread::spawn(move || {
+            while let Some(request) = self.next() {
+                let response = match request {
+                    Request::Hello { .. } => self.inner.welcome(),
+                    Request::Retire => self.inner.retire(),
+                    Request::Open { .. } => Response::Error {
+                        message: "a session is already open on this connection".to_string(),
+                    },
+                    Request::Measure { turn } => count(format.measure(&turn)),
+                    Request::AnswerTokens { message, limit } => {
+                        count(format.answer_tokens(&message, limit))
+                    }
+                    Request::Interrupt => {
+                        self.peer.interrupted.store(true, Ordering::Relaxed);
+                        continue;
+                    }
+                    request @ (Request::Read { .. }
+                    | Request::Reply { .. }
+                    | Request::Answer { .. }) => {
+                        if !matches!(request, Request::Read { .. }) {
+                            self.peer.interrupted.store(false, Ordering::Relaxed);
+                        }
+                        self.wait();
+                        if self
+                            .inbox
+                            .send((self.id, Message::Request(request)))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                if self.peer.write(&response).is_err() {
+                    break;
+                }
+            }
+            self.close();
+        });
+    }
+
+    /// The next request the client makes, or nothing once it is gone. A
+    /// line that is not a request is answered with an error.
+    fn next(&mut self) -> Option<Request> {
+        loop {
+            let line = self.lines.next()?.ok()?;
+            match serde_json::from_str(&line) {
+                Ok(request) => return Some(request),
+                Err(e) => {
+                    let _ = self.peer.write(&Response::Error {
+                        message: format!("malformed request: {e}"),
+                    });
+                }
+            }
         }
+    }
+
+    /// Tells the client that what it asked waits for another session's
+    /// request, if the model is on one.
+    fn wait(&self) {
+        if self.inner.busy_for(self.id) {
+            let _ = self.peer.write(&Response::Status(Status::Busy));
+        }
+    }
+
+    /// Forgets the connection, which is gone, and tells the model's
+    /// thread, which ends its session if it has one.
+    fn close(self) {
+        self.inner.peers().remove(&self.id);
+        let _ = self.inbox.send((self.id, Message::Closed));
+    }
+}
+
+impl Inner {
+    /// Who the server is.
+    fn welcome(&self) -> Response {
+        Response::Welcome(Welcome {
+            build: self.build.clone(),
+            pid: process::id(),
+            model: self.hello.model.clone(),
+            device: self.hello.device.clone(),
+            context: self.hello.context,
+            room: self.hello.room,
+            sessions: self.sessions.load(Ordering::Relaxed),
+        })
+    }
+
+    /// Has the server go: gives up its socket, and says how many sessions
+    /// it exits after.
+    fn retire(&self) -> Response {
+        self.retiring.store(true, Ordering::Relaxed);
+        let _ = fs::remove_file(&self.path);
+        Response::Retired {
+            sessions: self.sessions.load(Ordering::Relaxed),
+        }
+    }
+
+    fn peers(&self) -> std::sync::MutexGuard<'_, HashMap<usize, Peer>> {
+        self.peers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether the model is on another connection's request.
+    fn busy_for(&self, id: usize) -> bool {
+        self.serving
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|serving| serving != id)
     }
 }
 
@@ -472,12 +579,6 @@ fn count(result: crate::inference::Result<usize>) -> Response {
         Err(e) => Response::Error {
             message: e.to_string(),
         },
-    }
-}
-
-fn not_loaded() -> Response {
-    Response::Error {
-        message: "the model is not loaded yet".to_string(),
     }
 }
 
@@ -1094,5 +1195,57 @@ mod tests {
         handle.join().unwrap();
         assert!(started.elapsed() >= Duration::from_millis(200));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_client_gone_before_its_session_opens_takes_no_room() {
+        let path = env::temp_dir().join(format!("dwim-test-gone-{}.sock", process::id()));
+        let hello = Hello {
+            model: "tiny".to_string(),
+            device: "cpu".to_string(),
+            context: None,
+            room: 1,
+        };
+        let mut server = Server::bind(&path, hello).unwrap();
+        server.set_idle(Duration::from_millis(200));
+        // A client asks for a session while the model loads, and is gone
+        // before it has loaded.
+        let mut gone = Stream::connect(&path).unwrap();
+        let mut open = serde_json::to_vec(&Request::Open {
+            temperature: None,
+            speculate: 0,
+        })
+        .unwrap();
+        open.push(b'\n');
+        gone.write_all(&open).unwrap();
+        drop(gone);
+        // The server takes requests in the order its threads pass them on:
+        // the one that is gone is ahead once the server has heard of it.
+        thread::sleep(Duration::from_millis(50));
+        let handle = thread::spawn(move || {
+            let tokenizer = Tokenizer::tiny();
+            let model = Scripted::new(&tokenizer, &[], 1 << 12);
+            server
+                .run(
+                    Box::new(model),
+                    Arc::new(ChatMl::new(tokenizer).unwrap()),
+                    "cpu".to_string(),
+                    Size {
+                        sessions: 1,
+                        context: 1 << 12,
+                        model: 0,
+                        conversation: 0,
+                    },
+                    |_| Sampler::new(0.0, 1, 1.0, 0.0, 1),
+                )
+                .unwrap();
+        });
+        // The one sequence there is goes to the client that is there.
+        let session = Connection::connect(&path)
+            .unwrap()
+            .open(None, 0, |_| {})
+            .unwrap();
+        drop(session);
+        handle.join().unwrap();
     }
 }

@@ -26,7 +26,8 @@ pub enum Request {
     /// Opens the connection's session: a conversation with the model,
     /// sampled at `temperature`, or as the model's file recommends, with
     /// `speculate` tokens drafted after each token picked. Answered with
-    /// [`Response::Opened`].
+    /// [`Response::Opened`], once the model is loaded: nothing else the
+    /// connection asks is read until then.
     Open {
         temperature: Option<f32>,
         speculate: usize,
