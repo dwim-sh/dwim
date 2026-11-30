@@ -58,6 +58,11 @@ ahead of time.
   machine and the cloud without losing the conversation.
 - **Or on your own server.** Give `/login` the address of a llama.cpp or
   vLLM server running Inkling 2 or Qwen3.8, and the session runs there.
+  A vLLM server started with `--enable-auto-tool-choice`, a
+  `--tool-call-parser` for the model (`qwen3_coder` for Qwen3.8) and a
+  `--reasoning-parser` (`qwen3`) reads the tool calls itself; otherwise
+  dwim does. Don't give it a tool call parser without a reasoning parser:
+  it may then make a call the model only thought of, and dwim warns of it.
 - **Doesn't ask before running commands.** Run it in a sandbox, such as a
   container or a virtual machine.
 
