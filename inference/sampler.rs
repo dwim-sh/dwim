@@ -89,15 +89,7 @@ impl Sampler {
             return (vec![(candidates[0].0, 1.0)], 1.0);
         }
 
-        let max = candidates[0].1;
-        let mut probs: Vec<f32> = candidates
-            .iter()
-            .map(|&(_, logit)| ((logit - max) / self.temperature).exp())
-            .collect();
-        let sum: f32 = probs.iter().sum();
-        for p in &mut probs {
-            *p /= sum;
-        }
+        let probs = self.softmax(&candidates);
 
         // Keep the most likely tokens up to a total probability of top_p,
         // and none less than min_p times as likely as the most likely: the
@@ -165,6 +157,22 @@ impl Sampler {
             candidates.truncate(k);
         }
         candidates
+    }
+
+    /// The probability of each of `ranked`, tokens with their logits, most
+    /// likely first, at the temperature, which is not zero. They sum to
+    /// one.
+    fn softmax(&self, ranked: &[(u32, f32)]) -> Vec<f32> {
+        let max = ranked[0].1;
+        let mut probs: Vec<f32> = ranked
+            .iter()
+            .map(|&(_, logit)| ((logit - max) / self.temperature).exp())
+            .collect();
+        let sum: f32 = probs.iter().sum();
+        for p in &mut probs {
+            *p /= sum;
+        }
+        probs
     }
 }
 
