@@ -213,65 +213,282 @@ impl Rng {
 
 #[cfg(test)]
 mod tests {
+    use proptest::{
+        collection::vec, prelude::*, sample::Index, test_runner::FileFailurePersistence,
+    };
+
     use super::*;
 
-    #[test]
-    fn picks_from_the_top_k_in_order() {
-        let mut logits = vec![0.0; 1000];
-        logits[7] = 5.0;
-        logits[300] = 4.0;
-        logits[999] = 3.0;
-        let mut greedy = Sampler::new(0.0, 20, 0.95, 0.0, 1);
-        assert_eq!(greedy.sample(&logits), 7);
-        // At a low temperature the top token is all but certain, and with
-        // top_p of nearly nothing it is the only one kept.
-        let mut sampler = Sampler::new(1.0, 3, 0.01, 0.0, 1);
-        for _ in 0..20 {
-            assert_eq!(sampler.sample(&logits), 7);
-        }
-        // With k of two, the third never comes up.
-        let mut sampler = Sampler::new(100.0, 2, 1.0, 0.0, 1);
-        let picks: std::collections::HashSet<u32> =
-            (0..200).map(|_| sampler.sample(&logits)).collect();
-        assert!(picks.contains(&7) && picks.contains(&300) && !picks.contains(&999));
-    }
+    proptest! {
+        #![proptest_config(config(256))]
 
-    #[test]
-    fn drops_tokens_far_less_likely_than_the_top() {
-        let mut logits = vec![0.0; 1000];
-        logits[7] = 5.0;
-        logits[300] = 4.0;
-        logits[999] = 0.0;
-        // The second is e^-1 as likely as the first, the rest e^-5: a min_p
-        // between keeps the first two and drops the rest, with top_p and
-        // top_k wide open.
-        let mut sampler = Sampler::new(1.0, 1000, 1.0, 0.1, 1);
-        let picks: std::collections::HashSet<u32> =
-            (0..200).map(|_| sampler.sample(&logits)).collect();
-        assert!(picks.contains(&7) && picks.contains(&300) && picks.len() == 2);
-        // A min_p of one keeps the most likely alone.
-        let mut sampler = Sampler::new(1.0, 1000, 1.0, 1.0, 1);
-        for _ in 0..20 {
-            assert_eq!(sampler.sample(&logits), 7);
-        }
-    }
+        /// The tokens a sampler picks among are the ones its settings
+        /// allow, as a slower sampler works them out: the first of all the
+        /// tokens ranked by logit, as many as the cuts keep, each with its
+        /// probability.
+        #[test]
+        fn picks_among_the_tokens_its_settings_allow(
+            logits in logits(30.0, 120),
+            sampling in sampling(),
+        ) {
+            let (candidates, total) = sampler(&sampling).candidates(&logits);
+            let ranking = ranking(&logits);
+            let probs = probabilities(&logits, &ranking, &sampling, SLACK);
 
-    #[test]
-    fn keeps_the_most_likely_whatever_the_cut() {
-        let mut logits = vec![0.0; 1000];
-        logits[7] = 5.0;
-        logits[300] = 4.0;
-        let samplers = [
-            Sampler::new(1.0, 20, 0.0, 0.0, 1),
-            Sampler::new(1.0, 20, -1.0, 0.0, 1),
-            Sampler::new(1.0, 20, 1.0, 2.0, 1),
-            Sampler::new(1.0, 0, 0.0, 0.0, 1),
-        ];
-        for mut sampler in samplers {
-            for _ in 0..20 {
-                assert_eq!(sampler.sample(&logits), 7);
+            let tokens: Vec<u32> = candidates.iter().map(|&(token, _)| token).collect();
+            prop_assert!(
+                ranking.starts_with(&tokens),
+                "picks among {tokens:?}, not the first of {ranking:?}"
+            );
+
+            // No more of them than cuts a little looser keep, and no fewer
+            // than cuts a little tighter do.
+            let most = allowed(&probs, &sampling, SLACK);
+            let tighter = probabilities(&logits, &ranking, &sampling, -SLACK);
+            let least = allowed(&tighter, &sampling, -SLACK);
+            prop_assert!(
+                (least..=most).contains(&tokens.len()),
+                "picks among {} tokens, not {least} to {most}",
+                tokens.len()
+            );
+
+            for (&(token, p), &expected) in candidates.iter().zip(&probs) {
+                prop_assert!(
+                    (p as f64 - expected).abs() <= 1e-5 + 1e-4 * expected,
+                    "token {token} has a probability of {p}, not {expected}"
+                );
             }
-            assert_eq!(sampler.verify(&logits, 7), (7, true));
+            let sum: f32 = candidates.iter().map(|&(_, p)| p).sum();
+            prop_assert!(
+                (total - sum).abs() <= 1e-6,
+                "the total is {total}, and the probabilities add up to {sum}"
+            );
+        }
+
+        /// What `sample` and `verify` return is one of the tokens the
+        /// sampler picks among, and `verify` says it is the draft when it
+        /// is.
+        #[test]
+        fn returns_a_token_it_picks_among(
+            logits in logits(30.0, 120),
+            sampling in sampling(),
+            draft in any::<Index>(),
+        ) {
+            let mut sampler = sampler(&sampling);
+            let (candidates, _) = sampler.candidates(&logits);
+            let picks_among = |token| candidates.iter().any(|&(candidate, _)| candidate == token);
+            let draft = draft.index(logits.len()) as u32;
+            for _ in 0..16 {
+                let token = sampler.sample(&logits);
+                prop_assert!(picks_among(token), "sample returned {token}");
+                let (token, accepted) = sampler.verify(&logits, draft);
+                prop_assert!(picks_among(token), "verify returned {token} for {draft}");
+                prop_assert_eq!(accepted, token == draft);
+            }
+        }
+
+        /// At a temperature of zero the most likely token is the only one
+        /// that comes out, the one with the lower id of two as likely.
+        #[test]
+        fn picks_the_most_likely_at_a_temperature_of_zero(
+            logits in logits(30.0, 120),
+            sampling in sampling(),
+            draft in any::<Index>(),
+        ) {
+            let mut sampler = sampler(&Sampling { temperature: 0.0, ..sampling });
+            let most_likely = ranking(&logits)[0];
+            let draft = draft.index(logits.len()) as u32;
+            prop_assert_eq!(sampler.sample(&logits), most_likely);
+            prop_assert_eq!(sampler.verify(&logits, draft), (most_likely, draft == most_likely));
+        }
+
+        /// Two samplers with the same settings and seed return the same
+        /// tokens.
+        #[test]
+        fn picks_the_same_tokens_from_the_same_seed(
+            logits in logits(30.0, 120),
+            sampling in sampling(),
+            draft in any::<Index>(),
+        ) {
+            let (mut one, mut other) = (sampler(&sampling), sampler(&sampling));
+            let draft = draft.index(logits.len()) as u32;
+            for _ in 0..16 {
+                prop_assert_eq!(one.sample(&logits), other.sample(&logits));
+                prop_assert_eq!(one.verify(&logits, draft), other.verify(&logits, draft));
+            }
         }
     }
+
+    proptest! {
+        #![proptest_config(config(32))]
+
+        /// Over many picks, `sample` returns each token as often as its
+        /// probability says.
+        #[test]
+        fn sample_returns_each_token_as_often_as_its_probability(
+            logits in logits(3.0, 12),
+            sampling in sampling(),
+        ) {
+            let mut sampler = sampler(&sampling);
+            let mut counts = vec![0; logits.len()];
+            for _ in 0..DRAWS {
+                counts[sampler.sample(&logits) as usize] += 1;
+            }
+            as_often_as_probable(&counts, &sampler.candidates(&logits))?;
+        }
+
+        /// Over many picks, `verify` returns each token as often as
+        /// `sample` does, whatever token is the draft: one the sampler
+        /// picks among or not.
+        #[test]
+        fn verify_returns_each_token_as_often_as_sample(
+            logits in logits(3.0, 12),
+            sampling in sampling(),
+            draft in any::<Index>(),
+        ) {
+            let mut sampler = sampler(&sampling);
+            let draft = draft.index(logits.len()) as u32;
+            let mut counts = vec![0; logits.len()];
+            for _ in 0..DRAWS {
+                counts[sampler.verify(&logits, draft).0 as usize] += 1;
+            }
+            as_often_as_probable(&counts, &sampler.candidates(&logits))?;
+        }
+    }
+
+    /// What proptest runs a test with: `cases` cases, and the seeds of the
+    /// ones that fail kept in a file in this repository, to run first the
+    /// next time. Where proptest would keep them itself is beside the
+    /// repository, since `lib.rs` is at its top.
+    fn config(cases: u32) -> ProptestConfig {
+        ProptestConfig {
+            cases,
+            failure_persistence: Some(Box::new(FileFailurePersistence::Direct(
+                "proptest-regressions/inference/sampler.txt",
+            ))),
+            ..ProptestConfig::default()
+        }
+    }
+
+    /// Logits for a vocabulary of up to `most` tokens, within `spread` of
+    /// zero, some of them whole numbers so that tokens tie. All are finite:
+    /// what a sampler does with a logit that is not a number is not
+    /// settled.
+    fn logits(spread: f32, most: usize) -> impl Strategy<Value = Vec<f32>> {
+        let whole = (-spread as i32..=spread as i32).prop_map(|logit| logit as f32);
+        vec(prop_oneof![-spread..spread, whole], 1..=most)
+    }
+
+    /// Settings a sampler may be given, in range and out of it: a `top_p`
+    /// below zero or above one, a `min_p` above one, a `top_k` of more
+    /// tokens than there are.
+    fn sampling() -> impl Strategy<Value = Sampling> {
+        (
+            prop_oneof![1 => Just(0.0f32), 5 => 0.01f32..10.0],
+            prop_oneof![1 => Just(0usize), 2 => 1usize..40],
+            prop_oneof![2 => Just(1.0f32), 1 => Just(0.0f32), 4 => -0.5f32..1.5],
+            prop_oneof![2 => Just(0.0f32), 3 => 0.0f32..0.3, 1 => -0.5f32..1.5],
+            any::<u64>(),
+        )
+            .prop_map(|(temperature, top_k, top_p, min_p, seed)| Sampling {
+                temperature,
+                top_k,
+                top_p,
+                min_p,
+                seed,
+            })
+    }
+
+    fn sampler(sampling: &Sampling) -> Sampler {
+        Sampler::new(
+            sampling.temperature,
+            sampling.top_k,
+            sampling.top_p,
+            sampling.min_p,
+            sampling.seed,
+        )
+    }
+
+    /// Every token of `logits` from the most likely, the lower id first of
+    /// two as likely.
+    fn ranking(logits: &[f32]) -> Vec<u32> {
+        let mut tokens: Vec<u32> = (0..logits.len() as u32).collect();
+        tokens.sort_by(|&a, &b| {
+            let (a_logit, b_logit) = (logits[a as usize], logits[b as usize]);
+            b_logit.partial_cmp(&a_logit).unwrap().then(a.cmp(&b))
+        });
+        tokens
+    }
+
+    /// The probability of each token the cut by rank keeps, from the most
+    /// likely, in double precision: the cut keeps the `top_k` first of
+    /// `ranking`, or with a `top_k` of zero the ones within
+    /// [`LOGIT_CUTOFF`] of the first, give or take `slack` of it. At a
+    /// temperature of zero the first is certain.
+    fn probabilities(logits: &[f32], ranking: &[u32], sampling: &Sampling, slack: f64) -> Vec<f64> {
+        if sampling.temperature == 0.0 {
+            return vec![1.0];
+        }
+        let (top_k, cutoff) = match sampling.top_k {
+            0 => (usize::MAX, LOGIT_CUTOFF as f64 * (1.0 + slack)),
+            top_k => (top_k, f64::INFINITY),
+        };
+        let top = logits[ranking[0] as usize] as f64;
+        let weights: Vec<f64> = ranking
+            .iter()
+            .take(top_k)
+            .map(|&token| (top - logits[token as usize] as f64) / sampling.temperature as f64)
+            .take_while(|&behind| behind <= cutoff)
+            .map(|behind| (-behind).exp())
+            .collect();
+        let sum: f64 = weights.iter().sum();
+        weights.iter().map(|weight| weight / sum).collect()
+    }
+
+    /// How many of `probs`, from the most likely, `top_p` and `min_p` keep,
+    /// with each cut looser by `slack`, or tighter by it if it is negative:
+    /// never fewer than one.
+    fn allowed(probs: &[f64], sampling: &Sampling, slack: f64) -> usize {
+        let mut before = 0.0;
+        let mut n = 0;
+        while n < probs.len()
+            && before < sampling.top_p as f64 + slack
+            && probs[n] * (1.0 + slack) >= sampling.min_p as f64 * probs[0]
+        {
+            before += probs[n];
+            n += 1;
+        }
+        n.max(1)
+    }
+
+    /// Fails unless `counts`, how often each token came out of [`DRAWS`]
+    /// picks, are what the probabilities of `candidates` say, give or take
+    /// what chance moves them by: six standard deviations, which a sound
+    /// sampler is outside of once in a billion times.
+    fn as_often_as_probable(
+        counts: &[usize],
+        (candidates, total): &(Vec<(u32, f32)>, f32),
+    ) -> Result<(), TestCaseError> {
+        let mut among = 0;
+        for &(token, p) in candidates {
+            let expected = (p / total) as f64;
+            let seen = counts[token as usize] as f64 / DRAWS as f64;
+            let chance = 6.0 * (expected * (1.0 - expected) / DRAWS as f64).sqrt() + 1e-3;
+            prop_assert!(
+                (seen - expected).abs() <= chance,
+                "token {token} came out {seen} of the time, not {expected}"
+            );
+            among += counts[token as usize];
+        }
+        prop_assert_eq!(among, DRAWS, "a token came out that is not picked among");
+        Ok(())
+    }
+
+    /// How far the cuts of the slower sampler are moved to allow for the
+    /// rounding of single precision: a token this close to a cut may be
+    /// kept or not.
+    const SLACK: f64 = 1e-3;
+
+    /// How many picks a test of how often tokens come out makes.
+    const DRAWS: usize = 20_000;
 }
