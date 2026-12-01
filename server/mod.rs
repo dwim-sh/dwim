@@ -553,8 +553,11 @@ impl Inner {
     /// Has the server go: gives up its socket, and says how many sessions
     /// it exits after.
     fn retire(&self) -> Response {
-        self.retiring.store(true, Ordering::Relaxed);
-        let _ = fs::remove_file(&self.path);
+        // Only the retire that sets `retiring` unlinks the socket: by a
+        // later one, a new server may have bound the path.
+        if !self.retiring.swap(true, Ordering::Relaxed) {
+            let _ = fs::remove_file(&self.path);
+        }
         Response::Retired {
             sessions: self.sessions.load(Ordering::Relaxed),
         }
@@ -1131,9 +1134,16 @@ mod tests {
         let (next, _) = ask(&mut session, "on");
         assert_eq!(next.trim(), "Next.");
 
-        // A server with no sessions exits once idle.
+        // A retired server exits once its session closes. Only the first
+        // retire unlinks the socket: a second, after another server has bound
+        // the path, leaves that one's socket be.
         let mut connection = Connection::connect(&path).unwrap();
         connection.retire().unwrap();
+        assert!(!path.exists());
+        fs::write(&path, "").unwrap();
+        connection.retire().unwrap();
+        assert!(path.exists());
+        fs::remove_file(&path).unwrap();
         drop(connection);
         drop(session);
         handle.join().unwrap();
