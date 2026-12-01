@@ -87,20 +87,7 @@ impl Sampler {
         let candidates = if self.top_k == 0 {
             self.rank_logit_cutoff(logits)
         } else {
-            // The top k in one pass over the logits, kept in order: a
-            // vocabulary is a quarter of a million entries, and k is
-            // twenty.
-            let k = self.top_k.min(logits.len());
-            let mut candidates: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
-            for (token, &logit) in logits.iter().enumerate() {
-                if candidates.len() == k && logit <= candidates[k - 1].1 {
-                    continue;
-                }
-                let at = candidates.partition_point(|&(_, l)| l >= logit);
-                candidates.insert(at, (token as u32, logit));
-                candidates.truncate(k);
-            }
-            candidates
+            self.rank_top_k(logits)
         };
         if self.temperature == 0.0 {
             return (vec![(candidates[0].0, 1.0)], 1.0);
@@ -151,6 +138,25 @@ impl Sampler {
             .map(|(token, &logit)| (token as u32, logit))
             .collect();
         candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        candidates
+    }
+
+    /// The `top_k` most likely tokens, most likely first, each with its
+    /// logit.
+    fn rank_top_k(&self, logits: &[f32]) -> Vec<(u32, f32)> {
+        // The top k in one pass over the logits, kept in order: a
+        // vocabulary is a quarter of a million entries, and k is
+        // twenty.
+        let k = self.top_k.min(logits.len());
+        let mut candidates: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
+        for (token, &logit) in logits.iter().enumerate() {
+            if candidates.len() == k && logit <= candidates[k - 1].1 {
+                continue;
+            }
+            let at = candidates.partition_point(|&(_, l)| l >= logit);
+            candidates.insert(at, (token as u32, logit));
+            candidates.truncate(k);
+        }
         candidates
     }
 }
