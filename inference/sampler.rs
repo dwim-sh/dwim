@@ -84,33 +84,12 @@ impl Sampler {
     /// temperature, cut to top_p and min_p. At a temperature of zero, the
     /// most likely alone, certain.
     fn candidates(&self, logits: &[f32]) -> (Vec<(u32, f32)>, f32) {
-        let candidates = self.rank(logits);
+        let ranked = self.rank(logits);
         if self.temperature == 0.0 {
-            return (vec![(candidates[0].0, 1.0)], 1.0);
+            return (vec![(ranked[0].0, 1.0)], 1.0);
         }
-
-        let probs = self.softmax(&candidates);
-
-        // Keep the most likely tokens up to a total probability of top_p,
-        // and none less than min_p times as likely as the most likely: the
-        // cut scales with how sure the model is, where top_p at a flat
-        // distribution keeps a long tail of unlikely tokens. The most likely
-        // is always kept.
-        let floor = self.min_p * probs[0];
-        let mut kept = 0.0;
-        let mut n = 0;
-        while n < probs.len() && kept < self.top_p && probs[n] >= floor {
-            kept += probs[n];
-            n += 1;
-        }
-        (
-            candidates[..n]
-                .iter()
-                .zip(&probs)
-                .map(|(&(token, _), &p)| (token, p))
-                .collect(),
-            kept,
-        )
+        let probs = self.softmax(&ranked);
+        self.truncate(&ranked, &probs)
     }
 
     /// The tokens for `logits` that are not cut by rank, most likely
@@ -173,6 +152,32 @@ impl Sampler {
             *p /= sum;
         }
         probs
+    }
+
+    /// `ranked` cut to `top_p` and `min_p`: the tokens that are left, most
+    /// likely first, each with its probability, which `probs` has for each
+    /// of `ranked`, and the total of those.
+    fn truncate(&self, ranked: &[(u32, f32)], probs: &[f32]) -> (Vec<(u32, f32)>, f32) {
+        // Keep the most likely tokens up to a total probability of top_p,
+        // and none less than min_p times as likely as the most likely: the
+        // cut scales with how sure the model is, where top_p at a flat
+        // distribution keeps a long tail of unlikely tokens. The most likely
+        // is always kept.
+        let floor = self.min_p * probs[0];
+        let mut total = 0.0;
+        let mut n = 0;
+        while n < probs.len() && total < self.top_p && probs[n] >= floor {
+            total += probs[n];
+            n += 1;
+        }
+        (
+            ranked[..n]
+                .iter()
+                .zip(probs)
+                .map(|(&(token, _), &p)| (token, p))
+                .collect(),
+            total,
+        )
     }
 }
 
