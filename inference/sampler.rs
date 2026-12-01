@@ -85,7 +85,7 @@ impl Sampler {
     /// most likely alone, certain.
     fn candidates(&self, logits: &[f32]) -> (Vec<(u32, f32)>, f32) {
         let candidates = if self.top_k == 0 {
-            self.within_reach(logits)
+            self.rank_logit_cutoff(logits)
         } else {
             // The top k in one pass over the logits, kept in order: a
             // vocabulary is a quarter of a million entries, and k is
@@ -139,11 +139,11 @@ impl Sampler {
     }
 
     /// Every token that could be picked with none cut by rank, most
-    /// likely first, each with its logit: the ones within [`REACH`] of the
-    /// most likely at the temperature.
-    fn within_reach(&self, logits: &[f32]) -> Vec<(u32, f32)> {
+    /// likely first, each with its logit: the ones within [`LOGIT_CUTOFF`]
+    /// of the most likely at the temperature.
+    fn rank_logit_cutoff(&self, logits: &[f32]) -> Vec<(u32, f32)> {
         let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let floor = max - REACH * self.temperature;
+        let floor = max - LOGIT_CUTOFF * self.temperature;
         let mut candidates: Vec<(u32, f32)> = logits
             .iter()
             .enumerate()
@@ -159,7 +159,7 @@ impl Sampler {
 /// a token is still a candidate when none is cut by rank: one further
 /// down is less than two billionths as likely, and a vocabulary of them
 /// together less than a thousandth.
-const REACH: f32 = 20.0;
+const LOGIT_CUTOFF: f32 = 20.0;
 
 /// xorshift64*, uniform in [0, 1).
 struct Rng(u64);
