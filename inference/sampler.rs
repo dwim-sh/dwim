@@ -84,74 +84,31 @@ impl Sampler {
     /// temperature, cut to top_p and min_p. At a temperature of zero, the
     /// most likely alone, certain.
     fn candidates(&self, logits: &[f32]) -> (Vec<(u32, f32)>, f32) {
-        let candidates = if self.top_k == 0 {
-            self.within_reach(logits)
-        } else {
-            // The top k in one pass over the logits, kept in order: a
-            // vocabulary is a quarter of a million entries, and k is
-            // twenty.
-            let k = self.top_k.min(logits.len());
-            let mut candidates: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
-            for (token, &logit) in logits.iter().enumerate() {
-                if candidates.len() == k && logit <= candidates[k - 1].1 {
-                    continue;
-                }
-                let at = candidates.partition_point(|&(_, l)| l >= logit);
-                candidates.insert(at, (token as u32, logit));
-                candidates.truncate(k);
-            }
-            candidates
-        };
+        let ranked = self.rank(logits);
         if self.temperature == 0.0 {
-            return (vec![(candidates[0].0, 1.0)], 1.0);
+            return (vec![(ranked[0].0, 1.0)], 1.0);
         }
-
-        let max = candidates[0].1;
-        let mut probs: Vec<f32> = candidates
-            .iter()
-            .map(|&(_, logit)| ((logit - max) / self.temperature).exp())
-            .collect();
-        let sum: f32 = probs.iter().sum();
-        for p in &mut probs {
-            *p /= sum;
-        }
-
-        // Keep the most likely tokens up to a total probability of top_p,
-        // and none less than min_p times as likely as the most likely: the
-        // cut scales with how sure the model is, where top_p at a flat
-        // distribution keeps a long tail of unlikely tokens. The most likely
-        // is always kept.
-        let floor = self.min_p * probs[0];
-        let mut kept = 0.0;
-        let mut n = 0;
-        while n < probs.len() && kept < self.top_p && probs[n] >= floor {
-            kept += probs[n];
-            n += 1;
-        }
-        (
-            candidates[..n]
-                .iter()
-                .zip(&probs)
-                .map(|(&(token, _), &p)| (token, p))
-                .collect(),
-            kept,
-        )
+        let probs = self.softmax(&ranked);
+        self.truncate(&ranked, &probs)
     }
-}
 
-/// How far below the most likely token's logit, at a temperature of one,
-/// a token is still a candidate when none is cut by rank: one further
-/// down is less than two billionths as likely, and a vocabulary of them
-/// together less than a thousandth.
-const REACH: f32 = 20.0;
+    /// The tokens for `logits` that are not cut by rank, most likely
+    /// first, each with its logit: the `top_k` most likely, or every one
+    /// that could be picked if `top_k` is zero.
+    fn rank(&self, logits: &[f32]) -> Vec<(u32, f32)> {
+        if self.top_k == 0 {
+            self.rank_logit_cutoff(logits)
+        } else {
+            self.rank_top_k(logits)
+        }
+    }
 
-impl Sampler {
     /// Every token that could be picked with none cut by rank, most
-    /// likely first, each with its logit: the ones within [`REACH`] of the
-    /// most likely at the temperature.
-    fn within_reach(&self, logits: &[f32]) -> Vec<(u32, f32)> {
+    /// likely first, each with its logit: the ones within [`LOGIT_CUTOFF`]
+    /// of the most likely at the temperature.
+    fn rank_logit_cutoff(&self, logits: &[f32]) -> Vec<(u32, f32)> {
         let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let floor = max - REACH * self.temperature;
+        let floor = max - LOGIT_CUTOFF * self.temperature;
         let mut candidates: Vec<(u32, f32)> = logits
             .iter()
             .enumerate()
@@ -161,7 +118,74 @@ impl Sampler {
         candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         candidates
     }
+
+    /// The `top_k` most likely tokens, most likely first, each with its
+    /// logit.
+    fn rank_top_k(&self, logits: &[f32]) -> Vec<(u32, f32)> {
+        // The top k in one pass over the logits, kept in order: a
+        // vocabulary is a quarter of a million entries, and k is
+        // twenty.
+        let k = self.top_k.min(logits.len());
+        let mut candidates: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
+        for (token, &logit) in logits.iter().enumerate() {
+            if candidates.len() == k && logit <= candidates[k - 1].1 {
+                continue;
+            }
+            let at = candidates.partition_point(|&(_, l)| l >= logit);
+            candidates.insert(at, (token as u32, logit));
+            candidates.truncate(k);
+        }
+        candidates
+    }
+
+    /// The probability of each of `ranked`, tokens with their logits, most
+    /// likely first, at the temperature, which is not zero. They sum to
+    /// one.
+    fn softmax(&self, ranked: &[(u32, f32)]) -> Vec<f32> {
+        let max = ranked[0].1;
+        let mut probs: Vec<f32> = ranked
+            .iter()
+            .map(|&(_, logit)| ((logit - max) / self.temperature).exp())
+            .collect();
+        let sum: f32 = probs.iter().sum();
+        for p in &mut probs {
+            *p /= sum;
+        }
+        probs
+    }
+
+    /// `ranked` cut to `top_p` and `min_p`: the tokens that are left, most
+    /// likely first, each with its probability, which `probs` has for each
+    /// of `ranked`, and the total of those.
+    fn truncate(&self, ranked: &[(u32, f32)], probs: &[f32]) -> (Vec<(u32, f32)>, f32) {
+        // Keep the most likely tokens up to a total probability of top_p,
+        // and none less than min_p times as likely as the most likely: the
+        // cut scales with how sure the model is, where top_p at a flat
+        // distribution keeps a long tail of unlikely tokens. The most likely
+        // is always kept.
+        let floor = self.min_p * probs[0];
+        let mut total = 0.0;
+        let mut n = 0;
+        while n < probs.len() && total < self.top_p && probs[n] >= floor {
+            total += probs[n];
+            n += 1;
+        }
+        (
+            ranked[..n]
+                .iter()
+                .zip(probs)
+                .map(|(&(token, _), &p)| (token, p))
+                .collect(),
+            total,
+        )
+    }
 }
+
+/// How far below the most likely token's logit, at a temperature of one,
+/// a token is still a candidate when none is cut by rank: one further
+/// down is less than two billionths as likely, and a vocabulary of them
+/// together less than a thousandth.
+const LOGIT_CUTOFF: f32 = 20.0;
 
 /// xorshift64*, uniform in [0, 1).
 struct Rng(u64);
