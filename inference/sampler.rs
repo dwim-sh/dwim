@@ -137,15 +137,7 @@ impl Sampler {
             kept,
         )
     }
-}
 
-/// How far below the most likely token's logit, at a temperature of one,
-/// a token is still a candidate when none is cut by rank: one further
-/// down is less than two billionths as likely, and a vocabulary of them
-/// together less than a thousandth.
-const REACH: f32 = 20.0;
-
-impl Sampler {
     /// Every token that could be picked with none cut by rank, most
     /// likely first, each with its logit: the ones within [`REACH`] of the
     /// most likely at the temperature.
@@ -162,6 +154,12 @@ impl Sampler {
         candidates
     }
 }
+
+/// How far below the most likely token's logit, at a temperature of one,
+/// a token is still a candidate when none is cut by rank: one further
+/// down is less than two billionths as likely, and a vocabulary of them
+/// together less than a thousandth.
+const REACH: f32 = 20.0;
 
 /// xorshift64*, uniform in [0, 1).
 struct Rng(u64);
