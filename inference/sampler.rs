@@ -158,26 +158,36 @@ impl Sampler {
     /// likely first, each with its probability, which `probs` has for each
     /// of `ranked`, and the total of those.
     fn truncate(&self, ranked: &[(u32, f32)], probs: &[f32]) -> (Vec<(u32, f32)>, f32) {
-        // Keep the most likely tokens up to a total probability of top_p,
-        // and none less than min_p times as likely as the most likely: the
-        // cut scales with how sure the model is, where top_p at a flat
-        // distribution keeps a long tail of unlikely tokens. The most likely
-        // is always kept.
-        let floor = self.min_p * probs[0];
+        // The stricter of the two cuts.
+        let n = self.count_top_p(probs).min(self.count_min_p(probs));
+        let kept = ranked[..n]
+            .iter()
+            .zip(probs)
+            .map(|(&(token, _), &p)| (token, p))
+            .collect();
+        (kept, probs[..n].iter().sum())
+    }
+
+    /// How many of the most likely tokens it takes for their
+    /// probabilities, `probs`, to reach a total of `top_p`: all of them if
+    /// they do not reach it.
+    fn count_top_p(&self, probs: &[f32]) -> usize {
         let mut total = 0.0;
         let mut n = 0;
-        while n < probs.len() && total < self.top_p && probs[n] >= floor {
+        while n < probs.len() && total < self.top_p {
             total += probs[n];
             n += 1;
         }
-        (
-            ranked[..n]
-                .iter()
-                .zip(probs)
-                .map(|(&(token, _), &p)| (token, p))
-                .collect(),
-            total,
-        )
+        n
+    }
+
+    /// How many of the most likely tokens are at least `min_p` times as
+    /// likely as the most likely, the first of `probs`. This cut scales
+    /// with how sure the model is, where `top_p` at a flat distribution
+    /// keeps a long tail of unlikely tokens.
+    fn count_min_p(&self, probs: &[f32]) -> usize {
+        let floor = self.min_p * probs[0];
+        probs.iter().take_while(|&&p| p >= floor).count()
     }
 }
 
