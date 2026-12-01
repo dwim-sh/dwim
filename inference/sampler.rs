@@ -84,11 +84,7 @@ impl Sampler {
     /// temperature, cut to top_p and min_p. At a temperature of zero, the
     /// most likely alone, certain.
     fn candidates(&self, logits: &[f32]) -> (Vec<(u32, f32)>, f32) {
-        let candidates = if self.top_k == 0 {
-            self.rank_logit_cutoff(logits)
-        } else {
-            self.rank_top_k(logits)
-        };
+        let candidates = self.rank(logits);
         if self.temperature == 0.0 {
             return (vec![(candidates[0].0, 1.0)], 1.0);
         }
@@ -123,6 +119,17 @@ impl Sampler {
                 .collect(),
             kept,
         )
+    }
+
+    /// The tokens for `logits` that are not cut by rank, most likely
+    /// first, each with its logit: the `top_k` most likely, or every one
+    /// that could be picked if `top_k` is zero.
+    fn rank(&self, logits: &[f32]) -> Vec<(u32, f32)> {
+        if self.top_k == 0 {
+            self.rank_logit_cutoff(logits)
+        } else {
+            self.rank_top_k(logits)
+        }
     }
 
     /// Every token that could be picked with none cut by rank, most
