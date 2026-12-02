@@ -36,6 +36,9 @@ const THOUGHT_IN_TEXT: &str = "reads the tool calls of a reply but sends its tho
      text, and may make a call the model only thought of: start it with a --reasoning-parser for the model, \
      such as qwen3 for Qwen3.8";
 
+const UNANSWERED: &str = "did not answer whether it reads the tool calls of a reply, so dwim reads them \
+     from the text, which a server started with a --tool-call-parser leaves out";
+
 /// Where the user's server is, and the model's name there if it serves several.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Address {
@@ -50,6 +53,8 @@ impl Address {
 }
 
 const ASKING: Duration = Duration::from_secs(5);
+
+const PROBING: Duration = Duration::from_secs(120);
 
 /// What the server says it serves.
 #[derive(Clone, Debug)]
@@ -146,25 +151,33 @@ fn ask_server(base: String, named: Option<String>, key: &str) -> Served {
             props["default_generation_settings"]["n_ctx"].as_u64()
         })
         .map(|tokens| tokens as usize);
+    let probing: Agent = Agent::config_builder()
+        .timeout_global(Some(PROBING))
+        .build()
+        .into();
     let answer = name
         .as_deref()
-        .and_then(|name| reading_calls(&agent, &base, name, key));
+        .map(|name| reading_calls(&probing, &base, name, key));
+    let (host, warning) = match &answer {
+        Some(Ok(events)) if thought_apart(events) => (&PARSING, None),
+        Some(Ok(_)) => (&PARSING, Some(THOUGHT_IN_TEXT)),
+        Some(Err(ureq::Error::StatusCode(_))) | None => (&HOST, None),
+        Some(Err(_)) => (&HOST, Some(UNANSWERED)),
+    };
     Served {
         model: name.as_deref().and_then(recognize),
         base,
         answered: true,
         name,
         context,
-        host: answer.as_ref().map_or(&HOST, |_| &PARSING),
-        warning: answer
-            .filter(|events| !thought_apart(events))
-            .map(|_| THOUGHT_IN_TEXT),
+        host,
+        warning,
     }
 }
 
 /// The server's answer to a short request that leaves the calls to it, if
 /// it takes one.
-fn reading_calls(agent: &Agent, base: &str, name: &str, key: &str) -> Option<String> {
+fn reading_calls(agent: &Agent, base: &str, name: &str, key: &str) -> Result<String, ureq::Error> {
     let mut body = json!({
         "model": name,
         "messages": [{ "role": "user", "content": "Hi." }],
@@ -187,11 +200,9 @@ fn reading_calls(agent: &Agent, base: &str, name: &str, key: &str) -> Option<Str
     }
     request
         .header("Content-Type", "application/json")
-        .send(body.to_string())
-        .ok()?
+        .send(body.to_string())?
         .into_body()
         .read_to_string()
-        .ok()
 }
 
 /// Enough tokens for a thought to begin.
@@ -378,7 +389,8 @@ mod tests {
         for (server, host, warning) in [
             (Server::Parsing(apart.clone()), &PARSING, None),
             (Server::Parsing(in_text), &PARSING, Some(THOUGHT_IN_TEXT)),
-            (Server::NotParsing(apart), &HOST, None),
+            (Server::NotParsing(apart.clone()), &HOST, None),
+            (Server::Slow(apart), &PARSING, None),
         ] {
             let served = served(&Address {
                 url: server.clone().start(),
@@ -397,6 +409,7 @@ mod tests {
         Parsing(Value),
         /// Refuses `"auto"`.
         NotParsing(Value),
+        Slow(Value),
     }
 
     impl Server {
@@ -417,7 +430,7 @@ mod tests {
 
         /// The answer to a request whose first line is `first`.
         fn answer(&self, first: &str, asked: &Value) -> String {
-            let (Server::Parsing(delta) | Server::NotParsing(delta)) = self;
+            let (Server::Parsing(delta) | Server::NotParsing(delta) | Server::Slow(delta)) = self;
             let parsing = asked["tool_choice"] == "auto";
             let (status, kind, body) = match self {
                 _ if first.starts_with("GET /v1/models") => (
@@ -432,14 +445,19 @@ mod tests {
                     json!({ "error": { "message": "\"auto\" tool choice requires --enable-auto-tool-choice and --tool-call-parser to be set" } })
                         .to_string(),
                 ),
-                _ => (
-                    "200 OK",
-                    "text/event-stream",
-                    format!(
-                        "data: {}\n\ndata: [DONE]\n\n",
-                        json!({ "choices": [{ "delta": delta }] })
-                    ),
-                ),
+                _ => {
+                    if let Server::Slow(_) = self {
+                        thread::sleep(ASKING + Duration::from_secs(1));
+                    }
+                    (
+                        "200 OK",
+                        "text/event-stream",
+                        format!(
+                            "data: {}\n\ndata: [DONE]\n\n",
+                            json!({ "choices": [{ "delta": delta }] })
+                        ),
+                    )
+                }
             };
             format!(
                 "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
