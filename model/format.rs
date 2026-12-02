@@ -216,14 +216,43 @@ pub struct Utf8Stream {
 impl Utf8Stream {
     pub fn push(&mut self, bytes: &[u8]) -> String {
         self.pending.extend_from_slice(bytes);
-        let complete = match std::str::from_utf8(&self.pending) {
-            Ok(_) => self.pending.len(),
+        // The bytes end in what is not text when the last chunk has some.
+        let end = self.pending.utf8_chunks().last();
+        let end = end.map_or(&[][..], |chunk| chunk.invalid());
+        let complete = match std::str::from_utf8(end) {
             // An incomplete character at the end: wait for the rest.
-            Err(e) if e.error_len().is_none() => e.valid_up_to(),
-            Err(_) => self.pending.len(),
+            Err(e) if e.error_len().is_none() => self.pending.len() - end.len(),
+            _ => self.pending.len(),
         };
         let text = String::from_utf8_lossy(&self.pending[..complete]).into_owned();
         self.pending.drain(..complete);
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_stream_holds_back_only_an_incomplete_end() {
+        // A character split across pushes is held back until it is whole.
+        let mut stream = Utf8Stream::default();
+        assert_eq!(stream.push(&[0xe4, 0xbd]), "");
+        assert_eq!(stream.push(&[0xa0]), "你");
+
+        // An invalid byte is replaced, without flushing the incomplete
+        // character that follows it.
+        let mut stream = Utf8Stream::default();
+        assert_eq!(stream.push(&[0xff, 0xe4, 0xbd]), "\u{FFFD}");
+        assert_eq!(stream.push(&[0xa0]), "你");
+
+        let mut stream = Utf8Stream::default();
+        assert_eq!(stream.push(b"a\xffb"), "a\u{FFFD}b");
+
+        // An incomplete character followed by more bytes is invalid, and
+        // one replacement covers its two bytes.
+        let mut stream = Utf8Stream::default();
+        assert_eq!(stream.push(&[0xe4, 0xbd, 0x41]), "\u{FFFD}A");
     }
 }
