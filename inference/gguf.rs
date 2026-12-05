@@ -11,7 +11,13 @@
 //! Strings are a u64 length and the bytes. A tensor's dimensions are
 //! innermost first, so a matrix of `[rows, cols]` is written `cols, rows`.
 
-use std::{collections::BTreeMap, fs::File, io, ops::Deref, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io,
+    ops::Deref,
+    path::{Path, PathBuf},
+};
 
 use crate::{
     gpu::{
@@ -102,6 +108,8 @@ pub struct Info {
     pub dims: Vec<usize>,
     pub dtype: u32,
     pub offset: u64,
+    /// Which of the model's files holds it, the first being 0.
+    pub part: usize,
 }
 
 impl Info {
@@ -118,12 +126,20 @@ impl Info {
     }
 }
 
-/// A GGUF file mapped into memory.
+/// A model's GGUF file mapped into memory, and the files after it where
+/// the model is split over several, as llama.cpp's `gguf-split` leaves
+/// one: the first has the metadata, and says in `split.count` how many
+/// there are, each named as the first is but for its number.
 pub struct Gguf {
-    map: Map,
-    data_start: usize,
+    parts: Vec<Part>,
     meta: Metadata,
     tensors: BTreeMap<String, Info>,
+}
+
+/// One of a model's files, and where its tensors' data starts.
+struct Part {
+    map: Map,
+    data_start: usize,
 }
 
 /// A file reads as its metadata.
@@ -136,40 +152,22 @@ impl Deref for Gguf {
 }
 
 impl Gguf {
+    /// Opens the model whose file, or first file, is at `path`.
     pub fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path)?;
-        let len = file.metadata()?.len() as usize;
-        let mut r = Reader::new(io::BufReader::new(&file));
-        let (meta, n_tensors) =
-            Metadata::read(&mut r).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut tensors = BTreeMap::new();
-        for _ in 0..n_tensors {
-            let name = r.string()?;
-            let n_dims = r.u32()? as usize;
-            let mut dims = Vec::with_capacity(n_dims);
-            for _ in 0..n_dims {
-                dims.push(r.u64()? as usize);
-            }
-            let dtype = r.u32()?;
-            let offset = r.u64()?;
-            tensors.insert(
-                name,
-                Info {
-                    dims,
-                    dtype,
-                    offset,
-                },
-            );
-        }
-        let alignment = meta
-            .get("general.alignment")
+        let (meta, mut tensors, first) = read_part(path, 0)?;
+        let count = meta
+            .get("split.count")
             .and_then(Value::as_i64)
-            .unwrap_or(32) as usize;
-        let data_start = r.position().div_ceil(alignment) * alignment;
-
+            .unwrap_or(1)
+            .max(1) as usize;
+        let mut parts = vec![first];
+        for number in 1..count {
+            let (_, more, part) = read_part(&split_path(path, number, count)?, number)?;
+            tensors.extend(more);
+            parts.push(part);
+        }
         Ok(Self {
-            map: Map::new(&file, len)?,
-            data_start,
+            parts,
             meta,
             tensors,
         })
@@ -187,12 +185,13 @@ impl Gguf {
 
     pub fn bytes(&self, name: &str) -> Result<&[u8]> {
         let info = self.info(name)?;
-        let start = self.data_start + info.offset as usize;
+        let part = &self.parts[info.part];
+        let start = part.data_start + info.offset as usize;
         let size = info.size()?;
-        if start + size > self.map.len() {
+        if start + size > part.map.len() {
             return Err(format!("tensor '{name}' runs past the end of the file").into());
         }
-        Ok(&self.map[start..start + size])
+        Ok(&part.map[start..start + size])
     }
 
     pub fn f32s(&self, name: &str) -> Result<Vec<f32>> {
@@ -292,6 +291,63 @@ impl Gguf {
         let row = row_bytes(info.dtype, out.len())?;
         dequantize_row(info.dtype, &self.bytes(name)?[index * row..][..row], out)
     }
+}
+
+/// Reads the header of one of a model's files, the one numbered `number`,
+/// and maps it: its metadata, its tensors, and the file.
+fn read_part(path: &Path, number: usize) -> Result<(Metadata, BTreeMap<String, Info>, Part)> {
+    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let len = file.metadata()?.len() as usize;
+    let mut r = Reader::new(io::BufReader::new(&file));
+    let (meta, n_tensors) =
+        Metadata::read(&mut r).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut tensors = BTreeMap::new();
+    for _ in 0..n_tensors {
+        let name = r.string()?;
+        let n_dims = r.u32()? as usize;
+        let mut dims = Vec::with_capacity(n_dims);
+        for _ in 0..n_dims {
+            dims.push(r.u64()? as usize);
+        }
+        let dtype = r.u32()?;
+        let offset = r.u64()?;
+        tensors.insert(
+            name,
+            Info {
+                dims,
+                dtype,
+                offset,
+                part: number,
+            },
+        );
+    }
+    let alignment = meta
+        .get("general.alignment")
+        .and_then(Value::as_i64)
+        .unwrap_or(32) as usize;
+    let data_start = r.position().div_ceil(alignment) * alignment;
+    let part = Part {
+        map: Map::new(&file, len)?,
+        data_start,
+    };
+    Ok((meta, tensors, part))
+}
+
+/// The file numbered `number`, from 0, of the `count` a model is split
+/// over, beside the first of them at `first`: the files are named
+/// `<model>-00001-of-00002.gguf` and so on.
+fn split_path(first: &Path, number: usize, count: usize) -> Result<PathBuf> {
+    let suffix = format!("-{:05}-of-{count:05}.gguf", 1);
+    let name = first.file_name().and_then(|name| name.to_str());
+    let stem = name
+        .and_then(|name| name.strip_suffix(&suffix))
+        .ok_or_else(|| {
+            format!(
+                "{} is the first of {count} files, and is not named as one",
+                first.display()
+            )
+        })?;
+    Ok(first.with_file_name(format!("{stem}-{:05}-of-{count:05}.gguf", number + 1)))
 }
 
 /// Writes a GGUF file, for tests: the metadata, and tensors given by name,
@@ -420,6 +476,50 @@ mod tests {
             _ => panic!("not bf16"),
         }
         assert!(g.bf16("norm").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reads_a_model_split_over_two_files() {
+        let dir = std::env::temp_dir().join(format!("dwim-gguf-split-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let floats =
+            |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let first = dir.join("model-00001-of-00002.gguf");
+        write(
+            &first,
+            &[
+                ("split.count", Value::U16(2)),
+                ("name", Value::Str("m".into())),
+            ],
+            &[("a".to_string(), vec![2], F32, floats(&[1.0, 2.0]))],
+        )
+        .unwrap();
+        // The second file's data starts elsewhere than the first's.
+        write(
+            &dir.join("model-00002-of-00002.gguf"),
+            &[("split.no", Value::U16(1))],
+            &[
+                ("b".to_string(), vec![1], F32, floats(&[3.0])),
+                ("c".to_string(), vec![2], F32, floats(&[4.0, 5.0])),
+            ],
+        )
+        .unwrap();
+
+        let g = Gguf::open(&first).unwrap();
+        assert_eq!(g.str("name").unwrap(), "m");
+        assert_eq!(g.f32s("a").unwrap(), [1.0, 2.0]);
+        assert_eq!(g.f32s("b").unwrap(), [3.0]);
+        assert_eq!(g.f32s("c").unwrap(), [4.0, 5.0]);
+
+        // A first file that is not named as one cannot find the rest, and
+        // a missing file is said to be.
+        let lone = dir.join("model.gguf");
+        std::fs::copy(&first, &lone).unwrap();
+        assert!(Gguf::open(&lone).is_err());
+        std::fs::remove_file(dir.join("model-00002-of-00002.gguf")).unwrap();
+        let missing = Gguf::open(&first).err().unwrap().to_string();
+        assert!(missing.contains("00002-of-00002"), "{missing}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
