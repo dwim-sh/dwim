@@ -28,7 +28,7 @@ use objc2_metal::{
 };
 
 use crate::{
-    gpu::{self, CACHE_BLOCK, CONV_KERNEL, Device, Tensor, quant},
+    gpu::{self, CACHE_BLOCK, CONV_KERNEL, Device, Packing, Tensor, quant},
     sys::memory,
 };
 
@@ -179,6 +179,7 @@ enum Format {
     Q4_0,
     Q8_0,
     Nvfp4,
+    Packed(Packing),
 }
 
 /// The index of a block-quantized format's kernels in their arrays.
@@ -187,7 +188,9 @@ fn quant_index(format: Format) -> usize {
         Format::Q4_0 => 0,
         Format::Q8_0 => 1,
         Format::Bf16 => unreachable!("not block-quantized"),
-        Format::Nvfp4 => unreachable!("only the experts' matrices are NVFP4"),
+        Format::Nvfp4 | Format::Packed(_) => {
+            unreachable!("only the experts' matrices are NVFP4 or packed")
+        }
     }
 }
 
@@ -228,6 +231,9 @@ struct Kernels {
     /// them, with GPU tile planning, input packing, fused SiTU packing, and
     /// result scattering.
     expert_matmul: [Object<dyn MTLComputePipelineState>; 2],
+    /// The same a pair at a time over weights packed as a file has them:
+    /// Q4_K, Q5_K and Q6_K, in that order.
+    expert_matmul_packed: [Object<dyn MTLComputePipelineState>; 3],
     expert_matmul_mma: Option<[[Object<dyn MTLComputePipelineState>; 2]; 2]>,
     expert_plan: Object<dyn MTLComputePipelineState>,
     expert_pack: Object<dyn MTLComputePipelineState>,
@@ -545,6 +551,11 @@ impl Metal {
             expert_matmul: [
                 msl!("expert_matmul", THREADS, "BITS" = 4),
                 msl!("expert_matmul", THREADS, "BITS" = 8),
+            ],
+            expert_matmul_packed: [
+                msl!("expert_matmul_packed", THREADS, "BITS" = 4),
+                msl!("expert_matmul_packed", THREADS, "BITS" = 5),
+                msl!("expert_matmul_packed", THREADS, "BITS" = 6),
             ],
             expert_matmul_mma,
             expert_plan: msl!("expert_plan", THREADS),
@@ -1245,6 +1256,10 @@ impl Device for Metal {
         true
     }
 
+    fn takes_packed(&self) -> bool {
+        true
+    }
+
     fn upload(&self, tensor: Tensor) -> Weight {
         let with_bytes = |bytes: &[u8]| unsafe {
             self.device
@@ -1308,6 +1323,14 @@ impl Device for Metal {
                     Some(with_bytes(scales)),
                     Format::Nvfp4,
                 )
+            }
+            Tensor::Packed {
+                shape,
+                packing,
+                data,
+            } => {
+                assert_eq!(data.len(), shape[0] * packing.row_bytes(shape[1]));
+                (shape, with_bytes(data), None, Format::Packed(*packing))
             }
         };
         Weight {
@@ -1870,11 +1893,34 @@ impl Device for Metal {
         assert_eq!(out.len, pairs * rows);
         let shared = x.len == pairs / k * cols;
         assert!(shared || x.len == pairs * cols);
+        let params = ExpertParams {
+            rows: rows as u32,
+            cols: cols as u32,
+            k: k as u32,
+            shared: shared as u32,
+        };
         let which = match w.format {
             Format::Nvfp4 => 0,
             Format::Q8_0 => 1,
+            // Packed weights go a pair at a time whatever the batch.
+            Format::Packed(packing) => {
+                let kernel = match packing {
+                    Packing::Q4K => 0,
+                    Packing::Q5K => 1,
+                    Packing::Q6K => 2,
+                };
+                out.touch();
+                self.dispatch_grid(
+                    &self.kernels.expert_matmul_packed[kernel],
+                    &[&out.buf, &w.buf, &x.buf, &ids.buf, &scale.buf],
+                    &params,
+                    (rows.div_ceil(self.matmul_rows), pairs),
+                    THREADS,
+                );
+                return;
+            }
             Format::Bf16 | Format::Q4_0 => {
-                panic!("the experts' matrices are NVFP4 or Q8_0")
+                panic!("the experts' matrices are NVFP4, Q8_0 or packed")
             }
         };
         // A batch goes expert by expert in tiles on the matrix
@@ -1891,12 +1937,6 @@ impl Device for Metal {
         let kernel = &self.kernels.expert_matmul[which];
         let scales = w.scales.as_ref().expect("quantized weights have scales");
         out.touch();
-        let params = ExpertParams {
-            rows: rows as u32,
-            cols: cols as u32,
-            k: k as u32,
-            shared: shared as u32,
-        };
         self.dispatch_grid(
             kernel,
             &[&out.buf, &w.buf, scales, &x.buf, &ids.buf, &scale.buf],
@@ -1929,7 +1969,7 @@ impl Device for Metal {
         let which = |w: &Weight| match w.format {
             Format::Nvfp4 => Some(0usize),
             Format::Q8_0 => Some(1usize),
-            Format::Bf16 | Format::Q4_0 => None,
+            Format::Bf16 | Format::Q4_0 | Format::Packed(_) => None,
         };
         let (Some(tiled), Some(w_gu), Some(w_down)) = (
             &self.kernels.expert_matmul_mma,

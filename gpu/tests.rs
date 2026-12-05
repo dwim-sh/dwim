@@ -1,6 +1,8 @@
 //! Checks of a GPU device's operations against the CPU reference.
 
-use crate::gpu::{CACHE_BLOCK, CONV_KERNEL, Cpu, Device, Kept, Tensor, cache_bytes, float, quant};
+use crate::gpu::{
+    CACHE_BLOCK, CONV_KERNEL, Cpu, Device, Kept, Packing, Tensor, cache_bytes, float, quant,
+};
 
 /// Defines a test for each check, run on the device `$open` returns, and
 /// skipped if it returns an error.
@@ -28,6 +30,7 @@ macro_rules! check_against_cpu {
             conv_matches_cpu,
             delta_net_matches_cpu,
             expert_matmul_matches_cpu,
+            expert_matmul_packed_matches_cpu,
             expert_ffn_matches_cpu,
             mix_matches_cpu,
             mixes_match_cpu,
@@ -149,6 +152,35 @@ impl Rng {
             quants: (0..n / 2).map(|_| byte(256.0)).collect(),
         }
     }
+
+    /// A matrix packed as `packing` has it. Any bytes are a block of any
+    /// of the formats: only the f16s that scale a block are chosen, small
+    /// ones, so that the weights come out of a size with other formats'.
+    fn packed(&mut self, shape: &[usize], packing: Packing) -> Tensor {
+        let bytes = packing.block_bytes();
+        let blocks = shape[0] * shape[1] / quant::K_BLOCK;
+        let mut data = Vec::with_capacity(blocks * bytes);
+        for _ in 0..blocks {
+            let at = data.len();
+            data.extend((0..bytes).map(|_| ((self.next() + 1.0) * 128.0) as u8));
+            let mut scale = |data: &mut [u8], offset: usize, size: f32| {
+                let bits = float::to_f16(size * (1.5 + self.next()));
+                data[at + offset..][..2].copy_from_slice(&bits.to_le_bytes());
+            };
+            match packing {
+                Packing::Q4K | Packing::Q5K => {
+                    scale(&mut data, 0, 1e-3);
+                    scale(&mut data, 2, 8e-3);
+                }
+                Packing::Q6K => scale(&mut data, 208, 2e-4),
+            }
+        }
+        Tensor::Packed {
+            shape: shape.to_vec(),
+            packing,
+            data,
+        }
+    }
 }
 
 fn clone(t: &Tensor) -> Tensor {
@@ -183,6 +215,15 @@ fn clone(t: &Tensor) -> Tensor {
             shape: shape.clone(),
             scales: scales.clone(),
             quants: quants.clone(),
+        },
+        Tensor::Packed {
+            shape,
+            packing,
+            data,
+        } => Tensor::Packed {
+            shape: shape.clone(),
+            packing: *packing,
+            data: data.clone(),
         },
     }
 }
@@ -1209,6 +1250,46 @@ pub fn expert_matmul_matches_cpu<D: Device>(gpu: &D) {
                     Cpu.expert_matmul(&mut want, &host, &scale, &x, &ids, k);
                     gpu.expert_matmul(&mut out, &w, &scales, &buffer(gpu, &x), &on_gpu, k);
                     close_batch(&gpu.read(&out), &want, &format!("{what} again"));
+                }
+            }
+        }
+    }
+}
+
+/// A matrix multiplication by each token's experts over weights packed as
+/// a file has them, in each of the formats: for a few tokens and for a
+/// batch, with the input a row per token and a row per expert, over
+/// matrices of one block to a row and of several.
+pub fn expert_matmul_packed_matches_cpu<D: Device>(gpu: &D) {
+    if !gpu.takes_packed() {
+        return;
+    }
+    let mut rng = Rng(4096);
+    let (experts, k) = (5, 3);
+    let few: Vec<f32> = [0, 4, 2, 2, 0, 1, 4, 4, 1, 1, 2, 0]
+        .iter()
+        .map(|&e| e as f32)
+        .collect();
+    let batch: Vec<f32> = (0..70)
+        .flat_map(|t| [2, if t % 4 == 0 { 4 } else { 0 }, 1 + 3 * (t % 2)])
+        .map(|e| e as f32)
+        .collect();
+    let scale = rng.floats(experts);
+    for ids in [few, batch] {
+        let n = ids.len() / k;
+        for (rows, cols) in [(40, 256), (96, 2048), (300, 512)] {
+            for packing in [Packing::Q4K, Packing::Q5K, Packing::Q6K] {
+                for shared in [true, false] {
+                    let w = rng.packed(&[experts * rows, cols], packing);
+                    let x = rng.floats(if shared { n } else { n * k } * cols);
+                    let mut want = vec![0.0; n * k * rows];
+                    Cpu.expert_matmul(&mut want, &clone(&w), &scale, &x, &ids, k);
+                    let mut out = gpu.alloc(n * k * rows);
+                    let (w, scales) = (gpu.upload(w), buffer(gpu, &scale));
+                    let on_gpu = buffer(gpu, &ids);
+                    gpu.expert_matmul(&mut out, &w, &scales, &buffer(gpu, &x), &on_gpu, k);
+                    let what = format!("{rows}x{cols} n={n} {packing:?} shared={shared}");
+                    close_batch(&gpu.read(&out), &want, &what);
                 }
             }
         }

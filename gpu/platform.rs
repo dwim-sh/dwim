@@ -380,6 +380,10 @@ impl Device for Gpu {
         dispatch!(self, takes_nvfp4())
     }
 
+    fn takes_packed(&self) -> bool {
+        dispatch!(self, takes_packed())
+    }
+
     fn copy_cache(&self, dst: &mut Cache, src: &Cache, len: usize) {
         dispatch!(self, copy_cache((dst), (src), len))
     }

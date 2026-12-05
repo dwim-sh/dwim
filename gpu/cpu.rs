@@ -35,6 +35,10 @@ impl Device for Cpu {
         true
     }
 
+    fn takes_packed(&self) -> bool {
+        true
+    }
+
     fn upload(&self, tensor: Tensor) -> Tensor {
         tensor
     }
@@ -150,6 +154,12 @@ impl Device for Cpu {
                 .zip(quants.par_chunks_exact(cols / 2))
                 .for_each(|((results, scales), quants)| {
                     row_dot(results, &|x| quant::dot_nvfp4(scales, quants, x))
+                }),
+            Tensor::Packed { packing, data, .. } => by_row
+                .par_chunks_exact_mut(n)
+                .zip(data.par_chunks_exact(packing.row_bytes(cols)))
+                .for_each(|(results, row)| {
+                    row_dot(results, &|x| quant::dot_packed(*packing, row, x))
                 }),
         }
         for (r, results) in by_row.chunks_exact(n).enumerate() {
@@ -630,6 +640,10 @@ impl Device for Cpu {
                                     &quants[row * cols / 2..][..cols / 2],
                                     x,
                                 )
+                            }
+                            Tensor::Packed { packing, data, .. } => {
+                                let bytes = packing.row_bytes(cols);
+                                quant::dot_packed(*packing, &data[row * bytes..][..bytes], x)
                             }
                         };
                 }

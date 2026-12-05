@@ -21,7 +21,7 @@ use std::{
 
 use crate::{
     gpu::{
-        Tensor,
+        Packing, Tensor,
         float::{bf16, from_f16, to_bf16},
         quant,
     },
@@ -262,7 +262,8 @@ impl Gguf {
     /// Copies out the matrices of a layer's experts, which the file has
     /// one after another in a tensor of three dimensions, as one matrix
     /// of all their rows, the first expert's first: in NVFP4 or `Q8_0`,
-    /// as the file has them. Returns how many experts there are with it.
+    /// or packed in `Q4_K`, `Q5_K` or `Q6_K`, as the file has them.
+    /// Returns how many experts there are with it.
     pub fn experts(&self, name: &str) -> Result<(Tensor, usize)> {
         let info = self.info(name)?;
         let &[cols, rows, experts] = info.dims.as_slice() else {
@@ -272,6 +273,9 @@ impl Gguf {
         let tensor = match info.dtype {
             NVFP4 => quants::nvfp4(bytes, experts * rows, cols),
             Q8_0 => quants::q8_0(bytes, experts * rows, cols),
+            Q4_K => quants::packed(bytes, experts * rows, cols, Packing::Q4K),
+            Q5_K => quants::packed(bytes, experts * rows, cols, Packing::Q5K),
+            Q6_K => quants::packed(bytes, experts * rows, cols, Packing::Q6K),
             other => {
                 return Err(format!(
                     "tensor '{name}' is of type {other}, which no device takes for experts"

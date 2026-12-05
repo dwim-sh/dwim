@@ -1633,6 +1633,9 @@ impl Device for Cuda {
                     halves: None,
                 }
             }
+            Tensor::Packed { .. } => {
+                unreachable!("{} does not take packed weights", self.name())
+            }
         }
     }
 

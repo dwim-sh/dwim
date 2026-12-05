@@ -5,14 +5,18 @@
 //! add an f16 minimum after the scale, 20 bytes, and `Q6_K` blocks hold 256
 //! weights in 210 bytes: the low four bits of each, the high two bits of
 //! each packed four to a byte, sixteen 8-bit scales for sixteen weights
-//! each, and an f16 scale for the block. The last two are not given to a
-//! device: their weights are reconstructed and quantized again as `Q8_0`,
+//! each, and an f16 scale for the block. A matrix of the last two is not
+//! given to a device: its weights are reconstructed and quantized again as `Q8_0`,
 //! which keeps them to within a 254th of each block's largest magnitude,
 //! finer than either format's own steps. NVFP4 blocks hold 64 weights in
 //! 36 bytes: four 8-bit scales, one for sixteen weights each, then each
 //! sixteen's 4-bit floats in eight bytes; they go to a device as they are.
 
-use crate::gpu::{Tensor, float::from_f16, quant};
+use crate::gpu::{
+    Tensor,
+    float::from_f16,
+    quant::{self, Packing},
+};
 
 /// Bytes of a file block of each format.
 pub const Q4_0_BYTES: usize = 18;
@@ -88,105 +92,19 @@ pub fn dequantize_q8_0(row: &[u8], out: &mut [f32]) {
     }
 }
 
-/// Reconstructs a row of `Q6_K` weights from the file, as llama.cpp's
-/// `dequantize_row_q6_K` does: each half of a block's 128 weights has its
-/// low bits in 64 bytes and its high bits in 32, and the 32 weights
-/// `l + 32k` of the half, for `k` from 0 to 3, come from nibble `k / 2` of
-/// low byte `l + 32 (k % 2)` and bits `2k` and `2k + 1` of high byte `l`,
-/// with scale `2k + l / 16` of the half's eight.
+/// Reconstructs a row of `Q6_K` weights from the file.
 pub fn dequantize_q6_k(row: &[u8], out: &mut [f32]) {
-    assert_eq!(row.len(), out.len() / Q6_K_BLOCK * Q6_K_BYTES);
-    for (block, out) in row
-        .chunks_exact(Q6_K_BYTES)
-        .zip(out.chunks_exact_mut(Q6_K_BLOCK))
-    {
-        let (ql, rest) = block.split_at(128);
-        let (qh, rest) = rest.split_at(64);
-        let (scales, d) = rest.split_at(16);
-        let d = f16(d);
-        for half in 0..2 {
-            let ql = &ql[half * 64..][..64];
-            let qh = &qh[half * 32..][..32];
-            let scales = &scales[half * 8..][..8];
-            let out = &mut out[half * 128..][..128];
-            for l in 0..32 {
-                for k in 0..4 {
-                    let low = ql[l + 32 * (k % 2)] >> (4 * (k / 2)) & 0xf;
-                    let high = qh[l] >> (2 * k) & 3;
-                    let q = (low | high << 4) as i32 - 32;
-                    out[l + 32 * k] = d * scales[2 * k + l / 16] as i8 as f32 * q as f32;
-                }
-            }
-        }
-    }
+    quant::dequantize_packed_row(Packing::Q6K, row, out);
 }
 
-/// Reconstructs a row of `Q4_K` weights from the file, as llama.cpp's
-/// `dequantize_row_q4_K` does: group `g` of a block's eight has the low
-/// nibbles of quant bytes `32 (g / 2)` on if `g` is even, and their high
-/// nibbles if it is odd.
+/// Reconstructs a row of `Q4_K` weights from the file.
 pub fn dequantize_q4_k(row: &[u8], out: &mut [f32]) {
-    assert_eq!(row.len(), out.len() / K_BLOCK * Q4_K_BYTES);
-    for (block, out) in row
-        .chunks_exact(Q4_K_BYTES)
-        .zip(out.chunks_exact_mut(K_BLOCK))
-    {
-        let (d, min) = (f16(block), f16(&block[2..]));
-        let (scales, quants) = block[4..].split_at(K_SCALES);
-        for (g, out) in out.chunks_exact_mut(32).enumerate() {
-            let (scale, minimum) = k_scale_min(scales, g);
-            let (d, min) = (d * scale as f32, min * minimum as f32);
-            let quants = &quants[32 * (g / 2)..][..32];
-            for (o, &q) in out.iter_mut().zip(quants) {
-                *o = d * (q >> (4 * (g % 2)) & 0xf) as f32 - min;
-            }
-        }
-    }
+    quant::dequantize_packed_row(Packing::Q4K, row, out);
 }
 
-/// Reconstructs a row of `Q5_K` weights from the file, as llama.cpp's
-/// `dequantize_row_q5_K` does: the groups' low four bits are laid out as
-/// `Q4_K` has them, and weight `l` of group `g` has its fifth in bit `g`
-/// of high byte `l`.
+/// Reconstructs a row of `Q5_K` weights from the file.
 pub fn dequantize_q5_k(row: &[u8], out: &mut [f32]) {
-    assert_eq!(row.len(), out.len() / K_BLOCK * Q5_K_BYTES);
-    for (block, out) in row
-        .chunks_exact(Q5_K_BYTES)
-        .zip(out.chunks_exact_mut(K_BLOCK))
-    {
-        let (d, min) = (f16(block), f16(&block[2..]));
-        let (scales, rest) = block[4..].split_at(K_SCALES);
-        let (high, quants) = rest.split_at(32);
-        for (g, out) in out.chunks_exact_mut(32).enumerate() {
-            let (scale, minimum) = k_scale_min(scales, g);
-            let (d, min) = (d * scale as f32, min * minimum as f32);
-            let quants = &quants[32 * (g / 2)..][..32];
-            for (l, (o, &q)) in out.iter_mut().zip(quants).enumerate() {
-                let q = (q >> (4 * (g % 2)) & 0xf) | (high[l] >> g & 1) << 4;
-                *o = d * q as f32 - min;
-            }
-        }
-    }
-}
-
-/// Bytes of a `Q4_K` or `Q5_K` block's scales and minimums.
-const K_SCALES: usize = 12;
-
-/// The 6-bit scale and minimum of group `g` of a `Q4_K` or `Q5_K` block,
-/// out of its twelve bytes of them, as llama.cpp's `get_scale_min_k4`
-/// reads them: the first four groups' are the low six bits of bytes `g`
-/// and `g + 4`, and the last four's have their low four bits in the
-/// nibbles of byte `g + 4` and their high two in the top of bytes `g - 4`
-/// and `g`.
-pub fn k_scale_min(scales: &[u8], g: usize) -> (u8, u8) {
-    if g < 4 {
-        (scales[g] & 63, scales[g + 4] & 63)
-    } else {
-        (
-            (scales[g + 4] & 0xf) | (scales[g - 4] >> 6) << 4,
-            (scales[g + 4] >> 4) | (scales[g] >> 6) << 4,
-        )
-    }
+    quant::dequantize_packed_row(Packing::Q5K, row, out);
 }
 
 /// Reconstructs a row of `IQ4_NL` weights from the file.
@@ -229,6 +147,16 @@ pub fn nvfp4(data: &[u8], rows: usize, cols: usize) -> Tensor {
         shape: vec![rows, cols],
         scales,
         quants,
+    }
+}
+
+/// A matrix of `Q4_K`, `Q5_K` or `Q6_K` as the file has it.
+pub fn packed(data: &[u8], rows: usize, cols: usize, packing: Packing) -> Tensor {
+    assert_eq!(data.len(), rows * packing.row_bytes(cols));
+    Tensor::Packed {
+        shape: vec![rows, cols],
+        packing,
+        data: data.to_vec(),
     }
 }
 
@@ -446,8 +374,8 @@ mod tests {
 
     #[test]
     fn q4_k_and_q5_k_scale_each_group_and_take_its_minimum() {
-        assert_eq!(k_scale_min(&k_scales(), 2), (12, 42));
-        assert_eq!(k_scale_min(&k_scales(), 7), (17, 47));
+        assert_eq!(quant::k_scale_min(&k_scales(), 2), (12, 42));
+        assert_eq!(quant::k_scale_min(&k_scales(), 7), (17, 47));
         // Weight 5 of group 3 is the high nibble of quant byte 32 + 5, and
         // weight 9 of group 6 the low nibble of byte 96 + 9.
         let mut block = vec![0u8; Q4_K_BYTES];

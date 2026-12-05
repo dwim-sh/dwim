@@ -16,6 +16,7 @@ pub mod vulkan;
 
 pub use cpu::Cpu;
 pub use platform::Gpu;
+pub use quant::Packing;
 pub use vulkan::Vulkan;
 
 // The one place the platform decides which devices are built: Metal on
@@ -42,8 +43,9 @@ pub const CACHE_BLOCK: usize = 32;
 
 /// A weight matrix on the host, of shape `[rows, cols]`: raw bf16 bits, or
 /// rows of 4-bit or 8-bit blocks with their scales apart, as [`quant`] lays
-/// them out. A matrix of NVFP4 is one a device may not take: see
-/// [`Device::takes`].
+/// them out, or rows of blocks packed as a file has them. A matrix of
+/// NVFP4, and a packed one, is one a device may not take: see
+/// [`Device::takes_nvfp4`] and [`Device::takes_packed`].
 pub enum Tensor {
     Bf16 {
         shape: Vec<usize>,
@@ -64,6 +66,11 @@ pub enum Tensor {
         scales: Vec<u8>,
         quants: Vec<u8>,
     },
+    Packed {
+        shape: Vec<usize>,
+        packing: Packing,
+        data: Vec<u8>,
+    },
 }
 
 impl Tensor {
@@ -72,7 +79,8 @@ impl Tensor {
             Tensor::Bf16 { shape, .. }
             | Tensor::Q4_0 { shape, .. }
             | Tensor::Q8_0 { shape, .. }
-            | Tensor::Nvfp4 { shape, .. } => shape,
+            | Tensor::Nvfp4 { shape, .. }
+            | Tensor::Packed { shape, .. } => shape,
         }
     }
 
@@ -107,6 +115,11 @@ impl Tensor {
                 shape,
                 scales: take(scales, cols / quant::NVFP4_BLOCK, rows),
                 quants: take(quants, cols / 2, rows),
+            },
+            Tensor::Packed { packing, data, .. } => Tensor::Packed {
+                shape,
+                packing: *packing,
+                data: take(data, packing.row_bytes(cols), rows),
             },
         }
     }
@@ -154,6 +167,16 @@ impl Tensor {
                 ),
                 quants: take(quants, cols / 2, width / 2, groups),
             },
+            Tensor::Packed { packing, data, .. } => Tensor::Packed {
+                shape,
+                packing: *packing,
+                data: take(
+                    data,
+                    packing.row_bytes(cols),
+                    packing.row_bytes(width),
+                    groups,
+                ),
+            },
         }
     }
 
@@ -191,6 +214,10 @@ impl Tensor {
                         &quants[r * cols / 2..][..cols / 2],
                         out,
                     );
+                }
+                Tensor::Packed { packing, data, .. } => {
+                    let bytes = packing.row_bytes(cols);
+                    quant::dequantize_packed_row(*packing, &data[r * bytes..][..bytes], out);
                 }
             }
         }
@@ -248,6 +275,15 @@ pub trait Device {
     /// [`expert_matmul`](Self::expert_matmul) over them. The other
     /// formats every device takes.
     fn takes_nvfp4(&self) -> bool {
+        false
+    }
+
+    /// Whether the device takes weights packed as a file has them, a
+    /// [`Tensor::Packed`], and runs
+    /// [`expert_matmul`](Self::expert_matmul) over them: the experts of a
+    /// model whose file has them in four to six bits a weight would take
+    /// up to twice the memory as `Q8_0`.
+    fn takes_packed(&self) -> bool {
         false
     }
 
