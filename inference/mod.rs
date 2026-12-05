@@ -10,6 +10,7 @@ mod local;
 mod memory;
 pub mod quants;
 pub mod qwen35;
+pub mod qwen4;
 mod sampler;
 mod states;
 #[cfg(test)]
