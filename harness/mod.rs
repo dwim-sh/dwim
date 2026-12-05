@@ -38,6 +38,7 @@
 
 pub mod compaction;
 mod snapshot;
+mod steering;
 mod transcript;
 
 use std::{
@@ -51,12 +52,12 @@ use std::{
 };
 
 use crate::{
-    harness::snapshot::Snapshot,
+    harness::{snapshot::Snapshot, steering::Feature},
     model::{Chunk, Effort, Model, Session, Turn},
     tools::{ToolCall, Tools, bash, plan::Plan, read},
 };
 
-pub use crate::harness::transcript::Transcript;
+pub use crate::harness::{steering::Steering, transcript::Transcript};
 
 /// Most of a project's `AGENTS.md` that goes into the system prompt.
 const MAX_INSTRUCTIONS: usize = 32 << 10;
@@ -584,6 +585,7 @@ pub struct Harness<S: Session> {
     said: Vec<Entry>,
     /// The transcript of the whole session.
     transcript: Transcript,
+    steering: Steering,
 }
 
 /// Where a conversation's time has gone: the model's, by what it was
@@ -631,6 +633,7 @@ impl<S: Session> Harness<S> {
             asked: false,
             said: Vec::new(),
             transcript: Transcript::none(),
+            steering: Steering::default(),
         };
         harness.limit_thoughts(THINKING_BUDGET);
         Ok(harness)
@@ -641,7 +644,12 @@ impl<S: Session> Harness<S> {
     /// and the model goes on to act on what it has thought so far.
     pub fn set_thinking_budget(&mut self, tokens: Option<usize>) {
         self.limit_thoughts(tokens);
-        self.transcript.thinking_budget(tokens);
+        self.transcript.thinking_budget(self.thinking_budget);
+    }
+
+    pub fn set_steering(&mut self, steering: Steering) {
+        self.steering = steering;
+        self.limit_thoughts(self.thinking_budget);
     }
 
     /// Has the session end a thought at `tokens`, the thinking budget, if
@@ -649,7 +657,9 @@ impl<S: Session> Harness<S> {
     /// a tool before the model has called one in the turn, when it is
     /// thinking from memory, and to decide from the results once it has.
     fn limit_thoughts(&mut self, tokens: Option<usize>) {
-        let closing = if self.steps == 0 {
+        let closing = if !self.steers(Feature::Closings) {
+            ""
+        } else if self.steps == 0 {
             RECALL_CLOSING
         } else {
             DECIDE_CLOSING
@@ -723,6 +733,7 @@ impl<S: Session> Harness<S> {
             self.thinking_budget,
             effort,
             system,
+            self.steering,
         );
         self.transcript = transcript;
     }
@@ -740,7 +751,7 @@ impl<S: Session> Harness<S> {
     /// were or brings in another's, which is not a change to make with
     /// edit.
     fn reminder(&mut self, call: &ToolCall, edited: &[String], unplanned: bool) -> Option<String> {
-        if !self.model.is_some_and(Model::needs_steering) {
+        if !self.steers(Feature::Reminders) {
             return None;
         }
         let command = (call.name == "bash")
@@ -777,7 +788,7 @@ impl<S: Session> Harness<S> {
     /// steering.
     fn preamble(&self) -> String {
         let environment = environment(&self.dir);
-        if self.model.is_some_and(Model::needs_steering) {
+        if self.steers(Feature::Rules) {
             format!("{environment}\n\n{RULES}")
         } else {
             environment
@@ -1091,7 +1102,8 @@ impl<S: Session> Harness<S> {
             if reply.calls.is_empty() {
                 if self.go_on() {
                     input = Turn::User(GO_ON.to_string());
-                } else if !stopped
+                } else if self.steers(Feature::StepsLeft)
+                    && !stopped
                     && self.planned
                     && !self.asked
                     && self.tools.plan().under_way().is_some()
@@ -1129,7 +1141,7 @@ impl<S: Session> Harness<S> {
                         let this = Some((call.name.clone(), call.arguments.to_string()));
                         if interrupted {
                             NOT_RUN.to_string()
-                        } else if this == last {
+                        } else if self.steers(Feature::Repeated) && this == last {
                             REPEATED.to_string()
                         } else {
                             last = this;
@@ -1196,13 +1208,15 @@ impl<S: Session> Harness<S> {
             // plan, if this one has grown long.
             if self.tools.plan().done() > done {
                 self.steps = 0;
-                if self.tools.plan().under_way().is_some()
+                if self.steers(Feature::StartOver)
+                    && self.tools.plan().under_way().is_some()
                     && self.session.tokens() > self.session.capacity() / FRESH
                 {
                     compaction::start_over(self, on_event)?;
                 }
             }
-            if self.unchanged >= self.nudge_after
+            if self.steers(Feature::Nudge)
+                && self.unchanged >= self.nudge_after
                 && let Some(last) = outputs.last_mut()
             {
                 last.push_str("\n\n");
@@ -1279,7 +1293,12 @@ impl<S: Session> Harness<S> {
             self.conversation.last(),
             Some(Entry { turn: Turn::Reply { text, .. }, .. }) if said_done(text)
         );
-        if !self.auto || done || !self.called || self.went_on >= AUTO_ROUNDS {
+        if !self.steers(Feature::GoOn)
+            || !self.auto
+            || done
+            || !self.called
+            || self.went_on >= AUTO_ROUNDS
+        {
             return false;
         }
         self.went_on += 1;
@@ -1351,6 +1370,10 @@ impl<S: Session> Harness<S> {
         }
         self.conversation.push(entry);
         Ok(())
+    }
+
+    fn steers(&self, feature: Feature) -> bool {
+        self.steering.steers(feature, self.model)
     }
 }
 
@@ -1451,11 +1474,22 @@ mod tests {
     /// A harness around a scripted model with room for `max_len` tokens,
     /// which says `scripts` in turn and `note` when asked for a note.
     pub fn harness(scripts: &[String], max_len: usize, note: &str) -> Harness<Local<Scripted>> {
+        harness_steered(scripts, max_len, note, "")
+    }
+
+    fn harness_steered(
+        scripts: &[String],
+        max_len: usize,
+        note: &str,
+        off: &str,
+    ) -> Harness<Local<Scripted>> {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        Harness::new(session(scripts, max_len, note), dir, |session| {
+        let mut harness = Harness::new(session(scripts, max_len, note), dir, |session| {
             session.system("Be brief.", |_, _| {})
         })
-        .unwrap()
+        .unwrap();
+        harness.set_steering(off.parse().unwrap());
+        harness
     }
 
     /// A conversation as `harness` has it, opened with its system prompt.
@@ -1895,6 +1929,21 @@ mod tests {
     }
 
     #[test]
+    fn skips_the_nudge_when_it_is_off() {
+        let scripts: Vec<String> = (0..4)
+            .map(|i| reply_calling(10, "bash", "command", &format!("echo {i}")))
+            .chain([reply(10, false)])
+            .collect();
+        let mut harness = harness_steered(&scripts, 100_000, "", "nudge");
+        harness.set_nudge_after(3);
+        send(&mut harness, "go");
+        assert_eq!(harness.stats().calls, 4);
+        assert!(!harness.conversation().any(
+            |turn| matches!(turn, Turn::Results(outputs) if outputs.iter().any(|output| output.contains(NUDGE)))
+        ));
+    }
+
+    #[test]
     fn reminds_the_model_to_change_a_file_after_many_calls_without() {
         // Under a nudge of three: the results of the third call without a
         // change carry the reminder, and the count starts over after it;
@@ -1930,6 +1979,22 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "done\n");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn runs_the_same_call_twice_with_the_repeat_guard_off() {
+        let scripts = [reply(10, true), reply(10, true), reply(10, false)];
+        let mut harness = harness_steered(&scripts, 100_000, "", "repeated");
+        send(&mut harness, "go");
+        assert_eq!(harness.stats().calls, 2);
+        let results: Vec<_> = harness
+            .conversation()
+            .filter_map(|turn| match turn {
+                Turn::Results(outputs) => outputs.first().map(String::as_str),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results, ["ok\n[exit code 0]", "ok\n[exit code 0]"]);
     }
 
     /// A reply after a short thought that calls `tool` with `parameters`.
@@ -2013,6 +2078,23 @@ mod tests {
     }
 
     #[test]
+    fn leaves_the_plan_open_when_steps_left_is_off() {
+        let scripts = [
+            calling("plan", &[("steps", "one\ntwo")]),
+            calling("done", &[("result", "did one")]),
+            reply(10, false),
+        ];
+        let mut harness = harness_steered(&scripts, 100_000, "", "steps-left");
+        let shown = plans(&mut harness, "go");
+        assert_eq!(shown.last().unwrap().under_way(), Some(1));
+        assert!(
+            !harness
+                .conversation()
+                .any(|turn| matches!(turn, Turn::User(message) if message == STEPS_LEFT))
+        );
+    }
+
+    #[test]
     fn asks_after_the_steps_left_when_the_model_stops_short_of_them() {
         // The model finishes the work and replies without saying the last
         // step is done: it is asked once, says so, and replies again.
@@ -2069,6 +2151,23 @@ mod tests {
     }
 
     #[test]
+    fn skips_tool_result_reminders_for_inkling_when_they_are_off() {
+        let scripts = [
+            reply_calling(10, "bash", "command", "cat /dev/null"),
+            reply(10, false),
+        ];
+        let mut harness = harness_steered(&scripts, 100_000, "", "reminders");
+        harness.set_model(Model::InklingMini);
+        send(&mut harness, "go");
+        assert!(fed(&harness).contains(RULES));
+        assert!(
+            harness.conversation().any(
+                |turn| matches!(turn, Turn::Results(outputs) if outputs == &["[exit code 0]"])
+            )
+        );
+    }
+
+    #[test]
     fn reminds_inkling_of_a_rule_in_the_result_of_the_call_that_went_against_it() {
         // Inkling reads a file through bash, then changes it through bash
         // with no plan laid out: each result ends with what to do instead.
@@ -2112,6 +2211,16 @@ mod tests {
         for result in results(Model::Qwen27b) {
             assert!(!result.contains("<system-reminder>"), "{result}");
         }
+    }
+
+    #[test]
+    fn skips_the_rules_for_inkling_when_they_are_off() {
+        let mut harness = harness_steered(&[reply(10, false)], 100_000, "", "rules");
+        harness.set_model(Model::InklingMini);
+        send(&mut harness, "go");
+        let input = fed(&harness);
+        assert!(input.contains("# Environment"));
+        assert!(!input.contains(RULES));
     }
 
     #[test]
@@ -2217,6 +2326,22 @@ mod tests {
     }
 
     #[test]
+    fn keeps_the_conversation_at_a_step_boundary_with_start_over_off() {
+        let scripts = [
+            calling("plan", &[("steps", "find it\nfix it")]),
+            reply_saying(10, 4200, true),
+            calling("done", &[("result", "found it")]),
+            calling("done", &[("result", "fixed it")]),
+            reply(10, false),
+        ];
+        let mut harness = harness_steered(&scripts, 8000, "", "start-over");
+        let (events, _) = send(&mut harness, "go");
+        assert!(!events.contains(&"compacted"), "{events:?}");
+        assert!(harness.session.tokens() > 4000);
+        assert!(harness.tools.plan().finished());
+    }
+
+    #[test]
     fn starts_a_step_in_a_conversation_cleared_down_to_the_plan_once_it_is_long() {
         // The first step ends with the conversation past half the context:
         // the next starts from the plan, the user's message, and the reply
@@ -2270,6 +2395,24 @@ mod tests {
             "{:?}",
             turns[2]
         );
+    }
+
+    #[test]
+    fn ends_the_turn_without_done_with_go_on_off() {
+        let scripts = [reply(10, true), reply(10, false), reply(10, true)];
+        let mut harness = harness_steered(&scripts, 100_000, "", "go-on");
+        harness.set_auto(true);
+        send(&mut harness, "go");
+        assert_eq!(harness.stats().calls, 1);
+        assert!(
+            !harness
+                .conversation()
+                .any(|turn| matches!(turn, Turn::User(message) if message == GO_ON))
+        );
+        assert!(matches!(
+            harness.conversation().last(),
+            Some(Turn::Reply { text, .. }) if !said_done(text)
+        ));
     }
 
     #[test]
@@ -2417,6 +2560,49 @@ mod tests {
         );
         let (events, _) = send(&mut harness, "again");
         assert_eq!(events[..4], ["thought", "text", "call", "output"]);
+    }
+
+    #[test]
+    fn records_the_disabled_steering_in_the_transcript() {
+        let dir = scratch();
+        let path = dir.join("log.jsonl");
+        let mut harness = harness_steered(&[], 100_000, "", "nudge,go-on");
+        harness.keep_transcript(
+            Transcript::create(&path).unwrap(),
+            "tiny",
+            "cpu",
+            Effort::Low,
+            "Be brief.",
+        );
+        drop(harness);
+        let records = records(&path);
+        assert_eq!(records[0]["type"], "start");
+        assert_eq!(
+            records[0]["steering_off"],
+            serde_json::json!(["nudge", "go-on"])
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ends_a_thought_at_the_budget_without_a_closing_with_closings_off() {
+        let scripts = [reply(1000, true), reply(1000, false)];
+        let mut harness = harness_steered(&scripts, 8000, "", "closings");
+        harness.set_thinking_budget(Some(100));
+        assert_eq!(harness.thinking_budget, Some(100));
+        let mut thought = String::new();
+        harness
+            .send("go", |event| {
+                if let Event::Thought(text) = event {
+                    thought.push_str(&text);
+                }
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert!(!thought.contains(RECALL_CLOSING), "{thought}");
+        assert!(!thought.contains(DECIDE_CLOSING), "{thought}");
+        assert!(thought.len() < 1000, "{}", thought.len());
+        assert_eq!(harness.stats().calls, 1);
     }
 
     #[test]

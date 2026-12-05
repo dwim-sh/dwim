@@ -4,11 +4,12 @@ use std::{env, path::PathBuf};
 
 use argh::{EarlyExit, FromArgs};
 use dwim::{
+    harness::Steering,
     model::{Device, Model},
     providers::Kind,
 };
 
-use crate::session::Settings;
+use crate::{config::Config, session::Settings};
 
 /// A coding agent at the command line
 #[derive(FromArgs)]
@@ -82,6 +83,13 @@ pub struct Opts {
     )]
     pub thinking_budget: usize,
 
+    #[argh(
+        option,
+        hidden_help,
+        description = "steering features to turn off for this session"
+    )]
+    pub steering_off: Option<Steering>,
+
     /// how much the model reasons before it replies, as its chat template
     /// asks it to: xhigh, high, medium or low (default: medium for
     /// inkling2-mini, low otherwise)
@@ -133,7 +141,7 @@ impl Opts {
     }
 
     /// How the model runs, as the options set it.
-    pub fn settings(&self) -> Settings {
+    pub fn settings(&self, config: &Config) -> Settings {
         let model = self.model.unwrap_or_default();
         Settings {
             model,
@@ -142,6 +150,7 @@ impl Opts {
             context: self.context,
             sessions: self.sessions,
             thinking_budget: budget(self.thinking_budget),
+            steering: self.steering_off.unwrap_or_else(|| config.steering()),
             effort: self
                 .reasoning_effort
                 .unwrap_or_else(|| model.default_effort()),
@@ -224,5 +233,26 @@ fn temperature(value: &str) -> Result<f32, String> {
     match value.parse::<f32>() {
         Ok(t) if t.is_finite() && t >= 0.0 => Ok(t),
         _ => Err("expected a temperature, a number 0 or more".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_steering_given_on_the_command_line_wins_over_the_config() {
+        let config: Config = serde_json::from_str(r#"{"steering_off": ["nudge"]}"#).unwrap();
+        let settings = |args: &[&str]| Opts::from_args(&["dwim"], args).unwrap().settings(&config);
+
+        assert_eq!(settings(&[]).steering, "nudge".parse::<Steering>().unwrap());
+        assert_eq!(
+            settings(&["--steering-off", "go-on"]).steering,
+            "go-on".parse::<Steering>().unwrap()
+        );
+        assert_eq!(
+            settings(&["--steering-off", ""]).steering,
+            Steering::default()
+        );
     }
 }
