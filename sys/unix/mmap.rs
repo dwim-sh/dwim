@@ -2,7 +2,7 @@
 
 use std::{fs::File, io, ops::Deref, os::unix::io::AsRawFd, ptr, slice};
 
-/// A read-only private mapping of the first `len` bytes of a file.
+/// A read-only mapping of the first `len` bytes of a file.
 ///
 /// Pages are faulted in from the page cache on access. The mapping is
 /// removed on drop.
@@ -18,11 +18,16 @@ unsafe impl Sync for Map {}
 
 impl Map {
     /// Maps the first `len` bytes of `file`, which must be open for
-    /// reading.
+    /// reading, as `opts` say to.
     ///
     /// The file must be at least `len` bytes long: touching a page past its
     /// end raises `SIGBUS`. Fails if `len` is zero.
-    pub fn new(file: &File, len: usize) -> io::Result<Self> {
+    pub fn new(file: &File, len: usize, opts: MmapOpts) -> io::Result<Self> {
+        let sharing = if opts.shared {
+            libc::MAP_SHARED
+        } else {
+            libc::MAP_PRIVATE
+        };
         // SAFETY: a null address lets the kernel choose one, so no existing
         // mapping is replaced; the descriptor is open for the call.
         let map = unsafe {
@@ -30,7 +35,7 @@ impl Map {
                 ptr::null_mut(),
                 len,
                 libc::PROT_READ,
-                libc::MAP_PRIVATE,
+                sharing,
                 file.as_raw_fd(),
                 0,
             )
@@ -70,6 +75,13 @@ impl Drop for Map {
     }
 }
 
+/// How a file is mapped.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MmapOpts {
+    /// `MAP_SHARED` if set, `MAP_PRIVATE` if not.
+    pub shared: bool,
+}
+
 /// The size of a page of memory, which a mapping starts at a multiple of.
 pub fn page() -> usize {
     // SAFETY: `sysconf` reads a constant of the system.
@@ -84,19 +96,22 @@ mod tests {
 
     #[test]
     fn a_map_reads_back_the_bytes_of_its_file() {
-        let path = env::temp_dir().join(format!("dwim-mmap-{}", process::id()));
-        let bytes: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
-        fs::write(&path, &bytes).unwrap();
-        let map = Map::new(&File::open(&path).unwrap(), bytes.len()).unwrap();
-        fs::remove_file(&path).unwrap();
-        assert_eq!(&map[..], &bytes[..]);
+        for shared in [false, true] {
+            let path = env::temp_dir().join(format!("dwim-mmap-{}-{shared}", process::id()));
+            let bytes: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+            fs::write(&path, &bytes).unwrap();
+            let file = File::open(&path).unwrap();
+            let map = Map::new(&file, bytes.len(), MmapOpts { shared }).unwrap();
+            fs::remove_file(&path).unwrap();
+            assert_eq!(&map[..], &bytes[..]);
+        }
     }
 
     #[test]
     fn a_map_of_nothing_is_refused() {
         let path = env::temp_dir().join(format!("dwim-mmap-empty-{}", process::id()));
         fs::write(&path, b"").unwrap();
-        let map = Map::new(&File::open(&path).unwrap(), 0);
+        let map = Map::new(&File::open(&path).unwrap(), 0, MmapOpts::default());
         fs::remove_file(&path).unwrap();
         assert!(map.is_err());
     }

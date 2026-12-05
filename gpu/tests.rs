@@ -7,7 +7,7 @@ use crate::{
         Bytes, CACHE_BLOCK, CONV_KERNEL, Cpu, Device, Kept, Packing, Tensor, cache_bytes, float,
         quant,
     },
-    sys::mmap::Map,
+    sys::mmap::{Map, MmapOpts},
 };
 
 /// Defines a test for each check, run on the device `$open` returns, and
@@ -1384,7 +1384,8 @@ pub fn expert_matmul_mapped_matches_cpu<D: Device>(gpu: &D) {
         let mut file = vec![0xa5; start];
         file.extend_from_slice(&data);
         std::fs::write(&path, &file).unwrap();
-        let map = Map::new(&std::fs::File::open(&path).unwrap(), file.len()).unwrap();
+        let opened = std::fs::File::open(&path).unwrap();
+        let map = Map::new(&opened, file.len(), MmapOpts { shared: true }).unwrap();
         std::fs::remove_file(&path).unwrap();
         let w = Tensor::Packed {
             shape: vec![experts * rows, cols],
