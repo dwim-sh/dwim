@@ -37,7 +37,7 @@ impl Effort {
     }
 
     /// The line the template opens the system prompt with, if any.
-    pub fn instruction(self) -> Option<&'static str> {
+    pub const fn instruction(self) -> Option<&'static str> {
         match self {
             Effort::Xhigh => Some(
                 "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.",

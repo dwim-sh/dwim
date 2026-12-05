@@ -44,10 +44,13 @@ pub fn open(
     Ok(Hosted::new(&HOST, key, model, effort, context, temperature))
 }
 
-/// `model` as OpenRouter names it.
+/// `model` as OpenRouter names it. Qwen4-35B-A3B is named as the others
+/// are: it is not offered there, and whether OpenRouter has it is not
+/// known.
 pub fn model(model: Model) -> &'static str {
     match model {
         Model::Qwen27b => "qwen/qwen3.8-27b",
+        Model::Qwen35b => "qwen/qwen4-35b-a3b",
         Model::QwenMax => "qwen/qwen3.8-2.4t-a95b",
         Model::InklingMini => "thinkingmachines/inkling-2-mini",
         Model::InklingSmall => "thinkingmachines/inkling-2-small",

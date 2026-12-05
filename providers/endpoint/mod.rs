@@ -348,6 +348,7 @@ mod tests {
         for (name, model) in [
             ("/models/Qwen3.8-27B-UD-Q4_K_M.gguf", Some(Model::Qwen27b)),
             ("Qwen/Qwen3.8-2.4T-A95B", Some(Model::QwenMax)),
+            ("unsloth/Qwen4-35B-A3B-GGUF", Some(Model::Qwen35b)),
             ("thinkingmachines/inkling-2-mini", Some(Model::InklingMini)),
             ("unsloth/Inkling-2-Small-GGUF", Some(Model::InklingSmall)),
             ("llama3.3:70b", None),

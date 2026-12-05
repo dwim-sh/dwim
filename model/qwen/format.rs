@@ -16,6 +16,23 @@
 //! template opens the tag for it. It may also call tools, if the system
 //! prompt describes them, by replying with `<tool_call>` blocks. Their
 //! results go back to it in a user turn of `<tool_response>` blocks.
+//!
+//! Qwen4's template writes the same tags with nothing around them, and a
+//! tool's result as a turn of its own:
+//!
+//! ```text
+//! <|im_start|>assistant
+//! <think>The user wants the files.</think><tool_call>
+//! <function=bash>
+//! <parameter=command>
+//! ls
+//! </parameter>
+//! </function>
+//! </tool_call><|im_end|>
+//! <|im_start|>tool
+//! README.md
+//! <|im_end|>
+//! ```
 
 use std::{ops::ControlFlow, sync::Arc};
 
@@ -55,6 +72,17 @@ pub const SPECIAL_TOKENS: [&str; 9] = [
     THINK_END,
 ];
 
+/// Which Qwen models' chat template a conversation is written as.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Template {
+    /// Qwen3.8's: a thought on lines of its own, a blank line before the
+    /// reply, and tools' results as blocks in a user turn.
+    Qwen3,
+    /// Qwen4's: nothing around a thought, and a turn for each tool's
+    /// result.
+    Qwen4,
+}
+
 /// ChatML as a Qwen model's vocabulary has it: the tokenizer, and the ids
 /// of the format's tags, which are special tokens of it. It encodes the
 /// turns of a conversation as the chat template writes them. Cloning one
@@ -62,6 +90,7 @@ pub const SPECIAL_TOKENS: [&str; 9] = [
 #[derive(Clone)]
 pub struct ChatMl {
     pub tokenizer: Arc<Tokenizer>,
+    pub template: Template,
     pub im_start: u32,
     pub im_end: u32,
     pub end_of_text: u32,
@@ -74,9 +103,17 @@ pub struct ChatMl {
 }
 
 impl ChatMl {
-    /// The format over `tokenizer`'s vocabulary, which must have the tags.
+    /// The format as Qwen3.8's template writes it, over `tokenizer`'s
+    /// vocabulary, which must have the tags.
     pub fn new(tokenizer: Tokenizer) -> Result<Self> {
+        Self::of(tokenizer, Template::Qwen3)
+    }
+
+    /// The format as `template` writes it, over `tokenizer`'s vocabulary,
+    /// which must have the tags.
+    pub fn of(tokenizer: Tokenizer, template: Template) -> Result<Self> {
         Ok(Self {
+            template,
             im_start: tokenizer.special(IM_START)?,
             im_end: tokenizer.special(IM_END)?,
             end_of_text: tokenizer.special(END_OF_TEXT)?,
@@ -105,9 +142,18 @@ impl ChatMl {
     /// over.
     fn closed_thought(&self) -> Result<Vec<u32>> {
         let mut tokens = vec![self.think];
-        tokens.extend(self.tokenizer.encode("\n\n")?);
+        tokens.extend(self.between("\n\n")?);
         tokens.push(self.think_end);
         Ok(tokens)
+    }
+
+    /// The tokens of `space`, which Qwen3.8's template writes around a
+    /// thought, and Qwen4's does not.
+    fn between(&self, space: &str) -> Result<Vec<u32>> {
+        match self.template {
+            Template::Qwen3 => self.tokenizer.encode(space),
+            Template::Qwen4 => Ok(Vec::new()),
+        }
     }
 }
 
@@ -126,8 +172,17 @@ impl Format for ChatMl {
         self.turn("user", content)
     }
 
-    /// A `<tool_response>` block for each result, in a user turn.
+    /// A `<tool_response>` block for each result, in a user turn; or as
+    /// Qwen4's template has them, a turn for each.
     fn results(&self, outputs: &[String]) -> Result<Vec<u32>> {
+        if self.template == Template::Qwen4 {
+            let mut turns = Vec::new();
+            for output in outputs {
+                let content = self.tokenizer.encode(&format!("{output}\n"))?;
+                turns.extend(self.turn("tool", content)?);
+            }
+            return Ok(turns);
+        }
         let mut content = Vec::new();
         for (i, output) in outputs.iter().enumerate() {
             if i > 0 {
@@ -149,11 +204,16 @@ impl Format for ChatMl {
     /// the text's leading newlines are left out.
     fn reply(&self, text: &str, calls: &[String]) -> Result<Vec<u32>> {
         let mut content = self.closed_thought()?;
-        let text = text.trim_start_matches('\n');
-        content.extend(self.tokenizer.encode(&format!("\n\n{text}"))?);
+        match self.template {
+            Template::Qwen3 => {
+                let text = text.trim_start_matches('\n');
+                content.extend(self.tokenizer.encode(&format!("\n\n{text}"))?);
+            }
+            Template::Qwen4 => content.extend(self.tokenizer.encode(text.trim())?),
+        }
         for (i, call) in calls.iter().enumerate() {
             if i > 0 {
-                content.extend(self.tokenizer.encode("\n")?);
+                content.extend(self.between("\n")?);
             }
             content.push(self.tool_call);
             content.extend(self.tokenizer.encode(call)?);
@@ -170,10 +230,10 @@ impl Format for ChatMl {
         tokens.extend(self.tokenizer.encode("assistant\n")?);
         if thinking {
             tokens.push(self.think);
-            tokens.extend(self.tokenizer.encode("\n")?);
+            tokens.extend(self.between("\n")?);
         } else {
             tokens.extend(self.closed_thought()?);
-            tokens.extend(self.tokenizer.encode("\n\n")?);
+            tokens.extend(self.between("\n\n")?);
         }
         Ok(tokens)
     }
@@ -181,9 +241,9 @@ impl Format for ChatMl {
     fn end_of_reply(&self, open: bool) -> Result<Vec<u32>> {
         let mut end = Vec::new();
         if open {
-            end.extend(self.tokenizer.encode("\n")?);
+            end.extend(self.between("\n")?);
             end.push(self.think_end);
-            end.extend(self.tokenizer.encode("\n\n")?);
+            end.extend(self.between("\n\n")?);
         }
         end.push(self.im_end);
         end.extend(self.tokenizer.encode("\n")?);
@@ -193,7 +253,7 @@ impl Format for ChatMl {
     fn close_thought(&self, closing: &str) -> Result<Vec<u32>> {
         let mut tokens = self.tokenizer.encode(closing)?;
         tokens.push(self.think_end);
-        tokens.extend(self.tokenizer.encode("\n\n")?);
+        tokens.extend(self.between("\n\n")?);
         Ok(tokens)
     }
 
@@ -383,5 +443,50 @@ impl Reader for Reading {
 
     fn finish(self: Box<Self>) -> (String, Vec<String>) {
         (self.shown, self.calls)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tokens as text, tags and all.
+    fn text(format: &ChatMl, tokens: &[u32]) -> String {
+        let bytes: Vec<u8> = tokens
+            .iter()
+            .flat_map(|&token| format.tokenizer.decode(token).to_vec())
+            .collect();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn writes_a_conversation_as_qwen4s_template_does() {
+        // What the template in Unsloth's file of Qwen4-35B-A3B renders
+        // for the same turns.
+        let format = ChatMl::of(Tokenizer::tiny(), Template::Qwen4).unwrap();
+        let call = "\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n";
+        let mut tokens = format.user("What is here?").unwrap();
+        tokens.extend(format.reply("Looking.\n", &[call.to_string()]).unwrap());
+        tokens.extend(
+            format
+                .results(&["README.md".to_string(), "0".to_string()])
+                .unwrap(),
+        );
+        tokens.extend(format.opening(true).unwrap());
+        assert_eq!(
+            text(&format, &tokens),
+            "<|im_start|>user\nWhat is here?<|im_end|>\n\
+             <|im_start|>assistant\n<think></think>Looking.<tool_call>\n<function=bash>\n\
+             <parameter=command>\nls\n</parameter>\n</function>\n</tool_call><|im_end|>\n\
+             <|im_start|>tool\nREADME.md\n<|im_end|>\n\
+             <|im_start|>tool\n0\n<|im_end|>\n\
+             <|im_start|>assistant\n<think>"
+        );
+        // A reply made without thinking opens with the thought closed.
+        let closed = format.opening(false).unwrap();
+        assert_eq!(
+            text(&format, &closed),
+            "<|im_start|>assistant\n<think></think>"
+        );
     }
 }

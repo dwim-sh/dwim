@@ -7,13 +7,16 @@ use crate::model::{Result, Tokenizer, gguf::Metadata};
 const PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 /// The tokenizer of the vocabulary a GGUF file of a Qwen model carries.
-/// Fails if the file says its text is split another way.
+/// Qwen4's splits text as the ones before it do, and takes a word that is
+/// a token of the vocabulary as that token, whatever the merges would make
+/// of it. Fails if the file says its text is split another way.
 pub fn tokenizer(gguf: &Metadata) -> Result<Tokenizer> {
-    let pre = gguf.str("tokenizer.ggml.pre")?;
-    if !matches!(pre, "qwen2" | "qwen35") {
-        return Err(format!("the '{pre}' pre-tokenizer is not supported").into());
+    let tokenizer = Tokenizer::from_gguf(gguf, PATTERN);
+    match gguf.str("tokenizer.ggml.pre")? {
+        "qwen2" | "qwen35" => tokenizer,
+        "qwen4" => Ok(tokenizer?.with_whole_words()),
+        pre => Err(format!("the '{pre}' pre-tokenizer is not supported").into()),
     }
-    Tokenizer::from_gguf(gguf, PATTERN)
 }
 
 impl Tokenizer {

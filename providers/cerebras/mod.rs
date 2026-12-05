@@ -54,6 +54,7 @@ pub fn open(
 pub fn model(model: Model) -> &'static str {
     match model {
         Model::Qwen27b => "qwen-3.8-27b",
+        Model::Qwen35b => "qwen-4-35b-a3b",
         Model::QwenMax => "qwen-3.8-2.4t-a95b",
         Model::InklingMini => "inkling-2-mini",
         Model::InklingSmall => "inkling-2-small",
