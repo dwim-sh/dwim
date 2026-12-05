@@ -2,9 +2,13 @@
 
 use std::{fs::File, io, ops::Deref, os::unix::io::AsRawFd, ptr, slice};
 
-/// A read-only private mapping of the first `len` bytes of a file.
+/// A read-only shared mapping of the first `len` bytes of a file.
 ///
-/// Pages are faulted in from the page cache on access. The mapping is
+/// Pages are faulted in from the page cache on access, and are the
+/// file's whoever reads them, which is why the mapping is shared: a GPU
+/// that takes the pages of a private mapping for a buffer of its own is
+/// given copies of them, which the system can only keep or write to
+/// swap, where it drops the file's and reads them again. The mapping is
 /// removed on drop.
 pub struct Map {
     ptr: *const u8,
@@ -30,7 +34,7 @@ impl Map {
                 ptr::null_mut(),
                 len,
                 libc::PROT_READ,
-                libc::MAP_PRIVATE,
+                libc::MAP_SHARED,
                 file.as_raw_fd(),
                 0,
             )
