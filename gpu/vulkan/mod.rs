@@ -1158,6 +1158,9 @@ impl Device for Vulkan {
                     format: Format::Nvfp4,
                 }
             }
+            Tensor::Packed { .. } => {
+                unreachable!("{} does not take packed weights", self.name())
+            }
         }
     }
 

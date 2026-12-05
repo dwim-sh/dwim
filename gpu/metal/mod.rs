@@ -12,6 +12,7 @@
 use std::{
     cell::{Cell, RefCell},
     error::Error,
+    ffi::c_void,
     ptr::NonNull,
     slice,
 };
@@ -28,8 +29,8 @@ use objc2_metal::{
 };
 
 use crate::{
-    gpu::{self, CACHE_BLOCK, CONV_KERNEL, Device, Tensor, quant},
-    sys::memory,
+    gpu::{self, Bytes, CACHE_BLOCK, CONV_KERNEL, Device, Packing, Tensor, quant},
+    sys::{memory, mmap},
 };
 
 /// Positions one threadgroup of the attention kernel takes.
@@ -170,6 +171,11 @@ pub struct Weight {
     scales: Option<Object<dyn MTLBuffer>>,
     shape: Vec<usize>,
     format: Format,
+    /// Where the weights start in `buf`, in bytes, which is past its start
+    /// where the buffer is the pages of a mapped file the weights are in.
+    offset: usize,
+    /// The file those pages are of, kept mapped.
+    _mapped: Option<Bytes>,
 }
 
 /// The formats weights come in, as [`Tensor`] has them.
@@ -179,6 +185,7 @@ enum Format {
     Q4_0,
     Q8_0,
     Nvfp4,
+    Packed(Packing),
 }
 
 /// The index of a block-quantized format's kernels in their arrays.
@@ -187,7 +194,9 @@ fn quant_index(format: Format) -> usize {
         Format::Q4_0 => 0,
         Format::Q8_0 => 1,
         Format::Bf16 => unreachable!("not block-quantized"),
-        Format::Nvfp4 => unreachable!("only the experts' matrices are NVFP4"),
+        Format::Nvfp4 | Format::Packed(_) => {
+            unreachable!("only the experts' matrices are NVFP4 or packed")
+        }
     }
 }
 
@@ -228,6 +237,9 @@ struct Kernels {
     /// them, with GPU tile planning, input packing, fused SiTU packing, and
     /// result scattering.
     expert_matmul: [Object<dyn MTLComputePipelineState>; 2],
+    /// The same a pair at a time over weights packed as a file has them:
+    /// Q4_K, Q5_K and Q6_K, in that order.
+    expert_matmul_packed: [Object<dyn MTLComputePipelineState>; 3],
     expert_matmul_mma: Option<[[Object<dyn MTLComputePipelineState>; 2]; 2]>,
     expert_plan: Object<dyn MTLComputePipelineState>,
     expert_pack: Object<dyn MTLComputePipelineState>,
@@ -253,6 +265,13 @@ struct Kernels {
     attention_rel_combine: Object<dyn MTLComputePipelineState>,
     attention_rel_mma: Option<[Object<dyn MTLComputePipelineState>; 2]>,
     route: Object<dyn MTLComputePipelineState>,
+    norm_streams: Object<dyn MTLComputePipelineState>,
+    silu_scaled: Object<dyn MTLComputePipelineState>,
+    mix_streams: Object<dyn MTLComputePipelineState>,
+    add_to_streams: Object<dyn MTLComputePipelineState>,
+    sigmoid_scale_rows: Object<dyn MTLComputePipelineState>,
+    route_softmax: Object<dyn MTLComputePipelineState>,
+    attention_blocks: Object<dyn MTLComputePipelineState>,
     situ: Object<dyn MTLComputePipelineState>,
     weighted_sum: Object<dyn MTLComputePipelineState>,
     /// The copy of a cache's quants, four bytes at a time, and of its
@@ -546,6 +565,11 @@ impl Metal {
                 msl!("expert_matmul", THREADS, "BITS" = 4),
                 msl!("expert_matmul", THREADS, "BITS" = 8),
             ],
+            expert_matmul_packed: [
+                msl!("expert_matmul_packed", THREADS, "BITS" = 4),
+                msl!("expert_matmul_packed", THREADS, "BITS" = 5),
+                msl!("expert_matmul_packed", THREADS, "BITS" = 6),
+            ],
             expert_matmul_mma,
             expert_plan: msl!("expert_plan", THREADS),
             expert_pack: msl!("expert_pack", THREADS),
@@ -566,6 +590,13 @@ impl Metal {
             attention_rel_combine: msl!("attention_rel_combine", ATTENTION_THREADS),
             attention_rel_mma,
             route: msl!("route", SIMD_THREADS),
+            norm_streams: msl!("norm_streams", THREADS),
+            silu_scaled: msl!("silu_scaled", THREADS),
+            mix_streams: msl!("mix_streams", THREADS),
+            add_to_streams: msl!("add_to_streams", THREADS),
+            sigmoid_scale_rows: msl!("sigmoid_scale_rows", THREADS),
+            route_softmax: msl!("route_softmax", SIMD_THREADS),
+            attention_blocks: msl!("attention_blocks", ATTENTION_THREADS),
             situ: msl!("situ", THREADS),
             weighted_sum: msl!("weighted_sum", THREADS),
             copy_words: [
@@ -595,6 +626,42 @@ impl Metal {
             pending: RefCell::new(None),
             committed: RefCell::new(Vec::new()),
         })
+    }
+
+    /// A buffer that is the pages of a mapped file `data` lies in, and
+    /// where `data` starts in it, in bytes: for bytes that are a mapped
+    /// file's own, where Metal takes the pages as they are. The GPU reads
+    /// the file's pages, which the system may drop and read back, where a
+    /// buffer of Metal's own is memory that goes to swap.
+    fn mapped(&self, data: &Bytes) -> Option<(Object<dyn MTLBuffer>, usize)> {
+        let Bytes::Mapped { map, start, len } = data else {
+            return None;
+        };
+        let whole: &[u8] = (**map).as_ref();
+        let page = mmap::page();
+        let first = start / page * page;
+        let end = (start + len).next_multiple_of(page);
+        // A mapping's last page is mapped whole, whatever the file's
+        // length.
+        if !(whole.as_ptr() as usize).is_multiple_of(page)
+            || end > whole.len().next_multiple_of(page)
+        {
+            return None;
+        }
+        // SAFETY: the pages from `first` to `end` are of the mapping, which
+        // the weight that takes the buffer keeps for as long as the buffer;
+        // nothing writes to them, the kernels least of all.
+        let buf = unsafe {
+            let pages = NonNull::new(whole.as_ptr().add(first) as *mut c_void)?;
+            self.device
+                .newBufferWithBytesNoCopy_length_options_deallocator(
+                    pages,
+                    end - first,
+                    MTLResourceOptions::StorageModeShared,
+                    None,
+                )?
+        };
+        Some((buf, start - first))
     }
 
     /// Creates a buffer of `bytes` in memory shared with the GPU, which Metal
@@ -1128,6 +1195,44 @@ struct RouteParams {
     scale: f32,
 }
 
+/// What the kernels over a residual kept as streams are told: how long a
+/// stream is and how many a token has, and the constant each takes, which
+/// is `eps` to the normalization and a scale to the others.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct StreamsParams {
+    len: u32,
+    dim: u32,
+    streams: u32,
+    constant: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NormStreamsParams {
+    dim: u32,
+    streams: u32,
+    eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ScaledParams {
+    len: u32,
+    scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AttentionBlocksParams {
+    n_heads: u32,
+    head_dim: u32,
+    n_kv_heads: u32,
+    pos: u32,
+    listed: u32,
+    block: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SituParams {
@@ -1197,6 +1302,8 @@ struct ExpertParams {
     cols: u32,
     k: u32,
     shared: u32,
+    /// Where packed weights start in their buffer, in bytes.
+    offset: u32,
 }
 
 /// The most of the machine's memory a model may take, as a fraction: the
@@ -1245,7 +1352,30 @@ impl Device for Metal {
         true
     }
 
+    fn takes_packed(&self) -> bool {
+        true
+    }
+
     fn upload(&self, tensor: Tensor) -> Weight {
+        // A packed matrix that is a mapped file's own bytes is run where
+        // it is: the buffer is the pages it lies in.
+        if let Tensor::Packed {
+            shape,
+            packing,
+            data,
+        } = &tensor
+            && let Some((buf, offset)) = self.mapped(data)
+        {
+            assert_eq!(data.len(), shape[0] * packing.row_bytes(shape[1]));
+            return Weight {
+                buf,
+                scales: None,
+                shape: shape.clone(),
+                format: Format::Packed(*packing),
+                offset,
+                _mapped: Some(data.clone()),
+            };
+        }
         let with_bytes = |bytes: &[u8]| unsafe {
             self.device
                 .newBufferWithBytes_length_options(
@@ -1309,12 +1439,22 @@ impl Device for Metal {
                     Format::Nvfp4,
                 )
             }
+            Tensor::Packed {
+                shape,
+                packing,
+                data,
+            } => {
+                assert_eq!(data.len(), shape[0] * packing.row_bytes(shape[1]));
+                (shape, with_bytes(data), None, Format::Packed(*packing))
+            }
         };
         Weight {
             buf,
             scales,
             shape: shape.clone(),
             format,
+            offset: 0,
+            _mapped: None,
         }
     }
 
@@ -1870,11 +2010,35 @@ impl Device for Metal {
         assert_eq!(out.len, pairs * rows);
         let shared = x.len == pairs / k * cols;
         assert!(shared || x.len == pairs * cols);
+        let params = ExpertParams {
+            rows: rows as u32,
+            cols: cols as u32,
+            k: k as u32,
+            shared: shared as u32,
+            offset: w.offset as u32,
+        };
         let which = match w.format {
             Format::Nvfp4 => 0,
             Format::Q8_0 => 1,
+            // Packed weights go a pair at a time whatever the batch.
+            Format::Packed(packing) => {
+                let kernel = match packing {
+                    Packing::Q4K => 0,
+                    Packing::Q5K => 1,
+                    Packing::Q6K => 2,
+                };
+                out.touch();
+                self.dispatch_grid(
+                    &self.kernels.expert_matmul_packed[kernel],
+                    &[&out.buf, &w.buf, &x.buf, &ids.buf, &scale.buf],
+                    &params,
+                    (rows.div_ceil(self.matmul_rows), pairs),
+                    THREADS,
+                );
+                return;
+            }
             Format::Bf16 | Format::Q4_0 => {
-                panic!("the experts' matrices are NVFP4 or Q8_0")
+                panic!("the experts' matrices are NVFP4, Q8_0 or packed")
             }
         };
         // A batch goes expert by expert in tiles on the matrix
@@ -1891,12 +2055,6 @@ impl Device for Metal {
         let kernel = &self.kernels.expert_matmul[which];
         let scales = w.scales.as_ref().expect("quantized weights have scales");
         out.touch();
-        let params = ExpertParams {
-            rows: rows as u32,
-            cols: cols as u32,
-            k: k as u32,
-            shared: shared as u32,
-        };
         self.dispatch_grid(
             kernel,
             &[&out.buf, &w.buf, scales, &x.buf, &ids.buf, &scale.buf],
@@ -1929,7 +2087,7 @@ impl Device for Metal {
         let which = |w: &Weight| match w.format {
             Format::Nvfp4 => Some(0usize),
             Format::Q8_0 => Some(1usize),
-            Format::Bf16 | Format::Q4_0 => None,
+            Format::Bf16 | Format::Q4_0 | Format::Packed(_) => None,
         };
         let (Some(tiled), Some(w_gu), Some(w_down)) = (
             &self.kernels.expert_matmul_mma,
@@ -2573,6 +2731,171 @@ impl Device for Metal {
         );
     }
 
+    fn norm_streams(&self, out: &mut Buffer, x: &Buffer, weight: &Buffer, dim: usize, eps: f32) {
+        assert!(out.len == x.len && x.len.is_multiple_of(weight.len));
+        out.touch();
+        let params = NormStreamsParams {
+            dim: dim as u32,
+            streams: (weight.len / dim) as u32,
+            eps,
+        };
+        self.dispatch(
+            &self.kernels.norm_streams,
+            &[&out.buf, &x.buf, &weight.buf],
+            &params,
+            x.len / dim,
+            THREADS,
+        );
+    }
+
+    fn silu_scaled(&self, x: &mut Buffer, scale: f32) {
+        x.touch();
+        let params = ScaledParams {
+            len: x.len as u32,
+            scale,
+        };
+        self.dispatch(
+            &self.kernels.silu_scaled,
+            &[&x.buf],
+            &params,
+            x.len.div_ceil(THREADS),
+            THREADS,
+        );
+    }
+
+    fn mix_streams(&self, out: &mut Buffer, x: &Buffer, gate: &Buffer, dim: usize) {
+        let streams = x.len / out.len;
+        assert!(x.len == out.len * streams && gate.len == x.len);
+        out.touch();
+        let params = StreamsParams {
+            len: out.len as u32,
+            dim: dim as u32,
+            streams: streams as u32,
+            constant: 0.0,
+        };
+        self.dispatch(
+            &self.kernels.mix_streams,
+            &[&out.buf, &x.buf, &gate.buf],
+            &params,
+            out.len.div_ceil(THREADS),
+            THREADS,
+        );
+    }
+
+    fn add_to_streams(
+        &self,
+        x: &mut Buffer,
+        y: &Buffer,
+        inject: &Buffer,
+        streams: usize,
+        scale: f32,
+    ) {
+        assert_eq!(x.len, y.len * streams);
+        x.touch();
+        let params = StreamsParams {
+            len: x.len as u32,
+            dim: (y.len / (inject.len / streams)) as u32,
+            streams: streams as u32,
+            constant: scale,
+        };
+        self.dispatch(
+            &self.kernels.add_to_streams,
+            &[&x.buf, &y.buf, &inject.buf],
+            &params,
+            x.len.div_ceil(THREADS),
+            THREADS,
+        );
+    }
+
+    fn route_softmax(&self, ids: &mut Buffer, weights: &mut Buffer, logits: &Buffer, k: usize) {
+        let n = ids.len / k;
+        let experts = logits.len / n;
+        assert!(logits.len == n * experts && ids.len == n * k && weights.len == n * k);
+        assert!(
+            experts <= 256 && k <= 32 && k <= experts,
+            "the kernel picks up to 32 of up to 256 experts"
+        );
+        ids.touch();
+        weights.touch();
+        let params = RouteParams {
+            n: n as u32,
+            experts: experts as u32,
+            k: k as u32,
+            scale: 1.0,
+        };
+        self.dispatch(
+            &self.kernels.route_softmax,
+            &[&ids.buf, &weights.buf, &logits.buf],
+            &params,
+            n,
+            SIMD_THREADS,
+        );
+    }
+
+    fn sigmoid_scale_rows(&self, x: &mut Buffer, logits: &Buffer) {
+        assert!(x.len.is_multiple_of(logits.len));
+        x.touch();
+        let params = RowsParams {
+            len: x.len as u32,
+            width: (x.len / logits.len) as u32,
+            k: 0,
+        };
+        self.dispatch(
+            &self.kernels.sigmoid_scale_rows,
+            &[&x.buf, &logits.buf],
+            &params,
+            x.len.div_ceil(THREADS),
+            THREADS,
+        );
+    }
+
+    fn attention_blocks(
+        &self,
+        out: &mut Buffer,
+        q: &Buffer,
+        k_cache: &Cache,
+        v_cache: &Cache,
+        blocks: &Buffer,
+        pos: usize,
+        n_heads: usize,
+        head_dim: usize,
+        n_kv_heads: usize,
+        block: usize,
+    ) {
+        let n = q.len / (n_heads * head_dim);
+        assert_eq!(q.len, n * n_heads * head_dim);
+        assert_eq!(out.len, q.len);
+        assert!(head_dim.is_multiple_of(CACHE_BLOCK) && head_dim <= ATTENTION_THREADS);
+        assert!(
+            n_heads / n_kv_heads <= 8,
+            "the kernel holds up to eight query heads per key/value head"
+        );
+        out.touch();
+        let params = AttentionBlocksParams {
+            n_heads: n_heads as u32,
+            head_dim: head_dim as u32,
+            n_kv_heads: n_kv_heads as u32,
+            pos: pos as u32,
+            listed: (blocks.len / n) as u32,
+            block: block as u32,
+        };
+        self.dispatch(
+            &self.kernels.attention_blocks,
+            &[
+                &out.buf,
+                &q.buf,
+                &k_cache.quants,
+                &k_cache.scales,
+                &v_cache.quants,
+                &v_cache.scales,
+                &blocks.buf,
+            ],
+            &params,
+            n * n_kv_heads,
+            ATTENTION_THREADS,
+        );
+    }
+
     fn situ(&self, out: &mut Buffer, gate_up: &Buffer, width: usize, beta: f32, linear_beta: f32) {
         assert!(gate_up.len == 2 * out.len && out.len.is_multiple_of(width));
         out.touch();
@@ -2721,6 +3044,17 @@ mod tests {
     fn expert_matmul_speed() {
         match super::Metal::new() {
             Ok(gpu) => crate::gpu::tests::expert_matmul_speed(&gpu),
+            Err(e) => eprintln!("skipping: {e}"),
+        }
+    }
+
+    /// Times the experts' matmul over packed weights at Qwen4-35B-A3B's
+    /// shapes; run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn expert_matmul_packed_speed() {
+        match super::Metal::new() {
+            Ok(gpu) => crate::gpu::tests::expert_matmul_packed_speed(&gpu),
             Err(e) => eprintln!("skipping: {e}"),
         }
     }

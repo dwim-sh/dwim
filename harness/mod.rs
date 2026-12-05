@@ -230,7 +230,7 @@ const ACCOUNT_TOKENS: usize = 1024;
 fn instructions(model: Model) -> String {
     match model {
         Model::InklingMini | Model::InklingSmall => INKLING.to_string(),
-        Model::Qwen27b | Model::QwenMax => qwen(),
+        Model::Qwen27b | Model::Qwen35b | Model::QwenMax => qwen(),
     }
 }
 
@@ -322,7 +322,7 @@ Reminder:
 /// instead, so that the prompt is the same from one run to the next.
 pub fn system_prompt(dir: &Path, model: Model, effort: Option<Effort>) -> String {
     let mut prompt = String::new();
-    if let Some(line) = effort.and_then(Effort::instruction) {
+    if let Some(line) = effort.and_then(|effort| model.effort_line(effort)) {
         prompt.push_str(line);
         prompt.push_str("\n\n");
     }
@@ -2553,6 +2553,17 @@ mod tests {
         }
         assert_eq!("medium".parse::<Effort>(), Ok(Effort::Medium));
         assert!("highest".parse::<Effort>().is_err());
+        // Qwen4's template has a line for every effort, the bare setting,
+        // and none for medium, which is asked for as high.
+        for (effort, word) in [
+            (Effort::Xhigh, "xhigh"),
+            (Effort::Medium, "high"),
+            (Effort::Low, "low"),
+        ] {
+            let prompt = system_prompt(dir, Model::Qwen35b, Some(effort));
+            let line = format!("Reasoning effort is set to {word}.\n\n# Tools\n");
+            assert!(prompt.starts_with(&line), "{prompt}");
+        }
     }
 
     #[test]

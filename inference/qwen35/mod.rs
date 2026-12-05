@@ -872,7 +872,7 @@ fn load_layer<D: Device, F: FnMut(usize, usize)>(
 /// checkpoint's grouped order, where head `h` shares key head
 /// `h / (n_v / n_k)`, as indices into the tiled order llama.cpp keeps the
 /// value heads in, where head `j` shares key head `j % n_k`.
-fn untiled(n_k: usize, n_v: usize, per_head: usize) -> Vec<usize> {
+pub fn untiled(n_k: usize, n_v: usize, per_head: usize) -> Vec<usize> {
     let rep = n_v / n_k;
     (0..n_v)
         .flat_map(|h| {
@@ -884,7 +884,7 @@ fn untiled(n_k: usize, n_v: usize, per_head: usize) -> Vec<usize> {
 
 /// Reorders `n_v` heads of `per_head` elements each from the tiled order
 /// into the checkpoint's grouped order, as [`untiled`] says.
-fn untile<T: Clone>(data: &[T], n_k: usize, n_v: usize, per_head: usize) -> Vec<T> {
+pub fn untile<T: Clone>(data: &[T], n_k: usize, n_v: usize, per_head: usize) -> Vec<T> {
     assert_eq!(data.len(), n_v * per_head);
     untiled(n_k, n_v, per_head)
         .into_iter()
@@ -1501,7 +1501,7 @@ impl<D: Device> State<D> {
 /// by, laid out as [`Device::rope`] expects, for positions up to `max_len`
 /// and `rot_dim` rotated elements per head. Each pair of elements rotates at
 /// its own frequency.
-fn rope_table(max_len: usize, rot_dim: usize, theta: f32) -> Vec<f32> {
+pub fn rope_table(max_len: usize, rot_dim: usize, theta: f32) -> Vec<f32> {
     let half = rot_dim / 2;
     let mut table = Vec::with_capacity(max_len * rot_dim);
     for pos in 0..max_len {

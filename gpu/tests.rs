@@ -1,6 +1,14 @@
 //! Checks of a GPU device's operations against the CPU reference.
 
-use crate::gpu::{CACHE_BLOCK, CONV_KERNEL, Cpu, Device, Kept, Tensor, cache_bytes, float, quant};
+use std::sync::Arc;
+
+use crate::{
+    gpu::{
+        Bytes, CACHE_BLOCK, CONV_KERNEL, Cpu, Device, Kept, Packing, Tensor, cache_bytes, float,
+        quant,
+    },
+    sys::mmap::Map,
+};
 
 /// Defines a test for each check, run on the device `$open` returns, and
 /// skipped if it returns an error.
@@ -28,6 +36,8 @@ macro_rules! check_against_cpu {
             conv_matches_cpu,
             delta_net_matches_cpu,
             expert_matmul_matches_cpu,
+            expert_matmul_packed_matches_cpu,
+            expert_matmul_mapped_matches_cpu,
             expert_ffn_matches_cpu,
             mix_matches_cpu,
             mixes_match_cpu,
@@ -35,6 +45,9 @@ macro_rules! check_against_cpu {
             short_conv_fused_matches_cpu,
             attention_rel_matches_cpu,
             route_matches_cpu,
+            streams_match_cpu,
+            route_softmax_matches_cpu,
+            attention_blocks_matches_cpu,
             rows_and_gates_match_cpu,
             read_capped_matches_cpu,
             gate_matches_cpu,
@@ -149,6 +162,35 @@ impl Rng {
             quants: (0..n / 2).map(|_| byte(256.0)).collect(),
         }
     }
+
+    /// A matrix packed as `packing` has it. Any bytes are a block of any
+    /// of the formats: only the f16s that scale a block are chosen, small
+    /// ones, so that the weights come out of a size with other formats'.
+    fn packed(&mut self, shape: &[usize], packing: Packing) -> Tensor {
+        let bytes = packing.block_bytes();
+        let blocks = shape[0] * shape[1] / quant::K_BLOCK;
+        let mut data = Vec::with_capacity(blocks * bytes);
+        for _ in 0..blocks {
+            let at = data.len();
+            data.extend((0..bytes).map(|_| ((self.next() + 1.0) * 128.0) as u8));
+            let mut scale = |data: &mut [u8], offset: usize, size: f32| {
+                let bits = float::to_f16(size * (1.5 + self.next()));
+                data[at + offset..][..2].copy_from_slice(&bits.to_le_bytes());
+            };
+            match packing {
+                Packing::Q4K | Packing::Q5K => {
+                    scale(&mut data, 0, 1e-3);
+                    scale(&mut data, 2, 8e-3);
+                }
+                Packing::Q6K => scale(&mut data, 208, 2e-4),
+            }
+        }
+        Tensor::Packed {
+            shape: shape.to_vec(),
+            packing,
+            data: data.into(),
+        }
+    }
 }
 
 fn clone(t: &Tensor) -> Tensor {
@@ -183,6 +225,15 @@ fn clone(t: &Tensor) -> Tensor {
             shape: shape.clone(),
             scales: scales.clone(),
             quants: quants.clone(),
+        },
+        Tensor::Packed {
+            shape,
+            packing,
+            data,
+        } => Tensor::Packed {
+            shape: shape.clone(),
+            packing: *packing,
+            data: data.clone(),
         },
     }
 }
@@ -476,6 +527,51 @@ fn matmul_speed<D: Device>(
             each * 1e3,
             bytes as f64 / each / 1e9
         );
+    }
+}
+
+/// Times the experts' matrix multiplication over packed weights at
+/// Qwen4-35B-A3B's shapes, 256 experts of which a token goes through
+/// eight, for a token and for a batch, in each of the formats. Only Metal
+/// takes packed weights, which is built on Apple's platforms alone.
+#[cfg(target_vendor = "apple")]
+pub fn expert_matmul_packed_speed<D: Device>(gpu: &D) {
+    let mut rng = Rng(23);
+    let (experts, k) = (256, 8);
+    let scale = buffer(gpu, &vec![1.0; experts]);
+    let sync = gpu.alloc(1);
+    for (rows, cols, packing) in [
+        (512, 2048, Packing::Q4K),
+        (512, 2048, Packing::Q5K),
+        (2048, 512, Packing::Q5K),
+        (2048, 512, Packing::Q6K),
+    ] {
+        let w = gpu.upload(rng.packed(&[experts * rows, cols], packing));
+        for n in [1, 64] {
+            let ids: Vec<f32> = (0..n * k)
+                .map(|i| ((i * 37 + i / k) % experts) as f32)
+                .collect();
+            let ids = buffer(gpu, &ids);
+            let x = buffer(gpu, &rng.floats(n * cols));
+            let mut out = gpu.alloc(n * k * rows);
+            let runs = (256 / n).clamp(4, 200);
+            for _ in 0..runs {
+                gpu.expert_matmul(&mut out, &w, &scale, &x, &ids, k);
+            }
+            gpu.read(&sync);
+            let start = std::time::Instant::now();
+            for _ in 0..runs {
+                gpu.expert_matmul(&mut out, &w, &scale, &x, &ids, k);
+            }
+            gpu.read(&sync);
+            let each = start.elapsed().as_secs_f64() / runs as f64;
+            let flops = 2.0 * (rows * cols * n * k) as f64 / each;
+            eprintln!(
+                "{rows}x{cols} {packing:?} n={n:<3} {:8.3} ms  {:6.2} TFLOP/s",
+                each * 1e3,
+                flops / 1e12
+            );
+        }
     }
 }
 
@@ -1215,6 +1311,106 @@ pub fn expert_matmul_matches_cpu<D: Device>(gpu: &D) {
     }
 }
 
+/// A matrix multiplication by each token's experts over weights packed as
+/// a file has them, in each of the formats: for a few tokens and for a
+/// batch, with the input a row per token and a row per expert, over
+/// matrices of one block to a row and of several.
+pub fn expert_matmul_packed_matches_cpu<D: Device>(gpu: &D) {
+    if !gpu.takes_packed() {
+        return;
+    }
+    let mut rng = Rng(4096);
+    let (experts, k) = (5, 3);
+    let few: Vec<f32> = [0, 4, 2, 2, 0, 1, 4, 4, 1, 1, 2, 0]
+        .iter()
+        .map(|&e| e as f32)
+        .collect();
+    let batch: Vec<f32> = (0..70)
+        .flat_map(|t| [2, if t % 4 == 0 { 4 } else { 0 }, 1 + 3 * (t % 2)])
+        .map(|e| e as f32)
+        .collect();
+    let scale = rng.floats(experts);
+    for ids in [few, batch] {
+        let n = ids.len() / k;
+        for (rows, cols) in [(40, 256), (96, 2048), (300, 512)] {
+            for packing in [Packing::Q4K, Packing::Q5K, Packing::Q6K] {
+                for shared in [true, false] {
+                    let w = rng.packed(&[experts * rows, cols], packing);
+                    let x = rng.floats(if shared { n } else { n * k } * cols);
+                    let mut want = vec![0.0; n * k * rows];
+                    Cpu.expert_matmul(&mut want, &clone(&w), &scale, &x, &ids, k);
+                    let mut out = gpu.alloc(n * k * rows);
+                    let (w, scales) = (gpu.upload(w), buffer(gpu, &scale));
+                    let on_gpu = buffer(gpu, &ids);
+                    gpu.expert_matmul(&mut out, &w, &scales, &buffer(gpu, &x), &on_gpu, k);
+                    let what = format!("{rows}x{cols} n={n} {packing:?} shared={shared}");
+                    close_batch(&gpu.read(&out), &want, &what);
+                }
+            }
+        }
+    }
+}
+
+/// The same over weights that are a mapped file's own bytes, which start
+/// partway into a page of it and run over several: a device that maps
+/// packed weights runs them where they are.
+pub fn expert_matmul_mapped_matches_cpu<D: Device>(gpu: &D) {
+    if !gpu.takes_packed() {
+        return;
+    }
+    let mut rng = Rng(4097);
+    let (experts, k, rows, cols) = (5, 3, 96, 2048);
+    let ids: Vec<f32> = [0, 4, 2, 2, 0, 1, 4, 4, 1]
+        .iter()
+        .map(|&e| e as f32)
+        .collect();
+    let n = ids.len() / k;
+    let scale = rng.floats(experts);
+    let x = rng.floats(n * cols);
+    for (packing, start) in [
+        (Packing::Q4K, 1000),
+        (Packing::Q5K, 40_000),
+        (Packing::Q6K, 0),
+    ] {
+        let Tensor::Packed { data, .. } = rng.packed(&[experts * rows, cols], packing) else {
+            unreachable!()
+        };
+        // A file with the weights after `start` bytes of something else.
+        let path = std::env::temp_dir().join(format!(
+            "dwim-mapped-{}-{start}-{}",
+            std::process::id(),
+            gpu.name().replace(|c: char| !c.is_alphanumeric(), "")
+        ));
+        let mut file = vec![0xa5; start];
+        file.extend_from_slice(&data);
+        std::fs::write(&path, &file).unwrap();
+        let map = Map::new(&std::fs::File::open(&path).unwrap(), file.len()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let w = Tensor::Packed {
+            shape: vec![experts * rows, cols],
+            packing,
+            data: Bytes::Mapped {
+                map: Arc::new(map),
+                start,
+                len: data.len(),
+            },
+        };
+        let mut want = vec![0.0; n * k * rows];
+        Cpu.expert_matmul(&mut want, &clone(&w), &scale, &x, &ids, k);
+        let mut out = gpu.alloc(n * k * rows);
+        let (w, scales) = (gpu.upload(w), buffer(gpu, &scale));
+        gpu.expert_matmul(
+            &mut out,
+            &w,
+            &scales,
+            &buffer(gpu, &x),
+            &buffer(gpu, &ids),
+            k,
+        );
+        close_batch(&gpu.read(&out), &want, &format!("{packing:?} from {start}"));
+    }
+}
+
 /// The experts' feed-forward networks as one operation: over NVFP4 and
 /// Q8_0 weights, of the model's shapes and of ones no tile takes whole,
 /// for a few tokens and for a batch.
@@ -1628,6 +1824,151 @@ pub fn route_matches_cpu<D: Device>(gpu: &D) {
         );
         assert_eq!(gpu.read(&ids), want_ids);
         close(&gpu.read(&weights), &want_weights, 1e-5);
+    }
+}
+
+/// The operations on a residual kept as streams: the normalization, the
+/// mixing into a row, a block's output going back, and the gates beside
+/// them, for a token and for a batch, and for a stream no SIMD group takes
+/// whole.
+pub fn streams_match_cpu<D: Device>(gpu: &D) {
+    let mut rng = Rng(81);
+    for (n, streams, dim) in [(1, 4, 2048), (9, 4, 2048), (3, 2, 100), (70, 3, 256)] {
+        let width = streams * dim;
+        let mut wide = |len: usize, size: f32| -> Vec<f32> {
+            rng.floats(len).iter().map(|x| x * size).collect()
+        };
+        let (x, weight) = (wide(n * width, 3.0), wide(width, 1.0));
+        let mut want = vec![0.0; n * width];
+        Cpu.norm_streams(&mut want, &x, &weight, dim, 1e-6);
+        let mut normed = gpu.alloc(n * width);
+        gpu.norm_streams(
+            &mut normed,
+            &buffer(gpu, &x),
+            &buffer(gpu, &weight),
+            dim,
+            1e-6,
+        );
+        close(&gpu.read(&normed), &want, 1e-4);
+
+        let gate = wide(n * width, 4.0);
+        let mut mixed = vec![0.0; n * dim];
+        Cpu.mix_streams(&mut mixed, &want, &gate, dim);
+        let mut got = gpu.alloc(n * dim);
+        gpu.mix_streams(&mut got, &normed, &buffer(gpu, &gate), dim);
+        close(&gpu.read(&got), &mixed, 1e-4);
+
+        let (y, inject) = (wide(n * dim, 2.0), wide(n * streams, 6.0));
+        let mut want = x.clone();
+        Cpu.add_to_streams(&mut want, &y, &inject, streams, 0.25);
+        let mut got = buffer(gpu, &x);
+        gpu.add_to_streams(
+            &mut got,
+            &buffer(gpu, &y),
+            &buffer(gpu, &inject),
+            streams,
+            0.25,
+        );
+        close(&gpu.read(&got), &want, 1e-4);
+
+        let mut want = x.clone();
+        Cpu.silu_scaled(&mut want, 0.25);
+        let mut got = buffer(gpu, &x);
+        gpu.silu_scaled(&mut got, 0.25);
+        close(&gpu.read(&got), &want, 1e-5);
+
+        let logits = wide(n * streams, 5.0);
+        let mut want = x.clone();
+        Cpu.sigmoid_scale_rows(&mut want, &logits);
+        let mut got = buffer(gpu, &x);
+        gpu.sigmoid_scale_rows(&mut got, &buffer(gpu, &logits));
+        close(&gpu.read(&got), &want, 1e-5);
+    }
+}
+
+/// The router that shares by a softmax: the experts it picks, in order,
+/// and what each counts for, with two logits the same among them.
+pub fn route_softmax_matches_cpu<D: Device>(gpu: &D) {
+    let mut rng = Rng(82);
+    for (experts, k, n) in [
+        (256, 8, 5),
+        (4, 2, 1),
+        (256, 32, 3),
+        (16, 16, 2),
+        (6, 2, 70),
+    ] {
+        let mut logits: Vec<f32> = rng.floats(n * experts).iter().map(|x| x * 6.0).collect();
+        logits[experts - 1] = logits[0];
+        let (mut want_ids, mut want_weights) = (vec![0.0; n * k], vec![0.0; n * k]);
+        Cpu.route_softmax(&mut want_ids, &mut want_weights, &logits, k);
+        let (mut ids, mut weights) = (gpu.alloc(n * k), gpu.alloc(n * k));
+        gpu.route_softmax(&mut ids, &mut weights, &buffer(gpu, &logits), k);
+        assert_eq!(gpu.read(&ids), want_ids);
+        close(&gpu.read(&weights), &want_weights, 1e-5);
+    }
+}
+
+/// Attention over the blocks listed for each token: the model's heads and
+/// narrower ones, a token and a batch, with blocks listed out of order,
+/// rows that list fewer than they hold, and more positions than the kernel
+/// takes in one piece.
+pub fn attention_blocks_matches_cpu<D: Device>(gpu: &D) {
+    let mut rng = Rng(83);
+    for (n_heads, head_dim, n_kv_heads, n, pos, listed, block) in [
+        (16, 256, 2, 1, 4000, 512, 4),
+        (16, 256, 2, 9, 2500, 512, 4),
+        (2, 64, 1, 6, 41, 8, 4),
+        (4, 32, 2, 70, 300, 40, 4),
+        (4, 128, 2, 5, 97, 3, 8),
+        (2, 64, 1, 3, 2, 4, 4),
+    ] {
+        let kv_dim = n_kv_heads * head_dim;
+        let q = rng.floats(n * n_heads * head_dim);
+        let k_cache = rng.floats((pos + n) * kv_dim);
+        let v_cache = rng.floats((pos + n) * kv_dim);
+        // Each token lists blocks that are whole as of it, from one its
+        // position picks backwards and around, as many as there are or
+        // as the row holds, every other token one fewer.
+        let blocks: Vec<f32> = (0..n)
+            .flat_map(|t| {
+                let whole: usize = (pos + t + 1) / block;
+                let stride = whole.saturating_sub(1).max(1);
+                let most: usize = listed - t % 2;
+                (0..listed).map(move |i| {
+                    if i < whole.min(most) {
+                        ((t * 7 + i * stride) % whole) as f32
+                    } else {
+                        -1.0
+                    }
+                })
+            })
+            .collect();
+        let mut want = vec![0.0; q.len()];
+        let (cpu_k, cpu_v) = (
+            cache(&Cpu, &k_cache, pos * kv_dim),
+            cache(&Cpu, &v_cache, pos * kv_dim),
+        );
+        Cpu.attention_blocks(
+            &mut want, &q, &cpu_k, &cpu_v, &blocks, pos, n_heads, head_dim, n_kv_heads, block,
+        );
+        let (k, v) = (
+            cache(gpu, &k_cache, pos * kv_dim),
+            cache(gpu, &v_cache, pos * kv_dim),
+        );
+        let mut out = gpu.alloc(want.len());
+        gpu.attention_blocks(
+            &mut out,
+            &buffer(gpu, &q),
+            &k,
+            &v,
+            &buffer(gpu, &blocks),
+            pos,
+            n_heads,
+            head_dim,
+            n_kv_heads,
+            block,
+        );
+        close(&gpu.read(&out), &want, 1e-4);
     }
 }
 

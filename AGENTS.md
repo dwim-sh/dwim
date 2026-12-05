@@ -55,7 +55,8 @@ in one program. One package: `lib.rs` is the library, `cli/` and
   reads only what it has not read of it
 - `inference/` - running the model on this machine: `gguf`, `quants`,
   `arch` (which architecture a file is of), `qwen35` (the transformer,
-  documented there) and `inkling2` (Inkling 2 Mini's, likewise), `loaded`
+  documented there), `qwen4` (Qwen4-35B-A3B's, likewise) and `inkling2`
+  (Inkling 2 Mini's, likewise), `loaded`
   (loading and sizing), `local`, `sampler`, `states` (saved system
   prompts), `fetch` (downloads into the cache)
 - `model/` - what is known of the model wherever it runs: `session` (the

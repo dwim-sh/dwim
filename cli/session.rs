@@ -140,12 +140,15 @@ pub fn ready(kind: Kind, model: Model) -> bool {
 }
 
 /// Whether `kind` is a provider of `model`: on this machine the ones with
-/// weights, at Cerebras the Qwen model, and anywhere else all of them.
+/// weights, at Cerebras Qwen3.8-27B, on the user's own server any, and at
+/// the other hosts all but Qwen4-35B-A3B, which is not known to be at
+/// either.
 pub fn runs(kind: Kind, model: Model) -> bool {
     match kind {
         Kind::Local => model.weights().is_some(),
         Kind::Cerebras => model == Model::Qwen27b,
-        Kind::OpenRouter | Kind::Vercel | Kind::Endpoint => true,
+        Kind::OpenRouter | Kind::Vercel => model != Model::Qwen35b,
+        Kind::Endpoint => true,
     }
 }
 
@@ -165,7 +168,10 @@ pub fn nowhere(model: Model, config: &Config) -> String {
         );
     }
     match (model, memory::check()) {
-        (Model::Qwen27b | Model::InklingMini, Err(e)) => e.to_string(),
+        (Model::Qwen27b | Model::Qwen35b | Model::InklingMini, Err(e)) => e.to_string(),
+        (Model::Qwen35b, Ok(())) => {
+            format!("{model} runs only on this machine or on a server of your own")
+        }
         (Model::Qwen27b, Ok(())) => {
             format!("{model} runs only at OpenRouter, Vercel or Cerebras")
         }
@@ -396,12 +402,14 @@ pub fn open(
     mut on_status: impl FnMut(Status) + Send + 'static,
 ) -> Result<(Session, String), Box<dyn Error>> {
     let Some(kind) = provider(settings.provider, settings.model)? else {
+        let nowhere = nowhere(settings.model, &Config::load()?);
         let vercel = format!(", or at Vercel by setting {}", vercel::KEY);
         return Err(format!(
-            "{}: run it at OpenRouter by signing in with /login in dwim, or by setting {}{}",
-            nowhere(settings.model, &Config::load()?),
+            "{nowhere}: run it at OpenRouter by signing in with /login in dwim, or by setting {}{}",
             openrouter::KEY,
             match settings.model {
+                // No host is known to have it.
+                Model::Qwen35b => return Err(nowhere.into()),
                 Model::Qwen27b => format!("{vercel}, or at Cerebras by setting {}", cerebras::KEY),
                 Model::QwenMax | Model::InklingSmall | Model::InklingMini => vercel,
             }

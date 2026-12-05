@@ -1,7 +1,7 @@
 //! The architectures dwim runs: how a model's network computes. A model's
 //! weights come as a GGUF file, whose header names the architecture they
 //! are for in its `general.architecture` field: `qwen35` in Qwen3.8-27B's,
-//! and `inkling2_loop` in Inkling 2 Mini's.
+//! `qwen4exp` in Qwen4-35B-A3B's, and `inkling2_loop` in Inkling 2 Mini's.
 //! Each architecture is a module of its own, and this is the one place
 //! that tells them apart; what runs a model after this holds a
 //! [`LanguageModel`], whatever its architecture.
@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::{
     gpu::Device,
-    inference::{Gguf, LanguageModel, Memory, Result, inkling2, qwen35},
+    inference::{Gguf, LanguageModel, Memory, Result, inkling2, qwen4, qwen35},
 };
 
 /// What a file says of its model before it is loaded: the device memory
@@ -40,6 +40,13 @@ pub fn plan(gguf: &Gguf, drafter: Option<&Gguf>, batch: usize) -> Result<Plan> {
                 trained: config.context_length,
             })
         }
+        qwen4::ARCHITECTURE => {
+            let config = qwen4::Config::load(gguf)?;
+            Ok(Plan {
+                memory: config.memory(gguf, batch)?,
+                trained: config.context_length,
+            })
+        }
         other => Err(unsupported(other)),
     }
 }
@@ -65,6 +72,12 @@ pub fn load<D: Device + 'static>(
         inkling2::ARCHITECTURE => Ok(Box::new(inkling2::Model::load(
             gguf,
             drafter,
+            device,
+            context,
+            on_progress,
+        )?)),
+        qwen4::ARCHITECTURE => Ok(Box::new(qwen4::Model::load(
+            gguf,
             device,
             context,
             on_progress,

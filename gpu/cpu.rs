@@ -35,6 +35,10 @@ impl Device for Cpu {
         true
     }
 
+    fn takes_packed(&self) -> bool {
+        true
+    }
+
     fn upload(&self, tensor: Tensor) -> Tensor {
         tensor
     }
@@ -150,6 +154,12 @@ impl Device for Cpu {
                 .zip(quants.par_chunks_exact(cols / 2))
                 .for_each(|((results, scales), quants)| {
                     row_dot(results, &|x| quant::dot_nvfp4(scales, quants, x))
+                }),
+            Tensor::Packed { packing, data, .. } => by_row
+                .par_chunks_exact_mut(n)
+                .zip(data.par_chunks_exact(packing.row_bytes(cols)))
+                .for_each(|(results, row)| {
+                    row_dot(results, &|x| quant::dot_packed(*packing, row, x))
                 }),
         }
         for (r, results) in by_row.chunks_exact(n).enumerate() {
@@ -631,6 +641,10 @@ impl Device for Cpu {
                                     x,
                                 )
                             }
+                            Tensor::Packed { packing, data, .. } => {
+                                let bytes = packing.row_bytes(cols);
+                                quant::dot_packed(*packing, &data[row * bytes..][..bytes], x)
+                            }
                         };
                 }
             });
@@ -670,6 +684,233 @@ impl Device for Cpu {
                 }
             }
         }
+    }
+
+    fn norm_streams(
+        &self,
+        out: &mut Vec<f32>,
+        x: &Vec<f32>,
+        weight: &Vec<f32>,
+        dim: usize,
+        eps: f32,
+    ) {
+        assert_eq!(out.len(), x.len());
+        let weights = weight.chunks_exact(dim).cycle();
+        for ((out, x), weight) in out
+            .chunks_exact_mut(dim)
+            .zip(x.chunks_exact(dim))
+            .zip(weights)
+        {
+            let mean_square = x.iter().map(|v| v * v).sum::<f32>() / dim as f32;
+            let scale = 1.0 / (mean_square + eps).sqrt();
+            for ((o, &v), &w) in out.iter_mut().zip(x).zip(weight) {
+                *o = v * scale * w;
+            }
+        }
+    }
+
+    fn silu_scaled(&self, x: &mut Vec<f32>, scale: f32) {
+        for v in x {
+            let scaled = *v * scale;
+            *v = scaled * sigmoid(scaled);
+        }
+    }
+
+    fn mix_streams(&self, out: &mut Vec<f32>, x: &Vec<f32>, gate: &Vec<f32>, dim: usize) {
+        let streams = x.len() / out.len();
+        assert_eq!(x.len(), out.len() * streams);
+        assert_eq!(gate.len(), x.len());
+        for ((out, x), gate) in out
+            .chunks_exact_mut(dim)
+            .zip(x.chunks_exact(streams * dim))
+            .zip(gate.chunks_exact(streams * dim))
+        {
+            out.fill(0.0);
+            for (x, gate) in x.chunks_exact(dim).zip(gate.chunks_exact(dim)) {
+                for ((o, &v), &g) in out.iter_mut().zip(x).zip(gate) {
+                    *o += v * sigmoid(g);
+                }
+            }
+            for o in out {
+                *o /= streams as f32;
+            }
+        }
+    }
+
+    fn add_to_streams(
+        &self,
+        x: &mut Vec<f32>,
+        y: &Vec<f32>,
+        inject: &Vec<f32>,
+        streams: usize,
+        scale: f32,
+    ) {
+        let dim = y.len() / (inject.len() / streams);
+        assert_eq!(x.len(), y.len() * streams);
+        for ((x, y), inject) in x
+            .chunks_exact_mut(streams * dim)
+            .zip(y.chunks_exact(dim))
+            .zip(inject.chunks_exact(streams))
+        {
+            for (x, &inject) in x.chunks_exact_mut(dim).zip(inject) {
+                let share = 2.0 * sigmoid(scale * inject);
+                for (x, &y) in x.iter_mut().zip(y) {
+                    *x += share * y;
+                }
+            }
+        }
+    }
+
+    fn route_softmax(
+        &self,
+        ids: &mut Vec<f32>,
+        weights: &mut Vec<f32>,
+        logits: &Vec<f32>,
+        k: usize,
+    ) {
+        let experts = logits.len() / (ids.len() / k);
+        for ((logits, ids), weights) in logits
+            .chunks_exact(experts)
+            .zip(ids.chunks_exact_mut(k))
+            .zip(weights.chunks_exact_mut(k))
+        {
+            // The highest logits first, the lower number first of two the
+            // same.
+            let mut order: Vec<usize> = (0..experts).collect();
+            order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+            // A share of the softmax over all, over the sum of the picked,
+            // is the softmax over the picked alone.
+            let mut picked: Vec<f32> = order[..k].iter().map(|&e| logits[e]).collect();
+            softmax(&mut picked);
+            for ((id, weight), (&e, &share)) in ids
+                .iter_mut()
+                .zip(weights.iter_mut())
+                .zip(order.iter().zip(&picked))
+            {
+                *id = e as f32;
+                *weight = share;
+            }
+        }
+    }
+
+    fn sigmoid_scale_rows(&self, x: &mut Vec<f32>, logits: &Vec<f32>) {
+        let width = x.len() / logits.len();
+        for (row, &logit) in x.chunks_exact_mut(width).zip(logits) {
+            let gate = sigmoid(logit);
+            for v in row {
+                *v *= gate;
+            }
+        }
+    }
+
+    fn attention_blocks(
+        &self,
+        out: &mut Vec<f32>,
+        q: &Vec<f32>,
+        k_cache: &Cache,
+        v_cache: &Cache,
+        blocks: &Vec<f32>,
+        pos: usize,
+        n_heads: usize,
+        head_dim: usize,
+        n_kv_heads: usize,
+        block: usize,
+    ) {
+        let group = n_heads / n_kv_heads;
+        let kv_dim = n_kv_heads * head_dim;
+        assert!(head_dim.is_multiple_of(CACHE_BLOCK));
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let n = q.len() / (n_heads * head_dim);
+        let listed = blocks.len() / n;
+        out.par_chunks_exact_mut(head_dim)
+            .zip(q.par_chunks_exact(head_dim))
+            .enumerate()
+            .for_each(|(i, (out, q))| {
+                let (token, head) = (i / n_heads, i % n_heads);
+                let at = pos + token;
+                // The blocks listed, then the positions after the last
+                // block the token ends or is past, as far as the token.
+                let positions: Vec<usize> = blocks[token * listed..][..listed]
+                    .iter()
+                    .filter(|&&b| b >= 0.0)
+                    .flat_map(|&b| (0..block).map(move |j| b as usize * block + j))
+                    .chain((at + 1) / block * block..=at)
+                    .collect();
+                let kv = head / group * head_dim;
+                let mut scores: Vec<f32> = positions
+                    .iter()
+                    .map(|&t| scale * dot_q8(q, k_cache, t * kv_dim + kv))
+                    .collect();
+                softmax(&mut scores);
+                out.fill(0.0);
+                for (&t, &score) in positions.iter().zip(&scores) {
+                    add_scaled_q8(out, score, v_cache, t * kv_dim + kv);
+                }
+            });
+    }
+
+    fn ngram_mix(
+        &self,
+        x: &mut Vec<f32>,
+        key: &Vec<f32>,
+        value: &Vec<f32>,
+        norms: [&Vec<f32>; 3],
+        taps: &Vec<f32>,
+        state: &mut Vec<f32>,
+        dim: usize,
+        dilation: usize,
+        eps: f32,
+    ) {
+        let width = norms[0].len();
+        let n = x.len() / width;
+        let kernel = taps.len() / width;
+        let reach = (kernel - 1) * dilation;
+        assert_eq!(state.len(), reach * width);
+        let (mut keys, mut queries) = (vec![0.0; x.len()], vec![0.0; x.len()]);
+        self.norm_streams(&mut keys, key, norms[0], dim, eps);
+        self.norm_streams(&mut queries, x, norms[1], dim, eps);
+        // The value of each token for each stream, gated.
+        let mut gated = vec![0.0; x.len()];
+        for (t, gated) in gated.chunks_exact_mut(width).enumerate() {
+            let value = &value[t * dim..][..dim];
+            for (s, gated) in gated.chunks_exact_mut(dim).enumerate() {
+                let at = t * width + s * dim;
+                let dot: f32 = keys[at..][..dim]
+                    .iter()
+                    .zip(&queries[at..][..dim])
+                    .map(|(k, q)| k * q)
+                    .sum::<f32>()
+                    / (dim as f32).sqrt();
+                // The square root keeps the dot product's sign, and none
+                // if it is zero.
+                let sign = if dot == 0.0 { 0.0 } else { dot.signum() };
+                let gate = sigmoid(sign * dot.abs().max(1e-6).sqrt());
+                for (g, &v) in gated.iter_mut().zip(value) {
+                    *g = gate * v;
+                }
+            }
+        }
+        // The convolution reads the rows before the batch from the state,
+        // then the batch's own.
+        let mut normed = vec![0.0; n * width];
+        self.norm_streams(&mut normed, &gated, norms[2], dim, eps);
+        let mut rows = std::mem::take(state);
+        rows.extend(normed);
+        for t in 0..n {
+            let x = &mut x[t * width..][..width];
+            for (c, x) in x.iter_mut().enumerate() {
+                let taps = &taps[c * kernel..][..kernel];
+                let sum: f32 = taps
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &tap)| {
+                        tap * rows[(reach + t - (kernel - 1 - k) * dilation) * width + c]
+                    })
+                    .sum();
+                *x += gated[t * width + c] + sum * sigmoid(sum);
+            }
+        }
+        *state = rows[n * width..].to_vec();
     }
 }
 
@@ -744,7 +985,7 @@ fn softplus(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use crate::gpu::{
-        CACHE_BLOCK, Tensor,
+        CACHE_BLOCK, Cpu, Device, Tensor,
         float::{F16_MAX, from_f16, to_f16},
         quant::{self, quantize},
     };
@@ -882,5 +1123,186 @@ mod tests {
         assert_eq!(from_f16(to_f16(1e6)), F16_MAX);
         assert_eq!(from_f16(to_f16(-1e6)), -F16_MAX);
         assert_eq!(from_f16(to_f16(1e-9)), 0.0);
+    }
+
+    /// A cache holding `data`.
+    fn cache(data: &[f32]) -> super::Cache {
+        let mut cache = Cpu.alloc_cache(data.len());
+        Cpu.store(&mut cache, 0, &data.to_vec());
+        cache
+    }
+
+    #[test]
+    fn attention_over_every_block_is_attention() {
+        let (heads, head_dim, kv_heads, block) = (4, 32, 2, 4);
+        // The batch starts and ends inside a block.
+        let (pos, n) = (9, 6);
+        let kv = (pos + n) * kv_heads * head_dim;
+        let (k, v) = (cache(&values(kv, 1)), cache(&values(kv, 2)));
+        let q = values(n * heads * head_dim, 3);
+        let mut dense = vec![0.0; q.len()];
+        Cpu.attention(&mut dense, &q, &k, &v, pos, heads, head_dim, kv_heads);
+        // Each token lists the blocks that are whole as of it, its own
+        // if it ends one, the latest first, and none in what is left of
+        // its row.
+        let listed = (pos + n) / block;
+        let blocks: Vec<f32> = (0..n)
+            .flat_map(|t| {
+                let whole = (pos + t + 1) / block;
+                (0..listed).map(move |i| {
+                    if i < whole {
+                        (whole - 1 - i) as f32
+                    } else {
+                        -1.0
+                    }
+                })
+            })
+            .collect();
+        let mut sparse = vec![0.0; q.len()];
+        Cpu.attention_blocks(
+            &mut sparse,
+            &q,
+            &k,
+            &v,
+            &blocks,
+            pos,
+            heads,
+            head_dim,
+            kv_heads,
+            block,
+        );
+        for (i, (a, b)) in sparse.iter().zip(&dense).enumerate() {
+            assert!((a - b).abs() < 1e-5, "element {i}: {a} vs {b}");
+        }
+        // With no block listed a token sees what there is of its own
+        // block alone, which for the first of a block is itself: its
+        // value, whatever the key.
+        let none = vec![-1.0; n];
+        Cpu.attention_blocks(
+            &mut sparse,
+            &q,
+            &k,
+            &v,
+            &none,
+            pos,
+            heads,
+            head_dim,
+            kv_heads,
+            block,
+        );
+        let at = 12 - pos;
+        let own = v.quants[12 * kv_heads * head_dim..][..head_dim]
+            .iter()
+            .map(|&q| q as f32 * from_f16(v.scales[12 * kv_heads * head_dim / CACHE_BLOCK]));
+        for (a, b) in sparse[at * heads * head_dim..][..head_dim].iter().zip(own) {
+            assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+        }
+        assert!(sparse.iter().zip(&dense).any(|(a, b)| (a - b).abs() > 1e-3));
+    }
+
+    #[test]
+    fn ngram_mix_carries_its_convolution_across_batches() {
+        let (dim, streams, n, kernel, dilation) = (8, 3, 11, 4, 3);
+        let width = dim * streams;
+        let x = values(n * width, 4);
+        let key = values(n * width, 5);
+        let value = values(n * dim, 6);
+        let norms = [values(width, 7), values(width, 8), values(width, 9)];
+        let norms = [&norms[0], &norms[1], &norms[2]];
+        let taps = values(width * kernel, 10);
+        let reach = (kernel - 1) * dilation;
+        let mut whole = x.clone();
+        let mut state = vec![0.0; reach * width];
+        Cpu.ngram_mix(
+            &mut whole, &key, &value, norms, &taps, &mut state, dim, dilation, 1e-6,
+        );
+        // In batches of several sizes, one shorter than the convolution
+        // reaches back.
+        let mut parts = Vec::new();
+        let mut state = vec![0.0; reach * width];
+        let mut done = 0;
+        for len in [2, 1, 8] {
+            let mut part = x[done * width..][..len * width].to_vec();
+            Cpu.ngram_mix(
+                &mut part,
+                &key[done * width..][..len * width].to_vec(),
+                &value[done * dim..][..len * dim].to_vec(),
+                norms,
+                &taps,
+                &mut state,
+                dim,
+                dilation,
+                1e-6,
+            );
+            parts.extend(part);
+            done += len;
+        }
+        for (i, (a, b)) in parts.iter().zip(&whole).enumerate() {
+            assert!((a - b).abs() < 1e-5, "element {i}: {a} vs {b}");
+        }
+        // The convolution reaches back: a later token is not what it
+        // would be as the first.
+        let mut alone = x[5 * width..][..width].to_vec();
+        Cpu.ngram_mix(
+            &mut alone,
+            &key[5 * width..][..width].to_vec(),
+            &value[5 * dim..][..dim].to_vec(),
+            norms,
+            &taps,
+            &mut vec![0.0; reach * width],
+            dim,
+            dilation,
+            1e-6,
+        );
+        assert!(
+            alone
+                .iter()
+                .zip(&whole[5 * width..])
+                .any(|(a, b)| (a - b).abs() > 1e-3)
+        );
+    }
+
+    #[test]
+    fn streams_mix_to_one_and_take_a_block_back() {
+        let (dim, streams, n) = (4, 3, 2);
+        // Streams that are all the same mix to the stream itself, less
+        // what the gate lets through: half of it at a gate of zero.
+        let stream = values(n * dim, 11);
+        let x: Vec<f32> = stream
+            .chunks_exact(dim)
+            .flat_map(|row| row.repeat(streams))
+            .collect();
+        let mut mixed = vec![0.0; n * dim];
+        Cpu.mix_streams(&mut mixed, &x, &vec![0.0; x.len()], dim);
+        for (a, b) in mixed.iter().zip(&stream) {
+            assert!((a - b / 2.0).abs() < 1e-6);
+        }
+        // A stream takes the whole of a block's output where its entry
+        // is zero, and nearly none or twice where it is far from it.
+        let y = values(n * dim, 12);
+        let mut out = vec![0.0; x.len()];
+        let inject = [0.0, -40.0, 40.0].repeat(n);
+        Cpu.add_to_streams(&mut out, &y, &inject, streams, 0.5);
+        for (t, row) in out.chunks_exact(streams * dim).enumerate() {
+            for (s, share) in [1.0, 0.0, 2.0].into_iter().enumerate() {
+                for i in 0..dim {
+                    assert!((row[s * dim + i] - share * y[t * dim + i]).abs() < 1e-6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn route_softmax_picks_the_highest_and_shares_among_them() {
+        let logits = vec![0.5, 3.0, -1.0, 3.0, 2.0, 0.0, 0.0, 0.0, 0.0, 9.0];
+        let (mut ids, mut weights) = (vec![0.0; 6], vec![0.0; 6]);
+        Cpu.route_softmax(&mut ids, &mut weights, &logits, 3);
+        assert_eq!(ids, [1.0, 3.0, 4.0, 4.0, 0.0, 1.0]);
+        for weights in weights.chunks_exact(3) {
+            assert!((weights.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+        }
+        // Two the same share alike, and one a logit lower has 1/e of it.
+        assert_eq!(weights[0], weights[1]);
+        assert!((weights[2] / weights[0] - (-1.0f32).exp()).abs() < 1e-6);
     }
 }

@@ -5,14 +5,18 @@
 //! add an f16 minimum after the scale, 20 bytes, and `Q6_K` blocks hold 256
 //! weights in 210 bytes: the low four bits of each, the high two bits of
 //! each packed four to a byte, sixteen 8-bit scales for sixteen weights
-//! each, and an f16 scale for the block. The last two are not given to a
-//! device: their weights are reconstructed and quantized again as `Q8_0`,
+//! each, and an f16 scale for the block. A matrix of the last two is not
+//! given to a device: its weights are reconstructed and quantized again as `Q8_0`,
 //! which keeps them to within a 254th of each block's largest magnitude,
 //! finer than either format's own steps. NVFP4 blocks hold 64 weights in
 //! 36 bytes: four 8-bit scales, one for sixteen weights each, then each
 //! sixteen's 4-bit floats in eight bytes; they go to a device as they are.
 
-use crate::gpu::{Tensor, float::from_f16, quant};
+use crate::gpu::{
+    Tensor,
+    float::from_f16,
+    quant::{self, Packing},
+};
 
 /// Bytes of a file block of each format.
 pub const Q4_0_BYTES: usize = 18;
@@ -20,8 +24,18 @@ pub const Q4_1_BYTES: usize = 20;
 pub const Q8_0_BYTES: usize = 34;
 pub const Q6_K_BYTES: usize = 210;
 
-/// Weights in a `Q6_K` block.
-pub const Q6_K_BLOCK: usize = 256;
+pub const Q4_K_BYTES: usize = 144;
+pub const Q5_K_BYTES: usize = 176;
+pub const IQ4_NL_BYTES: usize = 18;
+
+/// Weights in a block of `Q4_K`, `Q5_K` or `Q6_K`.
+pub const K_BLOCK: usize = 256;
+pub const Q6_K_BLOCK: usize = K_BLOCK;
+
+/// What the four bits of an `IQ4_NL` weight stand for.
+pub const IQ4_NL_VALUES: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
 
 /// Bytes of a file block of NVFP4, the weights in it, and the scales
 /// ahead of them, one for each [`quant::NVFP4_BLOCK`].
@@ -78,35 +92,32 @@ pub fn dequantize_q8_0(row: &[u8], out: &mut [f32]) {
     }
 }
 
-/// Reconstructs a row of `Q6_K` weights from the file, as llama.cpp's
-/// `dequantize_row_q6_K` does: each half of a block's 128 weights has its
-/// low bits in 64 bytes and its high bits in 32, and the 32 weights
-/// `l + 32k` of the half, for `k` from 0 to 3, come from nibble `k / 2` of
-/// low byte `l + 32 (k % 2)` and bits `2k` and `2k + 1` of high byte `l`,
-/// with scale `2k + l / 16` of the half's eight.
+/// Reconstructs a row of `Q6_K` weights from the file.
 pub fn dequantize_q6_k(row: &[u8], out: &mut [f32]) {
-    assert_eq!(row.len(), out.len() / Q6_K_BLOCK * Q6_K_BYTES);
+    quant::dequantize_packed_row(Packing::Q6K, row, out);
+}
+
+/// Reconstructs a row of `Q4_K` weights from the file.
+pub fn dequantize_q4_k(row: &[u8], out: &mut [f32]) {
+    quant::dequantize_packed_row(Packing::Q4K, row, out);
+}
+
+/// Reconstructs a row of `Q5_K` weights from the file.
+pub fn dequantize_q5_k(row: &[u8], out: &mut [f32]) {
+    quant::dequantize_packed_row(Packing::Q5K, row, out);
+}
+
+/// Reconstructs a row of `IQ4_NL` weights from the file.
+pub fn dequantize_iq4_nl(row: &[u8], out: &mut [f32]) {
+    assert_eq!(row.len(), out.len() / quant::BLOCK * IQ4_NL_BYTES);
     for (block, out) in row
-        .chunks_exact(Q6_K_BYTES)
-        .zip(out.chunks_exact_mut(Q6_K_BLOCK))
+        .chunks_exact(IQ4_NL_BYTES)
+        .zip(out.chunks_exact_mut(quant::BLOCK))
     {
-        let (ql, rest) = block.split_at(128);
-        let (qh, rest) = rest.split_at(64);
-        let (scales, d) = rest.split_at(16);
-        let d = f16(d);
-        for half in 0..2 {
-            let ql = &ql[half * 64..][..64];
-            let qh = &qh[half * 32..][..32];
-            let scales = &scales[half * 8..][..8];
-            let out = &mut out[half * 128..][..128];
-            for l in 0..32 {
-                for k in 0..4 {
-                    let low = ql[l + 32 * (k % 2)] >> (4 * (k / 2)) & 0xf;
-                    let high = qh[l] >> (2 * k) & 3;
-                    let q = (low | high << 4) as i32 - 32;
-                    out[l + 32 * k] = d * scales[2 * k + l / 16] as i8 as f32 * q as f32;
-                }
-            }
+        let d = f16(block);
+        for (j, &q) in block[2..].iter().enumerate() {
+            out[j] = d * IQ4_NL_VALUES[(q & 0xf) as usize] as f32;
+            out[j + quant::BLOCK / 2] = d * IQ4_NL_VALUES[(q >> 4) as usize] as f32;
         }
     }
 }
@@ -329,6 +340,70 @@ mod tests {
             };
             assert_eq!(v, want, "weight {i}");
         }
+    }
+
+    /// The twelve bytes of scales and minimums that give group `g` the
+    /// scale `10 + g` and the minimum `40 + g`, packed as llama.cpp packs
+    /// them.
+    fn k_scales() -> [u8; 12] {
+        let mut bytes = [0u8; 12];
+        for g in 0..8u8 {
+            let (scale, min) = (10 + g, 40 + g);
+            let g = g as usize;
+            if g < 4 {
+                bytes[g] = scale;
+                bytes[g + 4] = min;
+            } else {
+                bytes[g + 4] = (scale & 0xf) | (min & 0xf) << 4;
+                bytes[g - 4] |= (scale >> 4) << 6;
+                bytes[g] |= (min >> 4) << 6;
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn q4_k_and_q5_k_scale_each_group_and_take_its_minimum() {
+        assert_eq!(quant::k_scale_min(&k_scales(), 2), (12, 42));
+        assert_eq!(quant::k_scale_min(&k_scales(), 7), (17, 47));
+        // Weight 5 of group 3 is the high nibble of quant byte 32 + 5, and
+        // weight 9 of group 6 the low nibble of byte 96 + 9.
+        let mut block = vec![0u8; Q4_K_BYTES];
+        block[..2].copy_from_slice(&to_f16(0.5).to_le_bytes());
+        block[2..4].copy_from_slice(&to_f16(0.25).to_le_bytes());
+        block[4..16].copy_from_slice(&k_scales());
+        block[16 + 32 + 5] = 0xb0;
+        block[16 + 96 + 9] = 0x07;
+        let mut out = vec![0.0; K_BLOCK];
+        dequantize_q4_k(&block, &mut out);
+        assert_eq!(out[3 * 32 + 5], 0.5 * 13.0 * 11.0 - 0.25 * 43.0);
+        assert_eq!(out[6 * 32 + 9], 0.5 * 16.0 * 7.0 - 0.25 * 46.0);
+        assert_eq!(out[0], -0.25 * 40.0);
+
+        // The same with fifth bits: bit 3 of high byte 5 and bit 6 of 9.
+        let mut block = vec![0u8; Q5_K_BYTES];
+        block[..2].copy_from_slice(&to_f16(0.5).to_le_bytes());
+        block[2..4].copy_from_slice(&to_f16(0.25).to_le_bytes());
+        block[4..16].copy_from_slice(&k_scales());
+        block[16 + 5] = 1 << 3;
+        block[16 + 9] = 1 << 6;
+        block[48 + 32 + 5] = 0xb0;
+        block[48 + 96 + 9] = 0x07;
+        dequantize_q5_k(&block, &mut out);
+        assert_eq!(out[3 * 32 + 5], 0.5 * 13.0 * 27.0 - 0.25 * 43.0);
+        assert_eq!(out[6 * 32 + 9], 0.5 * 16.0 * 23.0 - 0.25 * 46.0);
+        assert_eq!(out[6 * 32 + 5], -0.25 * 46.0);
+    }
+
+    #[test]
+    fn iq4_nl_picks_its_uneven_values() {
+        let mut block = Vec::new();
+        block.extend_from_slice(&to_f16(0.5).to_le_bytes());
+        block.extend((0..16u8).map(|j| j | (15 - j) << 4));
+        let mut out = vec![0.0; 32];
+        dequantize_iq4_nl(&block, &mut out);
+        assert_eq!((out[0], out[8], out[15]), (-63.5, 0.5, 56.5));
+        assert_eq!((out[16], out[31]), (56.5, -63.5));
     }
 
     #[test]
