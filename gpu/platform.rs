@@ -774,4 +774,65 @@ impl Device for Gpu {
     fn weighted_sum(&self, out: &mut Buffer, y: &Buffer, weights: &Buffer) {
         dispatch!(self, weighted_sum([out], [y], [weights]))
     }
+
+    fn norm_streams(&self, out: &mut Buffer, x: &Buffer, weight: &Buffer, dim: usize, eps: f32) {
+        dispatch!(self, norm_streams([out], [x], [weight], dim, eps))
+    }
+
+    fn silu_scaled(&self, x: &mut Buffer, scale: f32) {
+        dispatch!(self, silu_scaled([x], scale))
+    }
+
+    fn mix_streams(&self, out: &mut Buffer, x: &Buffer, gate: &Buffer, dim: usize) {
+        dispatch!(self, mix_streams([out], [x], [gate], dim))
+    }
+
+    fn add_to_streams(
+        &self,
+        x: &mut Buffer,
+        y: &Buffer,
+        inject: &Buffer,
+        streams: usize,
+        scale: f32,
+    ) {
+        dispatch!(self, add_to_streams([x], [y], [inject], streams, scale))
+    }
+
+    fn route_softmax(&self, ids: &mut Buffer, weights: &mut Buffer, logits: &Buffer, k: usize) {
+        dispatch!(self, route_softmax([ids], [weights], [logits], k))
+    }
+
+    fn sigmoid_scale_rows(&self, x: &mut Buffer, logits: &Buffer) {
+        dispatch!(self, sigmoid_scale_rows([x], [logits]))
+    }
+
+    fn attention_blocks(
+        &self,
+        out: &mut Buffer,
+        q: &Buffer,
+        k_cache: &Cache,
+        v_cache: &Cache,
+        blocks: &Buffer,
+        pos: usize,
+        n_heads: usize,
+        head_dim: usize,
+        n_kv_heads: usize,
+        block: usize,
+    ) {
+        dispatch!(
+            self,
+            attention_blocks(
+                [out],
+                [q],
+                (k_cache),
+                (v_cache),
+                [blocks],
+                pos,
+                n_heads,
+                head_dim,
+                n_kv_heads,
+                block
+            )
+        )
+    }
 }

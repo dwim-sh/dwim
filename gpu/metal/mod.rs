@@ -259,6 +259,13 @@ struct Kernels {
     attention_rel_combine: Object<dyn MTLComputePipelineState>,
     attention_rel_mma: Option<[Object<dyn MTLComputePipelineState>; 2]>,
     route: Object<dyn MTLComputePipelineState>,
+    norm_streams: Object<dyn MTLComputePipelineState>,
+    silu_scaled: Object<dyn MTLComputePipelineState>,
+    mix_streams: Object<dyn MTLComputePipelineState>,
+    add_to_streams: Object<dyn MTLComputePipelineState>,
+    sigmoid_scale_rows: Object<dyn MTLComputePipelineState>,
+    route_softmax: Object<dyn MTLComputePipelineState>,
+    attention_blocks: Object<dyn MTLComputePipelineState>,
     situ: Object<dyn MTLComputePipelineState>,
     weighted_sum: Object<dyn MTLComputePipelineState>,
     /// The copy of a cache's quants, four bytes at a time, and of its
@@ -577,6 +584,13 @@ impl Metal {
             attention_rel_combine: msl!("attention_rel_combine", ATTENTION_THREADS),
             attention_rel_mma,
             route: msl!("route", SIMD_THREADS),
+            norm_streams: msl!("norm_streams", THREADS),
+            silu_scaled: msl!("silu_scaled", THREADS),
+            mix_streams: msl!("mix_streams", THREADS),
+            add_to_streams: msl!("add_to_streams", THREADS),
+            sigmoid_scale_rows: msl!("sigmoid_scale_rows", THREADS),
+            route_softmax: msl!("route_softmax", SIMD_THREADS),
+            attention_blocks: msl!("attention_blocks", ATTENTION_THREADS),
             situ: msl!("situ", THREADS),
             weighted_sum: msl!("weighted_sum", THREADS),
             copy_words: [
@@ -1137,6 +1151,44 @@ struct RouteParams {
     experts: u32,
     k: u32,
     scale: f32,
+}
+
+/// What the kernels over a residual kept as streams are told: how long a
+/// stream is and how many a token has, and the constant each takes, which
+/// is `eps` to the normalization and a scale to the others.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct StreamsParams {
+    len: u32,
+    dim: u32,
+    streams: u32,
+    constant: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NormStreamsParams {
+    dim: u32,
+    streams: u32,
+    eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ScaledParams {
+    len: u32,
+    scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct AttentionBlocksParams {
+    n_heads: u32,
+    head_dim: u32,
+    n_kv_heads: u32,
+    pos: u32,
+    listed: u32,
+    block: u32,
 }
 
 #[repr(C)]
@@ -2610,6 +2662,171 @@ impl Device for Metal {
             &params,
             n,
             SIMD_THREADS,
+        );
+    }
+
+    fn norm_streams(&self, out: &mut Buffer, x: &Buffer, weight: &Buffer, dim: usize, eps: f32) {
+        assert!(out.len == x.len && x.len.is_multiple_of(weight.len));
+        out.touch();
+        let params = NormStreamsParams {
+            dim: dim as u32,
+            streams: (weight.len / dim) as u32,
+            eps,
+        };
+        self.dispatch(
+            &self.kernels.norm_streams,
+            &[&out.buf, &x.buf, &weight.buf],
+            &params,
+            x.len / dim,
+            THREADS,
+        );
+    }
+
+    fn silu_scaled(&self, x: &mut Buffer, scale: f32) {
+        x.touch();
+        let params = ScaledParams {
+            len: x.len as u32,
+            scale,
+        };
+        self.dispatch(
+            &self.kernels.silu_scaled,
+            &[&x.buf],
+            &params,
+            x.len.div_ceil(THREADS),
+            THREADS,
+        );
+    }
+
+    fn mix_streams(&self, out: &mut Buffer, x: &Buffer, gate: &Buffer, dim: usize) {
+        let streams = x.len / out.len;
+        assert!(x.len == out.len * streams && gate.len == x.len);
+        out.touch();
+        let params = StreamsParams {
+            len: out.len as u32,
+            dim: dim as u32,
+            streams: streams as u32,
+            constant: 0.0,
+        };
+        self.dispatch(
+            &self.kernels.mix_streams,
+            &[&out.buf, &x.buf, &gate.buf],
+            &params,
+            out.len.div_ceil(THREADS),
+            THREADS,
+        );
+    }
+
+    fn add_to_streams(
+        &self,
+        x: &mut Buffer,
+        y: &Buffer,
+        inject: &Buffer,
+        streams: usize,
+        scale: f32,
+    ) {
+        assert_eq!(x.len, y.len * streams);
+        x.touch();
+        let params = StreamsParams {
+            len: x.len as u32,
+            dim: (y.len / (inject.len / streams)) as u32,
+            streams: streams as u32,
+            constant: scale,
+        };
+        self.dispatch(
+            &self.kernels.add_to_streams,
+            &[&x.buf, &y.buf, &inject.buf],
+            &params,
+            x.len.div_ceil(THREADS),
+            THREADS,
+        );
+    }
+
+    fn route_softmax(&self, ids: &mut Buffer, weights: &mut Buffer, logits: &Buffer, k: usize) {
+        let n = ids.len / k;
+        let experts = logits.len / n;
+        assert!(logits.len == n * experts && ids.len == n * k && weights.len == n * k);
+        assert!(
+            experts <= 256 && k <= 32 && k <= experts,
+            "the kernel picks up to 32 of up to 256 experts"
+        );
+        ids.touch();
+        weights.touch();
+        let params = RouteParams {
+            n: n as u32,
+            experts: experts as u32,
+            k: k as u32,
+            scale: 1.0,
+        };
+        self.dispatch(
+            &self.kernels.route_softmax,
+            &[&ids.buf, &weights.buf, &logits.buf],
+            &params,
+            n,
+            SIMD_THREADS,
+        );
+    }
+
+    fn sigmoid_scale_rows(&self, x: &mut Buffer, logits: &Buffer) {
+        assert!(x.len.is_multiple_of(logits.len));
+        x.touch();
+        let params = RowsParams {
+            len: x.len as u32,
+            width: (x.len / logits.len) as u32,
+            k: 0,
+        };
+        self.dispatch(
+            &self.kernels.sigmoid_scale_rows,
+            &[&x.buf, &logits.buf],
+            &params,
+            x.len.div_ceil(THREADS),
+            THREADS,
+        );
+    }
+
+    fn attention_blocks(
+        &self,
+        out: &mut Buffer,
+        q: &Buffer,
+        k_cache: &Cache,
+        v_cache: &Cache,
+        blocks: &Buffer,
+        pos: usize,
+        n_heads: usize,
+        head_dim: usize,
+        n_kv_heads: usize,
+        block: usize,
+    ) {
+        let n = q.len / (n_heads * head_dim);
+        assert_eq!(q.len, n * n_heads * head_dim);
+        assert_eq!(out.len, q.len);
+        assert!(head_dim.is_multiple_of(CACHE_BLOCK) && head_dim <= ATTENTION_THREADS);
+        assert!(
+            n_heads / n_kv_heads <= 8,
+            "the kernel holds up to eight query heads per key/value head"
+        );
+        out.touch();
+        let params = AttentionBlocksParams {
+            n_heads: n_heads as u32,
+            head_dim: head_dim as u32,
+            n_kv_heads: n_kv_heads as u32,
+            pos: pos as u32,
+            listed: (blocks.len / n) as u32,
+            block: block as u32,
+        };
+        self.dispatch(
+            &self.kernels.attention_blocks,
+            &[
+                &out.buf,
+                &q.buf,
+                &k_cache.quants,
+                &k_cache.scales,
+                &v_cache.quants,
+                &v_cache.scales,
+                &blocks.buf,
+            ],
+            &params,
+            n * n_kv_heads,
+            ATTENTION_THREADS,
         );
     }
 
