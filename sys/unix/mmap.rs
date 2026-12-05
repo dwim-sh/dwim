@@ -45,6 +45,12 @@ impl Map {
     }
 }
 
+impl AsRef<[u8]> for Map {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
 impl Deref for Map {
     type Target = [u8];
 
@@ -62,6 +68,12 @@ impl Drop for Map {
             libc::munmap(self.ptr as *mut libc::c_void, self.len);
         }
     }
+}
+
+/// The size of a page of memory, which a mapping starts at a multiple of.
+pub fn page() -> usize {
+    // SAFETY: `sysconf` reads a constant of the system.
+    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
 }
 
 #[cfg(test)]

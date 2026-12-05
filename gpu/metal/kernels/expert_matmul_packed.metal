@@ -23,6 +23,9 @@ struct Params {
     // Experts per token, and whether the input is a row per token.
     uint k;
     uint shared;
+    // Where the weights start in their buffer, in bytes: past its start
+    // where the buffer is the pages of a mapped file they are in.
+    uint offset;
 };
 
 // The f16 at two bytes, which need not be aligned.
@@ -134,7 +137,7 @@ kernel void expert_matmul_packed(
     uint expert = uint(ids[pair]);
     ulong row = ulong(expert) * p.rows + r;
     const device float4* xr = x + (p.shared != 0 ? pair / p.k : pair) * (p.cols / 4);
-    const device uchar* wr = w + row * (p.cols / 256) * BYTES;
+    const device uchar* wr = w + p.offset + row * (p.cols / 256) * BYTES;
     uint groups = p.cols / 32;
     float acc = 0.0f;
     for (uint g = lane; g < groups; g += width) {

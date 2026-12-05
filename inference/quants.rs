@@ -150,16 +150,6 @@ pub fn nvfp4(data: &[u8], rows: usize, cols: usize) -> Tensor {
     }
 }
 
-/// A matrix of `Q4_K`, `Q5_K` or `Q6_K` as the file has it.
-pub fn packed(data: &[u8], rows: usize, cols: usize, packing: Packing) -> Tensor {
-    assert_eq!(data.len(), rows * packing.row_bytes(cols));
-    Tensor::Packed {
-        shape: vec![rows, cols],
-        packing,
-        data: data.to_vec(),
-    }
-}
-
 /// A `Q4_0` matrix from the file, its quants and scales parted.
 pub fn q4_0(data: &[u8], rows: usize, cols: usize) -> Tensor {
     let blocks = quant::blocks(cols);

@@ -1,7 +1,13 @@
 //! Checks of a GPU device's operations against the CPU reference.
 
-use crate::gpu::{
-    CACHE_BLOCK, CONV_KERNEL, Cpu, Device, Kept, Packing, Tensor, cache_bytes, float, quant,
+use std::sync::Arc;
+
+use crate::{
+    gpu::{
+        Bytes, CACHE_BLOCK, CONV_KERNEL, Cpu, Device, Kept, Packing, Tensor, cache_bytes, float,
+        quant,
+    },
+    sys::mmap::Map,
 };
 
 /// Defines a test for each check, run on the device `$open` returns, and
@@ -31,6 +37,7 @@ macro_rules! check_against_cpu {
             delta_net_matches_cpu,
             expert_matmul_matches_cpu,
             expert_matmul_packed_matches_cpu,
+            expert_matmul_mapped_matches_cpu,
             expert_ffn_matches_cpu,
             mix_matches_cpu,
             mixes_match_cpu,
@@ -181,7 +188,7 @@ impl Rng {
         Tensor::Packed {
             shape: shape.to_vec(),
             packing,
-            data,
+            data: data.into(),
         }
     }
 }
@@ -1296,6 +1303,66 @@ pub fn expert_matmul_packed_matches_cpu<D: Device>(gpu: &D) {
                 }
             }
         }
+    }
+}
+
+/// The same over weights that are a mapped file's own bytes, which start
+/// partway into a page of it and run over several: a device that maps
+/// packed weights runs them where they are.
+pub fn expert_matmul_mapped_matches_cpu<D: Device>(gpu: &D) {
+    if !gpu.takes_packed() {
+        return;
+    }
+    let mut rng = Rng(4097);
+    let (experts, k, rows, cols) = (5, 3, 96, 2048);
+    let ids: Vec<f32> = [0, 4, 2, 2, 0, 1, 4, 4, 1]
+        .iter()
+        .map(|&e| e as f32)
+        .collect();
+    let n = ids.len() / k;
+    let scale = rng.floats(experts);
+    let x = rng.floats(n * cols);
+    for (packing, start) in [
+        (Packing::Q4K, 1000),
+        (Packing::Q5K, 40_000),
+        (Packing::Q6K, 0),
+    ] {
+        let Tensor::Packed { data, .. } = rng.packed(&[experts * rows, cols], packing) else {
+            unreachable!()
+        };
+        // A file with the weights after `start` bytes of something else.
+        let path = std::env::temp_dir().join(format!(
+            "dwim-mapped-{}-{start}-{}",
+            std::process::id(),
+            gpu.name().replace(|c: char| !c.is_alphanumeric(), "")
+        ));
+        let mut file = vec![0xa5; start];
+        file.extend_from_slice(&data);
+        std::fs::write(&path, &file).unwrap();
+        let map = Map::new(&std::fs::File::open(&path).unwrap(), file.len()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let w = Tensor::Packed {
+            shape: vec![experts * rows, cols],
+            packing,
+            data: Bytes::Mapped {
+                map: Arc::new(map),
+                start,
+                len: data.len(),
+            },
+        };
+        let mut want = vec![0.0; n * k * rows];
+        Cpu.expert_matmul(&mut want, &clone(&w), &scale, &x, &ids, k);
+        let mut out = gpu.alloc(n * k * rows);
+        let (w, scales) = (gpu.upload(w), buffer(gpu, &scale));
+        gpu.expert_matmul(
+            &mut out,
+            &w,
+            &scales,
+            &buffer(gpu, &x),
+            &buffer(gpu, &ids),
+            k,
+        );
+        close_batch(&gpu.read(&out), &want, &format!("{packing:?} from {start}"));
     }
 }
 

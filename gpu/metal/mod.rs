@@ -12,6 +12,7 @@
 use std::{
     cell::{Cell, RefCell},
     error::Error,
+    ffi::c_void,
     ptr::NonNull,
     slice,
 };
@@ -28,8 +29,8 @@ use objc2_metal::{
 };
 
 use crate::{
-    gpu::{self, CACHE_BLOCK, CONV_KERNEL, Device, Packing, Tensor, quant},
-    sys::memory,
+    gpu::{self, Bytes, CACHE_BLOCK, CONV_KERNEL, Device, Packing, Tensor, quant},
+    sys::{memory, mmap},
 };
 
 /// Positions one threadgroup of the attention kernel takes.
@@ -170,6 +171,11 @@ pub struct Weight {
     scales: Option<Object<dyn MTLBuffer>>,
     shape: Vec<usize>,
     format: Format,
+    /// Where the weights start in `buf`, in bytes, which is past its start
+    /// where the buffer is the pages of a mapped file the weights are in.
+    offset: usize,
+    /// The file those pages are of, kept mapped.
+    _mapped: Option<Bytes>,
 }
 
 /// The formats weights come in, as [`Tensor`] has them.
@@ -620,6 +626,42 @@ impl Metal {
             pending: RefCell::new(None),
             committed: RefCell::new(Vec::new()),
         })
+    }
+
+    /// A buffer that is the pages of a mapped file `data` lies in, and
+    /// where `data` starts in it, in bytes: for bytes that are a mapped
+    /// file's own, where Metal takes the pages as they are. The GPU reads
+    /// the file's pages, which the system may drop and read back, where a
+    /// buffer of Metal's own is memory that goes to swap.
+    fn mapped(&self, data: &Bytes) -> Option<(Object<dyn MTLBuffer>, usize)> {
+        let Bytes::Mapped { map, start, len } = data else {
+            return None;
+        };
+        let whole: &[u8] = (**map).as_ref();
+        let page = mmap::page();
+        let first = start / page * page;
+        let end = (start + len).next_multiple_of(page);
+        // A mapping's last page is mapped whole, whatever the file's
+        // length.
+        if !(whole.as_ptr() as usize).is_multiple_of(page)
+            || end > whole.len().next_multiple_of(page)
+        {
+            return None;
+        }
+        // SAFETY: the pages from `first` to `end` are of the mapping, which
+        // the weight that takes the buffer keeps for as long as the buffer;
+        // nothing writes to them, the kernels least of all.
+        let buf = unsafe {
+            let pages = NonNull::new(whole.as_ptr().add(first) as *mut c_void)?;
+            self.device
+                .newBufferWithBytesNoCopy_length_options_deallocator(
+                    pages,
+                    end - first,
+                    MTLResourceOptions::StorageModeShared,
+                    None,
+                )?
+        };
+        Some((buf, start - first))
     }
 
     /// Creates a buffer of `bytes` in memory shared with the GPU, which Metal
@@ -1260,6 +1302,8 @@ struct ExpertParams {
     cols: u32,
     k: u32,
     shared: u32,
+    /// Where packed weights start in their buffer, in bytes.
+    offset: u32,
 }
 
 /// The most of the machine's memory a model may take, as a fraction: the
@@ -1313,6 +1357,25 @@ impl Device for Metal {
     }
 
     fn upload(&self, tensor: Tensor) -> Weight {
+        // A packed matrix that is a mapped file's own bytes is run where
+        // it is: the buffer is the pages it lies in.
+        if let Tensor::Packed {
+            shape,
+            packing,
+            data,
+        } = &tensor
+            && let Some((buf, offset)) = self.mapped(data)
+        {
+            assert_eq!(data.len(), shape[0] * packing.row_bytes(shape[1]));
+            return Weight {
+                buf,
+                scales: None,
+                shape: shape.clone(),
+                format: Format::Packed(*packing),
+                offset,
+                _mapped: Some(data.clone()),
+            };
+        }
         let with_bytes = |bytes: &[u8]| unsafe {
             self.device
                 .newBufferWithBytes_length_options(
@@ -1390,6 +1453,8 @@ impl Device for Metal {
             scales,
             shape: shape.clone(),
             format,
+            offset: 0,
+            _mapped: None,
         }
     }
 
@@ -1950,6 +2015,7 @@ impl Device for Metal {
             cols: cols as u32,
             k: k as u32,
             shared: shared as u32,
+            offset: w.offset as u32,
         };
         let which = match w.format {
             Format::Nvfp4 => 0,

@@ -17,11 +17,12 @@ use std::{
     io,
     ops::Deref,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use crate::{
     gpu::{
-        Packing, Tensor,
+        Bytes, Packing, Tensor,
         float::{bf16, from_f16, to_bf16},
         quant,
     },
@@ -138,7 +139,7 @@ pub struct Gguf {
 
 /// One of a model's files, and where its tensors' data starts.
 struct Part {
-    map: Map,
+    map: Arc<Map>,
     data_start: usize,
 }
 
@@ -259,23 +260,35 @@ impl Gguf {
         })
     }
 
-    /// Copies out the matrices of a layer's experts, which the file has
-    /// one after another in a tensor of three dimensions, as one matrix
-    /// of all their rows, the first expert's first: in NVFP4 or `Q8_0`,
-    /// or packed in `Q4_K`, `Q5_K` or `Q6_K`, as the file has them.
-    /// Returns how many experts there are with it.
+    /// The matrices of a layer's experts, which the file has one after
+    /// another in a tensor of three dimensions, as one matrix of all
+    /// their rows, the first expert's first: copied out in NVFP4 or
+    /// `Q8_0`, or packed in `Q4_K`, `Q5_K` or `Q6_K` as the file has them,
+    /// where it is mapped. Returns how many experts there are with it.
     pub fn experts(&self, name: &str) -> Result<(Tensor, usize)> {
         let info = self.info(name)?;
         let &[cols, rows, experts] = info.dims.as_slice() else {
             return Err(format!("tensor '{name}' is not a matrix per expert").into());
         };
         let bytes = self.bytes(name)?;
+        let packed = |packing: Packing| {
+            let part = &self.parts[info.part];
+            Tensor::Packed {
+                shape: vec![experts * rows, cols],
+                packing,
+                data: Bytes::Mapped {
+                    map: part.map.clone(),
+                    start: part.data_start + info.offset as usize,
+                    len: bytes.len(),
+                },
+            }
+        };
         let tensor = match info.dtype {
             NVFP4 => quants::nvfp4(bytes, experts * rows, cols),
             Q8_0 => quants::q8_0(bytes, experts * rows, cols),
-            Q4_K => quants::packed(bytes, experts * rows, cols, Packing::Q4K),
-            Q5_K => quants::packed(bytes, experts * rows, cols, Packing::Q5K),
-            Q6_K => quants::packed(bytes, experts * rows, cols, Packing::Q6K),
+            Q4_K => packed(Packing::Q4K),
+            Q5_K => packed(Packing::Q5K),
+            Q6_K => packed(Packing::Q6K),
             other => {
                 return Err(format!(
                     "tensor '{name}' is of type {other}, which no device takes for experts"
@@ -331,7 +344,7 @@ fn read_part(path: &Path, number: usize) -> Result<(Metadata, BTreeMap<String, I
         .unwrap_or(32) as usize;
     let data_start = r.position().div_ceil(alignment) * alignment;
     let part = Part {
-        map: Map::new(&file, len)?,
+        map: Arc::new(Map::new(&file, len)?),
         data_start,
     };
     Ok((meta, tensors, part))

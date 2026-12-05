@@ -14,6 +14,8 @@ pub mod platform;
 pub mod quant;
 pub mod vulkan;
 
+use std::{ops::Deref, sync::Arc};
+
 pub use cpu::Cpu;
 pub use platform::Gpu;
 pub use quant::Packing;
@@ -40,6 +42,40 @@ pub const CONV_KERNEL: usize = 4;
 /// Activations a block of a key or value cache holds: 8-bit integers
 /// sharing an f16 scale, as [`quant::quantize`] makes them.
 pub const CACHE_BLOCK: usize = 32;
+
+/// The bytes of a packed matrix: a copy of them, or the file's own where
+/// it is mapped into memory, which stays mapped as long as this does. A
+/// device that shares the host's memory runs a mapped matrix where it is,
+/// so that the host can drop pages of it and read them again from the
+/// file, where pages of a copy would go to swap.
+#[derive(Clone)]
+pub enum Bytes {
+    Owned(Vec<u8>),
+    /// `len` bytes from `start` of a file mapped whole, from the start of
+    /// a page.
+    Mapped {
+        map: Arc<dyn AsRef<[u8]> + Send + Sync>,
+        start: usize,
+        len: usize,
+    },
+}
+
+impl Deref for Bytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Bytes::Owned(bytes) => bytes,
+            Bytes::Mapped { map, start, len } => &(**map).as_ref()[*start..*start + *len],
+        }
+    }
+}
+
+impl From<Vec<u8>> for Bytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Bytes::Owned(bytes)
+    }
+}
 
 /// A weight matrix on the host, of shape `[rows, cols]`: raw bf16 bits, or
 /// rows of 4-bit or 8-bit blocks with their scales apart, as [`quant`] lays
@@ -69,7 +105,7 @@ pub enum Tensor {
     Packed {
         shape: Vec<usize>,
         packing: Packing,
-        data: Vec<u8>,
+        data: Bytes,
     },
 }
 
@@ -119,7 +155,7 @@ impl Tensor {
             Tensor::Packed { packing, data, .. } => Tensor::Packed {
                 shape,
                 packing: *packing,
-                data: take(data, packing.row_bytes(cols), rows),
+                data: take(data, packing.row_bytes(cols), rows).into(),
             },
         }
     }
@@ -175,7 +211,8 @@ impl Tensor {
                     packing.row_bytes(cols),
                     packing.row_bytes(width),
                     groups,
-                ),
+                )
+                .into(),
             },
         }
     }

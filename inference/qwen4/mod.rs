@@ -301,8 +301,11 @@ impl Config {
     /// The device memory the model in `gguf`, configured as this, takes on
     /// a device that takes its experts as the file has them: `per_sequence`
     /// is for a sequence's recurrent states, and `per_token` for the
-    /// key/value caches and the rotary position table. Fails if the file
-    /// does not say how big one of its tensors is.
+    /// key/value caches and the rotary position table. The experts count
+    /// whether the device holds them or runs them where the file is
+    /// mapped: the host wants them in memory either way, and a context
+    /// sized as if they took none would leave them no room. Fails if the
+    /// file does not say how big one of its tensors is.
     pub fn memory(&self, gguf: &Gguf, batch: usize) -> Result<Memory> {
         let c = self;
         // Every tensor goes to the device but the two tables looked up on
