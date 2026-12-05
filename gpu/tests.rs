@@ -530,6 +530,51 @@ fn matmul_speed<D: Device>(
     }
 }
 
+/// Times the experts' matrix multiplication over packed weights at
+/// Qwen4-35B-A3B's shapes, 256 experts of which a token goes through
+/// eight, for a token and for a batch, in each of the formats. Only Metal
+/// takes packed weights, which is built on Apple's platforms alone.
+#[cfg(target_vendor = "apple")]
+pub fn expert_matmul_packed_speed<D: Device>(gpu: &D) {
+    let mut rng = Rng(23);
+    let (experts, k) = (256, 8);
+    let scale = buffer(gpu, &vec![1.0; experts]);
+    let sync = gpu.alloc(1);
+    for (rows, cols, packing) in [
+        (512, 2048, Packing::Q4K),
+        (512, 2048, Packing::Q5K),
+        (2048, 512, Packing::Q5K),
+        (2048, 512, Packing::Q6K),
+    ] {
+        let w = gpu.upload(rng.packed(&[experts * rows, cols], packing));
+        for n in [1, 64] {
+            let ids: Vec<f32> = (0..n * k)
+                .map(|i| ((i * 37 + i / k) % experts) as f32)
+                .collect();
+            let ids = buffer(gpu, &ids);
+            let x = buffer(gpu, &rng.floats(n * cols));
+            let mut out = gpu.alloc(n * k * rows);
+            let runs = (256 / n).clamp(4, 200);
+            for _ in 0..runs {
+                gpu.expert_matmul(&mut out, &w, &scale, &x, &ids, k);
+            }
+            gpu.read(&sync);
+            let start = std::time::Instant::now();
+            for _ in 0..runs {
+                gpu.expert_matmul(&mut out, &w, &scale, &x, &ids, k);
+            }
+            gpu.read(&sync);
+            let each = start.elapsed().as_secs_f64() / runs as f64;
+            let flops = 2.0 * (rows * cols * n * k) as f64 / each;
+            eprintln!(
+                "{rows}x{cols} {packing:?} n={n:<3} {:8.3} ms  {:6.2} TFLOP/s",
+                each * 1e3,
+                flops / 1e12
+            );
+        }
+    }
+}
+
 /// Times the experts' matrix multiplication at Inkling's shapes, 128
 /// experts of which a token goes through eight, for a token and for
 /// batches, over NVFP4 and over Q8_0 weights: each one's time, and how
