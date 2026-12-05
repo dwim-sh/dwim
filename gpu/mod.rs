@@ -930,6 +930,185 @@ pub trait Device {
         Cpu.weighted_sum(&mut host, &self.read(y), &self.read(weights));
         self.write(out, &host);
     }
+
+    /// `out` is `x` with each `dim`-long stream of it divided by its root
+    /// mean square, and each `weight.len()`-long row then scaled by
+    /// `weight`: the normalization of a residual kept as several streams
+    /// side by side, a row of them per token, each with a weight of its
+    /// own.
+    fn norm_streams(
+        &self,
+        out: &mut Self::Buffer,
+        x: &Self::Buffer,
+        weight: &Self::Buffer,
+        dim: usize,
+        eps: f32,
+    ) {
+        let mut host = self.read(out);
+        Cpu.norm_streams(&mut host, &self.read(x), &self.read(weight), dim, eps);
+        self.write(out, &host);
+    }
+
+    /// `x = silu(scale * x)`
+    fn silu_scaled(&self, x: &mut Self::Buffer, scale: f32) {
+        let mut host = self.read(x);
+        Cpu.silu_scaled(&mut host, scale);
+        self.write(x, &host);
+    }
+
+    /// Mixes a token's streams into one: `out`, a row of `dim` per token,
+    /// is the mean over the streams of the token's row of `x`, each `dim`
+    /// wide, of the stream times the sigmoid of the same stream of `gate`,
+    /// element by element.
+    fn mix_streams(
+        &self,
+        out: &mut Self::Buffer,
+        x: &Self::Buffer,
+        gate: &Self::Buffer,
+        dim: usize,
+    ) {
+        let mut host = self.read(out);
+        Cpu.mix_streams(&mut host, &self.read(x), &self.read(gate), dim);
+        self.write(out, &host);
+    }
+
+    /// Adds a token's row of `y` to each of its `streams` streams in `x`,
+    /// times twice the sigmoid of `scale` times the stream's own entry of
+    /// `inject`, which holds one per stream per token: a block's output
+    /// going back into a residual kept as several streams, each taking
+    /// its own share, which is one where its entry is zero.
+    fn add_to_streams(
+        &self,
+        x: &mut Self::Buffer,
+        y: &Self::Buffer,
+        inject: &Self::Buffer,
+        streams: usize,
+        scale: f32,
+    ) {
+        let mut host = self.read(x);
+        Cpu.add_to_streams(&mut host, &self.read(y), &self.read(inject), streams, scale);
+        self.write(x, &host);
+    }
+
+    /// Picks each token's experts as [`route`](Self::route) does, but by
+    /// a softmax: the `k` of them whose logit is highest, of which
+    /// `logits` holds a row of `logits.len() / (ids.len() / k)` per token.
+    /// `ids` gets their numbers, the highest first, and `weights` what
+    /// each one's output counts for: its share of the softmax over all the
+    /// experts, over the sum of the `k`.
+    fn route_softmax(
+        &self,
+        ids: &mut Self::Buffer,
+        weights: &mut Self::Buffer,
+        logits: &Self::Buffer,
+        k: usize,
+    ) {
+        let (mut host_ids, mut host_weights) = (self.read(ids), self.read(weights));
+        Cpu.route_softmax(&mut host_ids, &mut host_weights, &self.read(logits), k);
+        self.write(ids, &host_ids);
+        self.write(weights, &host_weights);
+    }
+
+    /// Scales each of the `logits.len()` rows of `x` by the sigmoid of
+    /// its logit: a gate on a whole row.
+    fn sigmoid_scale_rows(&self, x: &mut Self::Buffer, logits: &Self::Buffer) {
+        let mut host = self.read(x);
+        Cpu.sigmoid_scale_rows(&mut host, &self.read(logits));
+        self.write(x, &host);
+    }
+
+    /// Causal self-attention as [`attention`](Self::attention) is, over
+    /// some of the keys: the positions come in blocks of `block`, and each
+    /// token attends over the blocks listed in its row of `blocks`, which
+    /// holds the same number per token, a negative entry being none, and
+    /// over the positions of the block it is in, up to and including its
+    /// own, unless it is the last of that block. A block listed is one
+    /// that is whole as of the token: one before the token's own, or its
+    /// own when the token is the last of it.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_blocks(
+        &self,
+        out: &mut Self::Buffer,
+        q: &Self::Buffer,
+        k_cache: &Self::Cache,
+        v_cache: &Self::Cache,
+        blocks: &Self::Buffer,
+        pos: usize,
+        n_heads: usize,
+        head_dim: usize,
+        n_kv_heads: usize,
+        block: usize,
+    ) {
+        let q = self.read(q);
+        let n = q.len() / (n_heads * head_dim);
+        let len = (pos + n) * n_kv_heads * head_dim;
+        let cache = |device: &Self::Cache| {
+            let mut host = Cpu.alloc_cache(len);
+            Cpu.write_cache(&mut host, &self.read_cache(device, len));
+            host
+        };
+        let mut host = self.read(out);
+        Cpu.attention_blocks(
+            &mut host,
+            &q,
+            &cache(k_cache),
+            &cache(v_cache),
+            &self.read(blocks),
+            pos,
+            n_heads,
+            head_dim,
+            n_kv_heads,
+            block,
+        );
+        self.write(out, &host);
+    }
+
+    /// Mixes what a table of n-grams holds for each token into a residual
+    /// kept as streams, `x`, a row of them per token. `key` holds a row as
+    /// wide per token and `value` one stream wide, `dim`. Each stream of
+    /// the key and of the residual is normalized as
+    /// [`norm_streams`](Self::norm_streams) does, by `norms[0]` and
+    /// `norms[1]`, and the dot product of the two over the square root of
+    /// `dim` gates the value for the stream: by the sigmoid of its square
+    /// root, taken of its magnitude, which is at least a millionth, and
+    /// given its sign back. The gated values, normalized by `norms[2]`,
+    /// go through a causal convolution of each channel over the token and
+    /// those `dilation`, twice and so on that many before it, with its
+    /// taps from `taps`, a row per channel, the last for the token itself,
+    /// and through SiLU. The residual gains the gated values and the
+    /// convolution's output. `state` holds the convolution's input for
+    /// the tokens before the batch, a row each, the oldest first, as many
+    /// as it reaches back, and is left holding the last of them.
+    #[allow(clippy::too_many_arguments)]
+    fn ngram_mix(
+        &self,
+        x: &mut Self::Buffer,
+        key: &Self::Buffer,
+        value: &Self::Buffer,
+        norms: [&Self::Buffer; 3],
+        taps: &Self::Buffer,
+        state: &mut Self::Buffer,
+        dim: usize,
+        dilation: usize,
+        eps: f32,
+    ) {
+        let mut host = self.read(x);
+        let mut host_state = self.read(state);
+        let norms = norms.map(|norm| self.read(norm));
+        Cpu.ngram_mix(
+            &mut host,
+            &self.read(key),
+            &self.read(value),
+            [&norms[0], &norms[1], &norms[2]],
+            &self.read(taps),
+            &mut host_state,
+            dim,
+            dilation,
+            eps,
+        );
+        self.write(x, &host);
+        self.write(state, &host_state);
+    }
 }
 
 /// The bytes a cache holds for `len` activations, a whole number of blocks.
