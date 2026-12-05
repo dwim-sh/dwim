@@ -16,7 +16,7 @@ use std::{collections::BTreeMap, fs::File, io, ops::Deref, path::Path};
 use crate::{
     gpu::{
         Tensor,
-        float::{bf16, to_bf16},
+        float::{bf16, from_f16, to_bf16},
         quant,
     },
     inference::{Result, quants},
@@ -26,10 +26,14 @@ use crate::{
 
 /// The tensor types the models use: llama.cpp's numbering.
 pub const F32: u32 = 0;
+pub const F16: u32 = 1;
 pub const Q4_0: u32 = 2;
 pub const Q4_1: u32 = 3;
 pub const Q8_0: u32 = 8;
+pub const Q4_K: u32 = 12;
+pub const Q5_K: u32 = 13;
 pub const Q6_K: u32 = 14;
+pub const IQ4_NL: u32 = 20;
 pub const BF16: u32 = 30;
 pub const NVFP4: u32 = 40;
 
@@ -44,11 +48,14 @@ pub fn row_bytes(dtype: u32, cols: usize) -> Result<usize> {
     };
     match dtype {
         F32 => Ok(cols * 4),
-        BF16 => Ok(cols * 2),
+        F16 | BF16 => Ok(cols * 2),
         Q4_0 => blocks(quant::BLOCK, quants::Q4_0_BYTES),
         Q4_1 => blocks(quant::BLOCK, quants::Q4_1_BYTES),
         Q8_0 => blocks(quant::BLOCK, quants::Q8_0_BYTES),
+        Q4_K => blocks(quants::K_BLOCK, quants::Q4_K_BYTES),
+        Q5_K => blocks(quants::K_BLOCK, quants::Q5_K_BYTES),
         Q6_K => blocks(quants::Q6_K_BLOCK, quants::Q6_K_BYTES),
+        IQ4_NL => blocks(quant::BLOCK, quants::IQ4_NL_BYTES),
         NVFP4 => blocks(quants::NVFP4_FILE_BLOCK, quants::NVFP4_BYTES),
         other => Err(format!("tensor type {other} is not supported").into()),
     }
@@ -70,10 +77,18 @@ pub fn dequantize_row(dtype: u32, row: &[u8], out: &mut [f32]) -> Result<()> {
                 *o = bf16(u16::from_le_bytes([b[0], b[1]]));
             }
         }
+        F16 => {
+            for (o, b) in out.iter_mut().zip(row.chunks_exact(2)) {
+                *o = from_f16(u16::from_le_bytes([b[0], b[1]]));
+            }
+        }
         Q4_0 => quants::dequantize_q4_0(row, out),
         Q4_1 => quants::dequantize_q4_1(row, out),
         Q8_0 => quants::dequantize_q8_0(row, out),
+        Q4_K => quants::dequantize_q4_k(row, out),
+        Q5_K => quants::dequantize_q5_k(row, out),
         Q6_K => quants::dequantize_q6_k(row, out),
+        IQ4_NL => quants::dequantize_iq4_nl(row, out),
         NVFP4 => quants::dequantize_nvfp4(row, out),
         _ => unreachable!("sized above"),
     }
@@ -207,8 +222,8 @@ impl Gguf {
     }
 
     /// Copies out a matrix in whichever format a device takes it in: bf16,
-    /// `Q4_0` and `Q8_0` as they are, f32 rounded to bf16, and `Q4_1` and
-    /// `Q6_K` quantized again as `Q8_0`.
+    /// `Q4_0` and `Q8_0` as they are, f32 and f16 rounded to bf16, and the
+    /// other block formats quantized again as `Q8_0`.
     pub fn matrix(&self, name: &str) -> Result<Tensor> {
         let info = self.info(name)?;
         if info.dims.len() != 2 {
@@ -222,9 +237,16 @@ impl Gguf {
                 shape: info.shape(),
                 data: self.f32s(name)?.into_iter().map(to_bf16).collect(),
             },
+            F16 => Tensor::Bf16 {
+                shape: info.shape(),
+                data: bytes
+                    .chunks_exact(2)
+                    .map(|b| to_bf16(from_f16(u16::from_le_bytes([b[0], b[1]]))))
+                    .collect(),
+            },
             Q4_0 => quants::q4_0(bytes, rows, cols),
             Q8_0 => quants::q8_0(bytes, rows, cols),
-            Q4_1 | Q6_K => {
+            Q4_1 | Q4_K | Q5_K | Q6_K | IQ4_NL => {
                 let row = row_bytes(info.dtype, cols)?;
                 quants::requantize_q8_0(rows, cols, |r, out| {
                     dequantize_row(info.dtype, &bytes[r * row..][..row], out).expect("sized")
