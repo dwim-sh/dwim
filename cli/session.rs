@@ -10,7 +10,7 @@ use std::{
 };
 
 use dwim::{
-    harness::{self, Harness, Transcript},
+    harness::{self, Harness, Steering, Transcript},
     inference::{self, Loaded, Progress},
     model::{Device, Effort, Model, Tally},
     providers::{
@@ -40,6 +40,7 @@ pub struct Settings {
     pub sessions: Option<usize>,
     /// Most tokens of a thought, if they are limited.
     pub thinking_budget: Option<usize>,
+    pub steering: Steering,
     pub effort: Effort,
     /// The sampling temperature, or the model file's.
     pub temperature: Option<f32>,
@@ -269,6 +270,7 @@ pub fn harness(
         let system = system.clone();
         move |session: &mut Session| session.start(&system, |_, _| {})
     })?;
+    harness.set_steering(settings.steering);
     harness.set_thinking_budget(settings.thinking_budget);
     harness.set_model(settings.model);
     if let Some(shell) = settings.shell.clone() {
@@ -661,6 +663,7 @@ mod tests {
             context: None,
             sessions: None,
             thinking_budget: None,
+            steering: Steering::default(),
             effort: model.default_effort(),
             temperature: None,
             speculate: 0,

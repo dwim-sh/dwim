@@ -18,6 +18,7 @@ use std::{
 };
 
 use dwim::{
+    harness::Steering,
     providers::{Kind, endpoint::Address},
     sys,
 };
@@ -32,6 +33,8 @@ pub struct Config {
     disabled_providers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     endpoint: Option<Endpoint>,
+    #[serde(default, skip_serializing_if = "Steering::is_default")]
+    steering_off: Steering,
     /// What else the file has, which is another version's to read.
     #[serde(flatten)]
     rest: Map<String, Value>,
@@ -79,6 +82,10 @@ impl Config {
             url: endpoint.url.clone(),
             model: endpoint.model.clone(),
         })
+    }
+
+    pub fn steering(&self) -> Steering {
+        self.steering_off
     }
 
     pub fn set_endpoint(&mut self, address: Option<Address>) {
@@ -148,5 +155,18 @@ mod tests {
 
         assert_eq!(config.endpoint(), Some(server));
         assert!(config.disabled(Kind::Local));
+    }
+
+    #[test]
+    fn names_the_file_with_an_unknown_steering_feature() {
+        let dir = std::env::temp_dir().join(format!("dwim-steering-{}", std::process::id()));
+        let path = dir.join("config.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"steering_off": ["nudge", "goon"]}"#).unwrap();
+        let error = Config::read(&path).err().unwrap().to_string();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(error.contains("goon"), "{error}");
     }
 }

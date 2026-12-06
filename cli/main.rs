@@ -10,6 +10,7 @@ use std::error::Error;
 
 use crate::{
     cmd::{bench, download, once, serve, shell},
+    config::Config,
     opts::{Command, Opts},
 };
 
@@ -22,9 +23,15 @@ fn main() {
 }
 
 fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
-    let mut settings = opts.settings();
     let command = opts.command();
-    if matches!(command, Command::Shell | Command::Once(_))
+    let session = matches!(command, Command::Shell | Command::Once(_));
+    let config = if session {
+        Config::load()?
+    } else {
+        Config::default()
+    };
+    let mut settings = opts.settings(&config);
+    if session
         && let Some(note) = session::follow_server(
             &mut settings,
             opts.model.is_some(),

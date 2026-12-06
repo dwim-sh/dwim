@@ -26,7 +26,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    harness::{Stats, now},
+    harness::{Stats, Steering, now},
     sys,
 };
 
@@ -158,6 +158,7 @@ impl Transcript {
         thinking_budget: Option<usize>,
         effort: Effort,
         system: &str,
+        steering: Steering,
     ) {
         let (date, time) = now();
         self.write(
@@ -177,6 +178,7 @@ impl Transcript {
                 "thinking_budget": thinking_budget,
                 "reasoning_effort": effort.name(),
                 "system": system,
+                "steering_off": steering,
             }),
         );
     }
