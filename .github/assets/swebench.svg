@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 404 146" width="404" height="146" role="img" aria-labelledby="title desc">
+  <title id="title">SWE-bench Verified Mini: issues resolved, of 50</title>
+  <desc id="desc">dwim resolved 32 of 50 issues and OpenCode 26, both with Qwen3.8-27B at Vercel's AI Gateway, with 600 seconds an issue.</desc>
+  <style>
+    text   { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .head  { font-size: 14px; font-weight: 600; fill: #1f2328; }
+    .name  { font-size: 13px; fill: #1f2328; }
+    .value { font-size: 13px; font-weight: 600; fill: #1f2328; }
+    .note  { font-size: 12px; fill: #59636e; }
+    .track { fill: #eff1f3; }
+    .dwim  { fill: #3ec98a; }
+    .other { fill: #8b949e; }
+    @media (prefers-color-scheme: dark) {
+      .head, .name, .value { fill: #f0f6fc; }
+      .note  { fill: #9198a1; }
+      .track { fill: #212830; }
+      .other { fill: #656c76; }
+    }
+  </style>
+
+  <text class="head" x="0" y="16">SWE-bench Verified Mini: issues resolved, of 50</text>
+
+  <text class="name" x="0" y="52">dwim</text>
+  <rect class="track" x="84" y="36" width="286" height="22" rx="3"/>
+  <rect class="dwim" x="84" y="36" width="183" height="22" rx="3"/>
+  <text class="value" x="378" y="52">32</text>
+
+  <text class="name" x="0" y="86">OpenCode</text>
+  <rect class="track" x="84" y="70" width="286" height="22" rx="3"/>
+  <rect class="other" x="84" y="70" width="149" height="22" rx="3"/>
+  <text class="value" x="378" y="86">26</text>
+
+  <text class="note" x="0" y="120">Both with Qwen3.8-27B at Vercel's AI Gateway,</text>
+  <text class="note" x="0" y="136">600 seconds an issue.</text>
+</svg>
