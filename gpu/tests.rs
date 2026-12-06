@@ -1980,7 +1980,11 @@ pub fn attention_blocks_matches_cpu<D: Device>(gpu: &D) {
             n_kv_heads,
             block,
         );
-        close(&gpu.read(&out), &want, 1e-4);
+        // The kernel on Apple's matrix accelerators takes the queries,
+        // the keys and the softmax's weights as half floats, whose
+        // rounding the few positions of the small cases do not average
+        // out.
+        close(&gpu.read(&out), &want, 2e-4);
     }
 }
 
