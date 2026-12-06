@@ -2,7 +2,9 @@
 // by key/value head, for `attention_mma.metal`:
 // out[kvh][row][d] = half(q[first + t][h][d] / sqrt(dim)) for the rows of
 // the head, a token's query head each, the heads that share a key/value
-// head one after another, and the rows padded to `padded` with zeros.
+// head one after another, and the rows padded to `padded` with zeros. A
+// token takes `stride` rows, which for `attention_blocks_mma.metal` is
+// more than its heads: the rows past them are zeros too.
 
 #include <metal_stdlib>
 using namespace metal;
@@ -15,6 +17,8 @@ struct Params {
     uint n;
     // The rows of a key/value head with the padding.
     uint padded;
+    // Rows a token takes.
+    uint stride;
 };
 
 kernel void pack_queries(
@@ -31,11 +35,11 @@ kernel void pack_queries(
     uint row = (i / quads) % p.padded;
     uint kvh = i / quads / p.padded;
     uint group = p.n_heads / p.n_kv_heads;
-    if (row >= p.n * group) {
+    if (row >= p.n * p.stride || row % p.stride >= group) {
         out[i] = half4(0.0h);
         return;
     }
-    uint t = p.first + row / group;
-    uint h = kvh * group + row % group;
+    uint t = p.first + row / p.stride;
+    uint h = kvh * group + row % p.stride;
     out[i] = half4(q[(t * p.n_heads + h) * quads + d] * rsqrt(float(p.dim)));
 }

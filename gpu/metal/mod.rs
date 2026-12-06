@@ -62,6 +62,13 @@ const DECODE_THREADS: usize = 128;
 /// positions and more, and is no slower at 1k.
 const DECODE_DEPTH: usize = 2048;
 
+/// Threadgroups the accelerators' attention over picked blocks splits a
+/// few tokens' positions into, the most chunks a token's are split into,
+/// and the positions of a round, which a chunk is a whole number of.
+const BLOCKS_GROUPS: usize = 32;
+const BLOCKS_CHUNKS: usize = 8;
+const BLOCKS_ROUND: usize = 16;
+
 /// Kernels encoded into a command buffer before it is committed, without
 /// waiting, so that the GPU works on the first kernels of a forward pass
 /// while the CPU encodes the rest.
@@ -241,6 +248,9 @@ struct Kernels {
     /// Q4_K, Q5_K and Q6_K, in that order.
     expert_matmul_packed: [Object<dyn MTLComputePipelineState>; 3],
     expert_matmul_mma: Option<[[Object<dyn MTLComputePipelineState>; 2]; 2]>,
+    /// The tiles over packed weights: Q4_K, Q5_K and Q6_K, narrow and wide
+    /// each.
+    expert_matmul_packed_mma: Option<[[Object<dyn MTLComputePipelineState>; 2]; 3]>,
     expert_plan: Object<dyn MTLComputePipelineState>,
     expert_pack: Object<dyn MTLComputePipelineState>,
     expert_situ_pack: Object<dyn MTLComputePipelineState>,
@@ -272,6 +282,9 @@ struct Kernels {
     sigmoid_scale_rows: Object<dyn MTLComputePipelineState>,
     route_softmax: Object<dyn MTLComputePipelineState>,
     attention_blocks: Object<dyn MTLComputePipelineState>,
+    /// The same on the matrix accelerators, where the GPU has them, for
+    /// heads of 128 and 256.
+    attention_blocks_mma: Option<[Object<dyn MTLComputePipelineState>; 2]>,
     situ: Object<dyn MTLComputePipelineState>,
     weighted_sum: Object<dyn MTLComputePipelineState>,
     /// The copy of a cache's quants, four bytes at a time, and of its
@@ -444,6 +457,27 @@ impl Metal {
         } else {
             None
         };
+        let expert_matmul_packed_mma = if matmul_quant_mma.is_some() {
+            let metal4 = MTLCompileOptions::new();
+            metal4.setLanguageVersion(MTLLanguageVersion::Version4_0);
+            let tiled = |bits, tokens| {
+                compile(
+                    &device,
+                    "expert_matmul_packed_mma",
+                    MATRIX_THREADS,
+                    &[("BITS", bits), ("TOKENS", tokens)],
+                    &[source!("expert_matmul_packed_mma")],
+                    Some(&metal4),
+                )
+            };
+            Some([
+                [tiled(4, EXPERT_TILE)?, tiled(4, EXPERT_TILE_WIDE)?],
+                [tiled(5, EXPERT_TILE)?, tiled(5, EXPERT_TILE_WIDE)?],
+                [tiled(6, EXPERT_TILE)?, tiled(6, EXPERT_TILE_WIDE)?],
+            ])
+        } else {
+            None
+        };
         let attention_mma = if matmul_quant_mma.is_some() {
             let metal4 = MTLCompileOptions::new();
             metal4.setLanguageVersion(MTLLanguageVersion::Version4_0);
@@ -463,6 +497,27 @@ impl Metal {
                 mma(128, DECODE_ROWS, DECODE_THREADS)?,
                 mma(256, DECODE_ROWS, DECODE_THREADS)?,
             ])
+        } else {
+            None
+        };
+        let attention_blocks_mma = if matmul_quant_mma.is_some() {
+            let metal4 = MTLCompileOptions::new();
+            metal4.setLanguageVersion(MTLLanguageVersion::Version4_0);
+            let mma = |dim| {
+                compile(
+                    &device,
+                    "attention_blocks_mma",
+                    DECODE_THREADS,
+                    &[
+                        ("DIM", dim),
+                        ("ROWS", DECODE_ROWS),
+                        ("THREADS", DECODE_THREADS),
+                    ],
+                    &[source!("attention_blocks_mma")],
+                    Some(&metal4),
+                )
+            };
+            Some([mma(128)?, mma(256)?])
         } else {
             None
         };
@@ -571,6 +626,7 @@ impl Metal {
                 msl!("expert_matmul_packed", THREADS, "BITS" = 6),
             ],
             expert_matmul_mma,
+            expert_matmul_packed_mma,
             expert_plan: msl!("expert_plan", THREADS),
             expert_pack: msl!("expert_pack", THREADS),
             expert_situ_pack: msl!("expert_situ_pack", THREADS),
@@ -597,6 +653,7 @@ impl Metal {
             sigmoid_scale_rows: msl!("sigmoid_scale_rows", THREADS),
             route_softmax: msl!("route_softmax", SIMD_THREADS),
             attention_blocks: msl!("attention_blocks", ATTENTION_THREADS),
+            attention_blocks_mma,
             situ: msl!("situ", THREADS),
             weighted_sum: msl!("weighted_sum", THREADS),
             copy_words: [
@@ -867,24 +924,33 @@ impl Metal {
             rows: rows as u32,
             cols: cols as u32,
             padded: padded as u32,
+            offset: w.offset as u32,
         };
-        let scales = w.scales.as_ref().expect("quantized weights have scales");
-        self.dispatch_indirect(
-            &kernels[1],
-            &[sorted, &w.buf, scales, packed, wide_tiles, &scale.buf],
-            &params,
-            indirect,
-            slot_offset,
-            MATRIX_THREADS,
-        );
-        self.dispatch_indirect(
-            &kernels[0],
-            &[sorted, &w.buf, scales, packed, narrow_tiles, &scale.buf],
-            &params,
-            indirect,
-            slot_offset + 12,
-            MATRIX_THREADS,
-        );
+        // Wide tiles, then narrow: packed weights have their scales in
+        // with them, the others in a buffer of their own.
+        for (kernel, tiles, at) in [
+            (&kernels[1], wide_tiles, slot_offset),
+            (&kernels[0], narrow_tiles, slot_offset + 12),
+        ] {
+            match &w.scales {
+                Some(scales) => self.dispatch_indirect(
+                    kernel,
+                    &[sorted, &w.buf, scales, packed, tiles, &scale.buf],
+                    &params,
+                    indirect,
+                    at,
+                    MATRIX_THREADS,
+                ),
+                None => self.dispatch_indirect(
+                    kernel,
+                    &[sorted, &w.buf, packed, tiles, &scale.buf],
+                    &params,
+                    indirect,
+                    at,
+                    MATRIX_THREADS,
+                ),
+            }
+        }
     }
 
     /// Multiplies a batch's pairs of a token and an expert in wide (32) and
@@ -1101,6 +1167,9 @@ struct PackQueriesParams {
     first: u32,
     n: u32,
     padded: u32,
+    /// Rows a token takes: its heads of a key/value head, or more, the
+    /// rest zeros.
+    stride: u32,
 }
 
 #[repr(C)]
@@ -1224,6 +1293,23 @@ struct ScaledParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct BlocksTileParams {
+    n_heads: u32,
+    head_dim: u32,
+    n_kv_heads: u32,
+    pos: u32,
+    /// The first token of the dispatch, and its tokens.
+    first: u32,
+    tokens: u32,
+    /// Chunks a token's positions are taken in, and the positions of one.
+    chunks: u32,
+    chunk: u32,
+    listed: u32,
+    block: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct AttentionBlocksParams {
     n_heads: u32,
     head_dim: u32,
@@ -1286,6 +1372,8 @@ struct ExpertTileParams {
     rows: u32,
     cols: u32,
     padded: u32,
+    /// Where packed weights start in their buffer, in bytes.
+    offset: u32,
 }
 
 #[repr(C)]
@@ -1824,6 +1912,7 @@ impl Device for Metal {
                     first: first as u32,
                     n: tokens as u32,
                     padded: padded as u32,
+                    stride: group as u32,
                 };
                 self.dispatch(
                     &self.kernels.pack_queries,
@@ -2020,13 +2109,25 @@ impl Device for Metal {
         let which = match w.format {
             Format::Nvfp4 => 0,
             Format::Q8_0 => 1,
-            // Packed weights go a pair at a time whatever the batch.
             Format::Packed(packing) => {
                 let kernel = match packing {
                     Packing::Q4K => 0,
                     Packing::Q5K => 1,
                     Packing::Q6K => 2,
                 };
+                // A batch goes expert by expert in tiles, as below. On an
+                // M5, with no expert picked twice, a layer's three
+                // matrices take four to sixteen tokens as long in tiles as
+                // a pair at a time, and 32 tokens 4.0 ms against 5.1;
+                // tokens that share experts take less in tiles.
+                if let Some(tiled) = &self.kernels.expert_matmul_packed_mma
+                    && pairs >= EXPERT_TOKENS * k
+                    && scale.len <= EXPERT_MAX
+                    && rows.is_multiple_of(4)
+                {
+                    self.expert_tiles(&tiled[kernel], out, w, scale, x, ids, k, shared);
+                    return;
+                }
                 out.touch();
                 self.dispatch_grid(
                     &self.kernels.expert_matmul_packed[kernel],
@@ -2631,6 +2732,7 @@ impl Device for Metal {
                     first: first as u32,
                     n: tokens as u32,
                     padded: padded as u32,
+                    stride: group as u32,
                 };
                 self.dispatch(
                     &self.kernels.pack_queries,
@@ -2871,12 +2973,111 @@ impl Device for Metal {
             "the kernel holds up to eight query heads per key/value head"
         );
         out.touch();
+        let listed = blocks.len / n;
+        let tiled = match (&self.kernels.attention_blocks_mma, head_dim) {
+            (Some(mma), 128) => Some(&mma[0]),
+            (Some(mma), 256) => Some(&mma[1]),
+            _ => None,
+        };
+        if let Some(kernel) = tiled {
+            // A token's positions number the same whatever it is, and are
+            // taken in chunks, a threadgroup each, that the partials
+            // combine: as many as give a few tokens the threadgroups a
+            // batch has, and one where the batch has them itself.
+            let count = listed * block + block - 1;
+            let chunks = (BLOCKS_GROUPS / (n * n_kv_heads)).clamp(1, BLOCKS_CHUNKS);
+            let chunk = count.div_ceil(chunks).next_multiple_of(BLOCKS_ROUND);
+            let chunks = count.div_ceil(chunk);
+            // As many tokens to a dispatch as the packed queries fit,
+            // [`DECODE_ROWS`] rows to a token of each key/value head, and
+            // as the partials do.
+            let per_token = n_heads * chunks * (head_dim + 2);
+            let per_dispatch =
+                (PACKED / (n_kv_heads * DECODE_ROWS * head_dim)).min(PARTIALS / per_token);
+            assert!(
+                per_dispatch > 0,
+                "the kernels pack fewer queries than {n_heads} heads of {head_dim} take"
+            );
+            for first in (0..n).step_by(per_dispatch) {
+                let tokens = per_dispatch.min(n - first);
+                let padded = tokens * DECODE_ROWS;
+                self.packed_for.set(None);
+                let pack = PackQueriesParams {
+                    n_heads: n_heads as u32,
+                    n_kv_heads: n_kv_heads as u32,
+                    dim: head_dim as u32,
+                    first: first as u32,
+                    n: tokens as u32,
+                    padded: padded as u32,
+                    stride: DECODE_ROWS as u32,
+                };
+                self.dispatch(
+                    &self.kernels.pack_queries,
+                    &[&self.packed, &q.buf],
+                    &pack,
+                    (n_kv_heads * padded * head_dim / 4).div_ceil(THREADS),
+                    THREADS,
+                );
+                let params = BlocksTileParams {
+                    n_heads: n_heads as u32,
+                    head_dim: head_dim as u32,
+                    n_kv_heads: n_kv_heads as u32,
+                    pos: pos as u32,
+                    first: first as u32,
+                    tokens: tokens as u32,
+                    chunks: chunks as u32,
+                    chunk: chunk as u32,
+                    listed: listed as u32,
+                    block: block as u32,
+                };
+                self.dispatch_grid(
+                    kernel,
+                    &[
+                        &out.buf,
+                        &self.packed,
+                        &k_cache.quants,
+                        &k_cache.scales,
+                        &v_cache.quants,
+                        &v_cache.scales,
+                        &self.partials,
+                        &blocks.buf,
+                    ],
+                    &params,
+                    (tokens, n_kv_heads * chunks),
+                    DECODE_THREADS,
+                );
+                if chunks > 1 {
+                    // The merging takes a token's chunks to be those up to
+                    // its position: at the last chunk's first, they are
+                    // all of them, for the few tokens that have chunks.
+                    let combine = AttentionParams {
+                        n_heads: n_heads as u32,
+                        head_dim: head_dim as u32,
+                        n_kv_heads: n_kv_heads as u32,
+                        pos: ((chunks - 1) * chunk) as u32,
+                        first: first as u32,
+                        chunks: chunks as u32,
+                        chunk: chunk as u32,
+                        tokens: tokens as u32,
+                        padded: padded as u32,
+                    };
+                    self.dispatch(
+                        &self.kernels.attention_combine,
+                        &[&out.buf, &self.partials],
+                        &combine,
+                        tokens * n_heads,
+                        ATTENTION_THREADS,
+                    );
+                }
+            }
+            return;
+        }
         let params = AttentionBlocksParams {
             n_heads: n_heads as u32,
             head_dim: head_dim as u32,
             n_kv_heads: n_kv_heads as u32,
             pos: pos as u32,
-            listed: (blocks.len / n) as u32,
+            listed: listed as u32,
             block: block as u32,
         };
         self.dispatch(

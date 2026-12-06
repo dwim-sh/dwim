@@ -62,6 +62,17 @@ pub const ARCHITECTURE: &str = "qwen4exp";
 /// The table of n-grams in a file.
 const NGRAM_TABLE: &str = "per_layer_token_embd.weight";
 
+/// Batches of the device's that a pass runs as one. A batch reads the
+/// matrices of every expert its tokens go through once, however many of
+/// them do, and the experts are most of the model: a batch of 64 tokens
+/// goes through most of the 256 experts of a layer, so that reading them
+/// is most of its time, and four times the tokens read little more. On an
+/// M5, a page is read at 275 tokens a second 64 at a time and at 390 with
+/// 256. With 512 the activations take 185 MB more, which on a machine the
+/// model only just fits left its weights less room than they need, and
+/// the page was read slower.
+const BATCHES: usize = 4;
+
 /// The architecture, read from the GGUF metadata.
 #[derive(Debug)]
 pub struct Config {
@@ -308,6 +319,7 @@ impl Config {
     /// file does not say how big one of its tensors is.
     pub fn memory(&self, gguf: &Gguf, batch: usize) -> Result<Memory> {
         let c = self;
+        let batch = batch * BATCHES;
         // Every tensor goes to the device but the two tables looked up on
         // the host and the layers left out, in the format the device holds
         // it in: the experts as they are, another matrix of a format no
@@ -1848,7 +1860,7 @@ impl<D: Device> State<D> {
     /// Allocates the buffers, and the first sequence, number 0, for
     /// sequences of up to `max_len` tokens.
     fn new(c: &Config, d: &D, max_len: usize, caches: usize, slots: usize) -> Self {
-        let most = d.batch();
+        let most = d.batch() * BATCHES;
         let [
             x,
             normed,

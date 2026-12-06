@@ -117,12 +117,13 @@ const MAX_KL_ROUTED: f64 = 5e-2;
 
 /// The same for Qwen4-35B-A3B, whose router picks eight of 256 experts
 /// by a softmax, so that an expert tipped the other way counts for more.
-/// On an M5, the GPU is at most 3.7e-2 off on three of the four prompts
-/// and 3.0e-1 on the fourth, at one check, where the CPU's first two
-/// tokens are at 0.37 and 0.21 and the five checks before it climb from
-/// 4e-3; the four checks after it are below 5e-5 again. The top token is
-/// the same at 165 of 169 checks. Whether one expert tipping accounts
-/// for the one check is not shown.
+/// On an M5, the GPU is at most 1.7e-2, 1.4e-1, 5.9e-2 and 1.2e-1 off on
+/// the four prompts, each at a token of the continuation, and the top
+/// token is the same at 165 of 169 checks. Before a batch's experts went
+/// through tiles of half floats, as Inkling's do, it was at most 3.0e-1
+/// off, on the second prompt, and under 3.8e-2 on the others, with the
+/// same 165. Whether one expert tipping accounts for the largest is not
+/// shown.
 const MAX_KL_QWEN4: f64 = 5e-1;
 
 /// What the command line asks for: the model, the default unless one is
