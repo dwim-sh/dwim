@@ -547,7 +547,7 @@ pub fn expert_matmul_packed_speed<D: Device>(gpu: &D) {
         (2048, 512, Packing::Q6K),
     ] {
         let w = gpu.upload(rng.packed(&[experts * rows, cols], packing));
-        for n in [1, 64] {
+        for n in [1, 64, 256] {
             let ids: Vec<f32> = (0..n * k)
                 .map(|i| ((i * 37 + i / k) % experts) as f32)
                 .collect();
@@ -1352,23 +1352,26 @@ pub fn expert_matmul_packed_matches_cpu<D: Device>(gpu: &D) {
 }
 
 /// The same over weights that are a mapped file's own bytes, which start
-/// partway into a page of it and run over several: a device that maps
-/// packed weights runs them where they are.
+/// partway into a page of it, at a byte that is and one that is not the
+/// start of a word, and run over several: a device that maps packed
+/// weights runs them where they are, a few tokens' and a batch's.
 pub fn expert_matmul_mapped_matches_cpu<D: Device>(gpu: &D) {
     if !gpu.takes_packed() {
         return;
     }
     let mut rng = Rng(4097);
     let (experts, k, rows, cols) = (5, 3, 96, 2048);
-    let ids: Vec<f32> = [0, 4, 2, 2, 0, 1, 4, 4, 1]
+    let few: Vec<f32> = [0, 4, 2, 2, 0, 1, 4, 4, 1]
         .iter()
         .map(|&e| e as f32)
         .collect();
-    let n = ids.len() / k;
+    let batch: Vec<f32> = (0..20)
+        .flat_map(|t| [3, (t % 3), 4 * (t % 2)])
+        .map(|e| e as f32)
+        .collect();
     let scale = rng.floats(experts);
-    let x = rng.floats(n * cols);
     for (packing, start) in [
-        (Packing::Q4K, 1000),
+        (Packing::Q4K, 1001),
         (Packing::Q5K, 40_000),
         (Packing::Q6K, 0),
     ] {
@@ -1396,19 +1399,27 @@ pub fn expert_matmul_mapped_matches_cpu<D: Device>(gpu: &D) {
                 len: data.len(),
             },
         };
-        let mut want = vec![0.0; n * k * rows];
-        Cpu.expert_matmul(&mut want, &clone(&w), &scale, &x, &ids, k);
-        let mut out = gpu.alloc(n * k * rows);
-        let (w, scales) = (gpu.upload(w), buffer(gpu, &scale));
-        gpu.expert_matmul(
-            &mut out,
-            &w,
-            &scales,
-            &buffer(gpu, &x),
-            &buffer(gpu, &ids),
-            k,
-        );
-        close_batch(&gpu.read(&out), &want, &format!("{packing:?} from {start}"));
+        let (host, w, scales) = (clone(&w), gpu.upload(w), buffer(gpu, &scale));
+        for ids in [&few, &batch] {
+            let n = ids.len() / k;
+            let x = rng.floats(n * cols);
+            let mut want = vec![0.0; n * k * rows];
+            Cpu.expert_matmul(&mut want, &host, &scale, &x, ids, k);
+            let mut out = gpu.alloc(n * k * rows);
+            gpu.expert_matmul(
+                &mut out,
+                &w,
+                &scales,
+                &buffer(gpu, &x),
+                &buffer(gpu, ids),
+                k,
+            );
+            close_batch(
+                &gpu.read(&out),
+                &want,
+                &format!("{packing:?} from {start} n={n}"),
+            );
+        }
     }
 }
 

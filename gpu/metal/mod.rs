@@ -241,6 +241,9 @@ struct Kernels {
     /// Q4_K, Q5_K and Q6_K, in that order.
     expert_matmul_packed: [Object<dyn MTLComputePipelineState>; 3],
     expert_matmul_mma: Option<[[Object<dyn MTLComputePipelineState>; 2]; 2]>,
+    /// The tiles over packed weights: Q4_K, Q5_K and Q6_K, narrow and wide
+    /// each.
+    expert_matmul_packed_mma: Option<[[Object<dyn MTLComputePipelineState>; 2]; 3]>,
     expert_plan: Object<dyn MTLComputePipelineState>,
     expert_pack: Object<dyn MTLComputePipelineState>,
     expert_situ_pack: Object<dyn MTLComputePipelineState>,
@@ -444,6 +447,27 @@ impl Metal {
         } else {
             None
         };
+        let expert_matmul_packed_mma = if matmul_quant_mma.is_some() {
+            let metal4 = MTLCompileOptions::new();
+            metal4.setLanguageVersion(MTLLanguageVersion::Version4_0);
+            let tiled = |bits, tokens| {
+                compile(
+                    &device,
+                    "expert_matmul_packed_mma",
+                    MATRIX_THREADS,
+                    &[("BITS", bits), ("TOKENS", tokens)],
+                    &[source!("expert_matmul_packed_mma")],
+                    Some(&metal4),
+                )
+            };
+            Some([
+                [tiled(4, EXPERT_TILE)?, tiled(4, EXPERT_TILE_WIDE)?],
+                [tiled(5, EXPERT_TILE)?, tiled(5, EXPERT_TILE_WIDE)?],
+                [tiled(6, EXPERT_TILE)?, tiled(6, EXPERT_TILE_WIDE)?],
+            ])
+        } else {
+            None
+        };
         let attention_mma = if matmul_quant_mma.is_some() {
             let metal4 = MTLCompileOptions::new();
             metal4.setLanguageVersion(MTLLanguageVersion::Version4_0);
@@ -571,6 +595,7 @@ impl Metal {
                 msl!("expert_matmul_packed", THREADS, "BITS" = 6),
             ],
             expert_matmul_mma,
+            expert_matmul_packed_mma,
             expert_plan: msl!("expert_plan", THREADS),
             expert_pack: msl!("expert_pack", THREADS),
             expert_situ_pack: msl!("expert_situ_pack", THREADS),
@@ -867,24 +892,33 @@ impl Metal {
             rows: rows as u32,
             cols: cols as u32,
             padded: padded as u32,
+            offset: w.offset as u32,
         };
-        let scales = w.scales.as_ref().expect("quantized weights have scales");
-        self.dispatch_indirect(
-            &kernels[1],
-            &[sorted, &w.buf, scales, packed, wide_tiles, &scale.buf],
-            &params,
-            indirect,
-            slot_offset,
-            MATRIX_THREADS,
-        );
-        self.dispatch_indirect(
-            &kernels[0],
-            &[sorted, &w.buf, scales, packed, narrow_tiles, &scale.buf],
-            &params,
-            indirect,
-            slot_offset + 12,
-            MATRIX_THREADS,
-        );
+        // Wide tiles, then narrow: packed weights have their scales in
+        // with them, the others in a buffer of their own.
+        for (kernel, tiles, at) in [
+            (&kernels[1], wide_tiles, slot_offset),
+            (&kernels[0], narrow_tiles, slot_offset + 12),
+        ] {
+            match &w.scales {
+                Some(scales) => self.dispatch_indirect(
+                    kernel,
+                    &[sorted, &w.buf, scales, packed, tiles, &scale.buf],
+                    &params,
+                    indirect,
+                    at,
+                    MATRIX_THREADS,
+                ),
+                None => self.dispatch_indirect(
+                    kernel,
+                    &[sorted, &w.buf, packed, tiles, &scale.buf],
+                    &params,
+                    indirect,
+                    at,
+                    MATRIX_THREADS,
+                ),
+            }
+        }
     }
 
     /// Multiplies a batch's pairs of a token and an expert in wide (32) and
@@ -1286,6 +1320,8 @@ struct ExpertTileParams {
     rows: u32,
     cols: u32,
     padded: u32,
+    /// Where packed weights start in their buffer, in bytes.
+    offset: u32,
 }
 
 #[repr(C)]
@@ -2020,13 +2056,25 @@ impl Device for Metal {
         let which = match w.format {
             Format::Nvfp4 => 0,
             Format::Q8_0 => 1,
-            // Packed weights go a pair at a time whatever the batch.
             Format::Packed(packing) => {
                 let kernel = match packing {
                     Packing::Q4K => 0,
                     Packing::Q5K => 1,
                     Packing::Q6K => 2,
                 };
+                // A batch goes expert by expert in tiles, as below. On an
+                // M5, with no expert picked twice, a layer's three
+                // matrices take four to sixteen tokens as long in tiles as
+                // a pair at a time, and 32 tokens 4.0 ms against 5.1;
+                // tokens that share experts take less in tiles.
+                if let Some(tiled) = &self.kernels.expert_matmul_packed_mma
+                    && pairs >= EXPERT_TOKENS * k
+                    && scale.len <= EXPERT_MAX
+                    && rows.is_multiple_of(4)
+                {
+                    self.expert_tiles(&tiled[kernel], out, w, scale, x, ids, k, shared);
+                    return;
+                }
                 out.touch();
                 self.dispatch_grid(
                     &self.kernels.expert_matmul_packed[kernel],
