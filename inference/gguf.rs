@@ -28,7 +28,7 @@ use crate::{
     },
     inference::{Result, quants},
     model::gguf::{Metadata, Reader, Value},
-    sys::mmap::Map,
+    sys::mmap::{Map, MmapOpts},
 };
 
 /// The tensor types the models use: llama.cpp's numbering.
@@ -344,7 +344,7 @@ fn read_part(path: &Path, number: usize) -> Result<(Metadata, BTreeMap<String, I
         .unwrap_or(32) as usize;
     let data_start = r.position().div_ceil(alignment) * alignment;
     let part = Part {
-        map: Arc::new(Map::new(&file, len)?),
+        map: Arc::new(Map::new(&file, len, MmapOpts { shared: true })?),
         data_start,
     };
     Ok((meta, tensors, part))
