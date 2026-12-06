@@ -5,11 +5,11 @@
 
 *Do what I mean.*
 
-**A coding agent that you control.**
+**A coding agent you control.**
 
-The agent, the model, and the engine that runs it, in one Rust program.
-Local by default: no API key, no cloud, and nothing leaves your machine
-unless you send a session to a bigger model.
+The harness and local inference engine, in one Rust program. Local by
+default — no API key and nothing leaves your machine. Cloud on demand to
+run inference via provider when you need it.
 
 [![Model: Inkling-2-Mini](https://img.shields.io/badge/Model-Inkling--2--Mini-3ec98a)](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)
 [![Model: Inkling-2-Small](https://img.shields.io/badge/Model-Inkling--2--Small-3ec98a)](https://openrouter.ai/thinkingmachines/inkling-2-small)
@@ -58,15 +58,10 @@ ahead of time.
   machine and the cloud without losing the conversation.
 - **Or on your own server.** Give `/login` the address of a llama.cpp or
   vLLM server running Inkling 2 or Qwen3.8, and the session runs there.
-  A vLLM server started with `--enable-auto-tool-choice`, a
-  `--tool-call-parser` for the model (`qwen3_coder` for Qwen3.8) and a
-  `--reasoning-parser` (`qwen3`) reads the tool calls itself; otherwise
-  dwim does. Don't give it a tool call parser without a reasoning parser:
-  it may then make a call the model only thought of, and dwim warns of it.
 - **Doesn't ask before running commands.** Run it in a sandbox, such as a
   container or a virtual machine.
 
-## Getting started
+## Using dwim
 
 Run `dwim` in a project directory. It opens a shell: type what you want, and
 the model reads files, runs commands, and answers.
@@ -75,68 +70,50 @@ the model reads files, runs commands, and answers.
   <img src="https://dwim.sh/demo.gif" width="720" alt="A dwim session: the user types Hello!, the model thinks, and replies that it is in the dwim project and asks what to work on">
 </div>
 
-Run `dwim` in another terminal and it connects to the same server, ready in
-a moment instead of loading the model again. Two sessions fit at once by
-default, each with its own context; `--sessions` sets how many, and
-`/server` in the shell shows, stops, or restarts the server.
-
-`/model` picks the model and where it runs; `--model large` starts a
-session on the large one.
-
 To ask one thing and exit, give the prompt on the command line:
 
 ```console
 dwim "Explain this codebase to me in one sentence."
 ```
 
-The manual page has the options, the shell's commands and keys, and the files
-it reads:
+The [docs](https://dwim.sh/docs/) have the rest.
 
-```console
-man dwim
-```
+## Benchmarks
 
-## Performance
+<img src=".github/assets/swebench.svg" width="46%" align="right" alt="SWE-bench Verified Mini, issues resolved of 50: dwim 32, OpenCode 26. Both with Qwen3.8-27B at Vercel's AI Gateway, 600 seconds an issue.">
 
-How fast the local model, Inkling-2-Mini at four bits, reads a prompt
-(prefill) and writes its reply (decode), measured on the prompt "Summarize
-this repository in one paragraph":
+The agent matters as much as the model. Given the same model and the same
+50 issues from SWE-bench Verified, dwim resolved 32 and OpenCode 26. Most
+of the difference is in the runs that end with nothing: OpenCode left 14
+issues without a patch and ran out of time on 8, and dwim 1 and 1.
 
-| Machine               |    Prefill |   Decode |
-|-----------------------|-----------:|---------:|
-| NVIDIA DGX Spark      | 2090 tok/s | 38 tok/s |
-| MacBook Pro, Apple M5 |  240 tok/s | 20 tok/s |
+The table has these, and how fast the local model reads a prompt and
+writes its reply. Each benchmark is one run, and the count moves by a few
+from one run to the next.
 
+<br clear="right">
+
+| SWE-bench Verified Mini, 50 issues, Qwen3.8-27B | [OpenCode 1.19.6](evals/results/opencode-swebench-mini.md) | [dwim 0.3.0](evals/results/dwim-swebench-mini.md) |
+|-------------------------------------------------|---:|---:|
+| Issues resolved                                 | 26 | 32 |
+| Issues left without a patch                     | 14 |  1 |
+| Issues the agent ran out of time on             |  8 |  1 |
+
+| Inkling-2-Mini at four bits, on your machine | Reading a prompt | Writing a reply |
+|----------------------------------------------|-----------------:|----------------:|
+| NVIDIA DGX Spark                             |    2090 tokens/s |     38 tokens/s |
+| MacBook Pro, Apple M5                        |     240 tokens/s |     20 tokens/s |
+
+Measured on the prompt "Summarize this repository in one paragraph".
 `dwim --bench` measures both on your machine, at several depths of
 context.
 
-## Using dwim as a sub-agent
-
-dwim also makes a good sub-agent: your main agent plans the change, and
-dwim writes the code. The [dwim skills](https://github.com/dwim-sh/skills)
-teach an agent such as Claude Code or Codex to delegate to it:
-
-```console
-npx skills add dwim-sh/skills
-```
-
-Then, in the agent, ask for the change "with dwim":
-
-1. `/dwim plan` reads the code, decides the design, and writes one
-   self-contained task file per commit under `.dwim/plans/<name>/`, with
-   a `PLAN.md` that holds the goal, the design, the checks, and the steps
-   as a checklist. It runs nothing: you read the plan and edit what you
-   want.
-2. `/dwim do` runs the plan step by step: it hands each task file to
-   dwim, watches the run, reviews the change as it would a pull request,
-   fixes and verifies it, commits it with `Generated-by: dwim`, ticks the
-   step off, and goes on to the next until a step fails review or none
-   remain. `/dwim do next` or `/dwim do 3` runs just one step,
-   and `/dwim status` shows where the plan stands.
-
-The main agent spends its tokens on the decisions and the review, and
-dwim, on your own GPU, on the code.
-
 ## License
 
-[MIT](LICENSE.md).
+This project is licensed under the [MIT license](LICENSE.md).
+
+### Contribution
+
+Unless you explicitly state otherwise, any contribution intentionally
+submitted for inclusion in dwim by you, shall be licensed as MIT, without
+any additional terms or conditions.
