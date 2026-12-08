@@ -33,6 +33,13 @@ pub fn kill_group(pid: u32) {
     unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
 }
 
+/// Returns whether the process group led by `pid` has a process left in
+/// it, whether or not `pid` itself is one.
+pub fn group_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 sends nothing; a negative ID names a group.
+    unsafe { libc::kill(-(pid as libc::pid_t), 0) == 0 }
+}
+
 /// Returns whether a process with `pid` exists, including a zombie that
 /// has not been reaped.
 ///
@@ -105,6 +112,22 @@ mod tests {
         out.read_to_string(&mut line).unwrap();
         child.wait().unwrap();
         assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_group_is_alive_while_what_its_leader_started_runs() {
+        let leaves = |script: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            own_session(&mut command);
+            let mut child = command.spawn().unwrap();
+            child.wait().unwrap();
+            child.id()
+        };
+        let pid = leaves("sleep 60 >/dev/null 2>&1 &");
+        assert!(group_alive(pid));
+        kill_group(pid);
+        assert!(!group_alive(leaves("true")));
     }
 
     #[test]

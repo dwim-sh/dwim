@@ -15,6 +15,16 @@
 //! with `head`'s zero, so a failed build read as a success to the model
 //! and to the harness alike.
 //!
+//! A command is over when its shell exits, not when its output ends. What
+//! it leaves running in the background, as `server &` does, still has the
+//! pipes open, and a call that waited for them to close was held until the
+//! timeout, which then read as the command's own. What is left running
+//! runs on, as `&` asks, and what it prints goes on being kept in the files
+//! the result names, along with the `kill` that stops it. It is stopped
+//! when the tool is dropped: with no one left to read what it prints, it
+//! could not go on printing. What has sent its output elsewhere is not the
+//! tool's to stop.
+//!
 //! A command runs with no terminal: in a session of its own, with the
 //! variables set that tell git and the programs it runs to do without an
 //! editor, a pager, or a prompt. Without them, `git commit --amend` with a
@@ -43,6 +53,7 @@ use std::{
     path::{Path, PathBuf},
     process::{self, Command, ExitStatus, Stdio},
     sync::{
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -84,7 +95,7 @@ pub const TOOL: Tool = Tool {
 
 fn signature() -> Signature {
     Signature {
-        description: "Run a shell command in the working directory and return what it printed and its exit code (a pipeline's is that of its last command to fail). Long output is cut to its start and end, and kept whole in a file the result names for `read`. A command still running at its timeout is killed.".to_string(),
+        description: "Run a shell command in the working directory and return what it printed and its exit code (a pipeline's is that of its last command to fail). Long output is cut to its start and end, and kept whole in a file the result names for `read`. A command still running at its timeout is killed. What it leaves running in the background runs on, and what that prints is kept in files the result names.".to_string(),
         parameters: vec![
             Parameter::string("command", "The command to run."),
             Parameter::integer(
@@ -130,6 +141,16 @@ pub fn succeeded(text: &str) -> bool {
 /// a server that was never going to end, does not hold the session long.
 pub const TIMEOUT: u64 = 300;
 
+/// How long after the shell has exited the pipes may stay open before
+/// what the command left running in its process group is taken to have
+/// them.
+const GRACE: Duration = Duration::from_millis(500);
+
+/// How long they may with nothing left running in the group. The readers
+/// may only be catching up on what the command printed, so they get
+/// longer before something outside the group is taken to have the pipes.
+const CAUGHT_UP: Duration = Duration::from_secs(5);
+
 /// What the model is told for a command that would take away changes it
 /// has made to the project's tracked files.
 const DISCARDS: &str = "not run: this would take away for good the changes you have made to the project's files (git checkout or restore of files, reset --hard, or clean), and those changes are the work. To run the code without your changes, run git stash, then what you want, then git stash pop, which puts them back. git diff shows your changes.";
@@ -170,7 +191,9 @@ const RETAINED: u64 = 4 << 20;
 /// first needed and removed when the tool is dropped. A process that ends
 /// without dropping it, as the shell does while the model is busy, leaves
 /// the directory behind, and the next to start removes what earlier
-/// processes that are no longer running left.
+/// processes that are no longer running left. What commands left running
+/// in the background with their output open is stopped when the tool is
+/// dropped too.
 pub struct Bash {
     /// The program commands run through, as `shell -c command`: `sh`,
     /// unless another is set.
@@ -183,6 +206,8 @@ pub struct Bash {
     /// How many entries git's stash had before the first command that
     /// named it, once one has.
     stashes: Option<usize>,
+    /// What commands left running in the background, and is running yet.
+    left: Vec<Left>,
 }
 
 /// Tells apart the output directories of the tools of one process.
@@ -215,6 +240,7 @@ impl Default for Bash {
             calls: 0,
             retain: RETAINED,
             stashes: None,
+            left: Vec::new(),
         }
     }
 }
@@ -270,6 +296,7 @@ impl Bash {
             self.stashes = Some(stashes(dir));
         }
         self.calls += 1;
+        self.left.retain(Left::running);
         // `set -o pipefail` first, on its own line, and only in a shell
         // that has it. `set` is a special builtin: an option it does not
         // know ends a shell such as dash on the spot, with status 2 and the
@@ -293,20 +320,21 @@ impl Bash {
             .map_err(|e| format!("could not run {}: {e}", self.shell.display()))?;
         let pid = child.id();
         let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        let stdout = Arc::new(Mutex::new(Stream::new("stdout", self)));
+        let stderr = Arc::new(Mutex::new(Stream::new("stderr", self)));
         let (done, finished) = mpsc::channel::<()>();
         let timed_out = AtomicBool::new(false);
         // Each pipe is read on its own thread, so that neither fills up and
         // blocks the command while the other is being read, and tells this
-        // one what it has printed so far; a third kills the command's process group
-        // at the timeout, which closes the pipes too, unless the command
-        // ends first.
-        let (read, reads) = mpsc::channel::<Progress>();
-        let (stdout, stderr, waited) = thread::scope(|s| {
-            let stdout = Stream::new("stdout", self);
-            let stderr = Stream::new("stderr", self);
-            let read_err = read.clone();
-            let stdout = s.spawn(move || stdout.drain(out, &read));
-            let stderr = s.spawn(move || stderr.drain(err, &read_err));
+        // one what it has printed so far; a third kills the command's
+        // process group at the timeout, which closes the pipes too, unless
+        // the command ends first; a fourth waits for the shell. The
+        // readers are not of the scope: they go on reading what the
+        // command left running after the call has returned.
+        let (event, events) = mpsc::channel::<Event>();
+        read(stdout.clone(), out, event.clone());
+        read(stderr.clone(), err, event.clone());
+        let (waited, left) = thread::scope(|s| {
             if let Some(timeout) = timeout {
                 let timed_out = &timed_out;
                 s.spawn(move || {
@@ -316,12 +344,16 @@ impl Bash {
                     }
                 });
             }
-            relay(&reads, on_progress);
-            let waited = child.wait();
-            let _ = done.send(());
-            (stdout.join().unwrap(), stderr.join().unwrap(), waited)
+            let waiter = s.spawn(move || {
+                let waited = child.wait();
+                let _ = done.send(());
+                let _ = event.send(Event::Exited);
+                waited
+            });
+            let left = relay(&events, pid, on_progress);
+            (waiter.join().unwrap(), left)
         });
-        let status = match waited {
+        let mut status = match waited {
             Ok(_) if timed_out.load(Ordering::Relaxed) => format!(
                 "[killed after {} s, the timeout; give a longer timeout if the command needs it, or 0 for none]",
                 timeout.unwrap_or_default().as_secs()
@@ -329,18 +361,70 @@ impl Bash {
             Ok(status) => ended(status),
             Err(e) => format!("[error: could not wait for {}: {e}]", self.shell.display()),
         };
+        if left {
+            // What has the pipes is of the command's process group, which
+            // is how it can be stopped, unless it left the group too.
+            let group = sys::process::group_alive(pid).then_some(pid);
+            let (mut out, mut err) = (stdout.lock().unwrap(), stderr.lock().unwrap());
+            out.follow();
+            err.follow();
+            status = format!("{}\n{status}", left_running(group, &out, &err));
+            if let Some(group) = group {
+                self.left.push(Left {
+                    group,
+                    streams: [stdout.clone(), stderr.clone()],
+                });
+            }
+        }
         let status = match self.stashes {
             Some(before) if stashes(dir) > before => format!("{STASHED}\n{status}"),
             _ => status,
         };
+        let (stdout, stderr) = (stdout.lock().unwrap(), stderr.lock().unwrap());
         Ok(report(&stdout, &stderr, &status))
     }
 }
 
 impl Drop for Bash {
     fn drop(&mut self) {
+        for left in &self.left {
+            if left.running() {
+                sys::process::kill_group(left.group);
+            }
+        }
         let _ = fs::remove_dir_all(&self.outputs);
     }
+}
+
+/// What a command left running in the background with its output open:
+/// its process group, and the streams it is still read into.
+struct Left {
+    group: u32,
+    streams: [Arc<Mutex<Stream>>; 2],
+}
+
+impl Left {
+    /// Whether it still has a pipe open: the thread that reads a pipe
+    /// holds the pipe's stream until the pipe ends.
+    fn running(&self) -> bool {
+        self.streams
+            .iter()
+            .any(|stream| Arc::strong_count(stream) > 1)
+    }
+}
+
+/// The line before the status of a command that left something running in
+/// the background with its output open: where what it prints is kept, and
+/// what stops it, if it is still of the process group `group`.
+fn left_running(group: Option<u32>, stdout: &Stream, stderr: &Stream) -> String {
+    let stop = group
+        .map(|group| format!(", and kill -- -{group} stops it"))
+        .unwrap_or_default();
+    format!(
+        "[the command left something running in the background: what it prints is kept in {} and {}{stop}]",
+        stdout.path.display(),
+        stderr.path.display()
+    )
 }
 
 /// Whether a shell command would take away for good changes to the files
@@ -433,18 +517,35 @@ fn sweep(tmp: &Path) {
     }
 }
 
+/// What the threads of a running command tell the one that called it.
+enum Event {
+    /// A stream was read: what it has printed so far.
+    Printed(Progress),
+    /// The shell has exited.
+    Exited,
+}
+
 /// Passes what the streams of a command tell of as they are read, through
-/// `reads`, to `on_progress`, as both streams together, at most every
-/// [`PROGRESS`], until both are read to their ends.
-fn relay(reads: &mpsc::Receiver<Progress>, mut on_progress: Option<&mut dyn FnMut(&Progress)>) {
+/// `events`, to `on_progress`, as both streams together, at most every
+/// [`PROGRESS`], until the command is over: its shell has exited, and both
+/// streams are read to their ends. Returns whether it ended sooner, with
+/// the pipes still open after the shell had exited: for [`GRACE`] with
+/// something of the process group `group` still running, which has them,
+/// or for [`CAUGHT_UP`] with nothing.
+fn relay(
+    events: &mpsc::Receiver<Event>,
+    group: u32,
+    mut on_progress: Option<&mut dyn FnMut(&Progress)>,
+) -> bool {
     // Each stream's last word, and when the sink last heard.
     let mut streams: [Option<Progress>; 2] = [None, None];
     let mut latest = 0;
     let mut told = None::<Instant>;
     let mut news = false;
+    let mut exited = None::<Instant>;
     loop {
-        match reads.recv_timeout(PROGRESS) {
-            Ok(progress) => {
+        match events.recv_timeout(PROGRESS) {
+            Ok(Event::Printed(progress)) => {
                 let at = usize::from(progress.stderr);
                 // A read of nothing but blank lines leaves the line as it
                 // was.
@@ -458,8 +559,15 @@ fn relay(reads: &mpsc::Receiver<Progress>, mut on_progress: Option<&mut dyn FnMu
                 streams[at] = Some(Progress { line, ..progress });
                 news = true;
             }
+            Ok(Event::Exited) => exited = Some(Instant::now()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+        }
+        if let Some(exited) = exited {
+            let since = exited.elapsed();
+            if since >= CAUGHT_UP || since >= GRACE && sys::process::group_alive(group) {
+                return true;
+            }
         }
         let Some(sink) = on_progress.as_mut() else {
             continue;
@@ -477,6 +585,36 @@ fn relay(reads: &mpsc::Receiver<Progress>, mut on_progress: Option<&mut dyn FnMu
             news = false;
         }
     }
+}
+
+/// Starts a thread that reads `pipe` to its end, or until reading it
+/// fails, into `stream`, telling `events` after each read what the stream
+/// has printed so far. The thread holds `stream` until then, which for
+/// what a command left running is after the call has returned.
+fn read(
+    stream: Arc<Mutex<Stream>>,
+    mut pipe: impl Read + Send + 'static,
+    events: mpsc::Sender<Event>,
+) {
+    thread::spawn(move || {
+        let mut buf = vec![0; 64 << 10];
+        loop {
+            let read = pipe.read(&mut buf);
+            let mut stream = stream.lock().unwrap();
+            match read {
+                Ok(0) => break,
+                Ok(n) => {
+                    stream.push(&buf[..n]);
+                    let _ = events.send(Event::Printed(stream.progress()));
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => {
+                    stream.error = Some(format!("could not read the rest: {e}"));
+                    break;
+                }
+            }
+        }
+    });
 }
 
 /// The last line in `tail` with something on it, from the last carriage
@@ -539,6 +677,8 @@ struct Stream {
     /// Bytes written to the file, from the start of the stream.
     kept: u64,
     file: Option<File>,
+    /// Whether the stream is kept in its file whatever its length.
+    followed: bool,
     dir: PathBuf,
     path: PathBuf,
     retain: u64,
@@ -557,6 +697,7 @@ impl Stream {
             newlines: 0,
             kept: 0,
             file: None,
+            followed: false,
             dir: bash.outputs.clone(),
             path: bash.file(name),
             retain: bash.retain,
@@ -564,31 +705,14 @@ impl Stream {
         }
     }
 
-    /// Reads `pipe` to its end, or until reading it fails, telling `read`
-    /// after each read what the stream has printed so far, and returns the
-    /// stream.
-    fn drain(mut self, mut pipe: impl Read, read: &mpsc::Sender<Progress>) -> Self {
-        let mut buf = vec![0; 64 << 10];
-        loop {
-            match pipe.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    self.push(&buf[..n]);
-                    let _ = read.send(Progress {
-                        line: last_line(&self.tail),
-                        stderr: self.name == "stderr",
-                        lines: self.newlines,
-                        bytes: self.total,
-                    });
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => {
-                    self.error = Some(format!("could not read the rest: {e}"));
-                    break;
-                }
-            }
+    /// What the stream has printed so far.
+    fn progress(&self) -> Progress {
+        Progress {
+            line: last_line(&self.tail),
+            stderr: self.name == "stderr",
+            lines: self.newlines,
+            bytes: self.total,
         }
-        self
     }
 
     /// Takes in the next `bytes` of the stream.
@@ -602,9 +726,22 @@ impl Stream {
         if self.tail.len() > HALF {
             self.tail.drain(..self.tail.len() - HALF);
         }
-        if self.total > PREVIEW as u64
+        if (self.total > PREVIEW as u64 || self.followed)
             && self.error.is_none()
             && let Err(e) = self.keep(before, bytes)
+        {
+            self.error = Some(format!("could not keep the rest: {e}"));
+        }
+    }
+
+    /// Keeps the stream in its file from here on, however short it is: it
+    /// is still being written after the call that started it has returned,
+    /// and the file is where the model finds the rest.
+    fn follow(&mut self) {
+        self.followed = true;
+        if self.file.is_none()
+            && self.error.is_none()
+            && let Err(e) = self.keep(self.total, &[])
         {
             self.error = Some(format!("could not keep the rest: {e}"));
         }
@@ -785,7 +922,7 @@ fn report(stdout: &Stream, stderr: &Stream, status: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::mpsc, time::Duration};
+    use std::sync::mpsc;
 
     use super::*;
     use crate::tools::ToolCall;
@@ -893,6 +1030,92 @@ mod tests {
             )
             .starts_with("error: 'timeout' is")
         );
+    }
+
+    /// Waits for `done` to hold, for at most half a minute.
+    fn eventually(done: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        done()
+    }
+
+    #[test]
+    fn returns_when_the_shell_exits_and_keeps_what_it_left_running() {
+        // The job in the background waits to be told to go on, so the
+        // result has come while it was running. What it prints after that
+        // is in the files the result names.
+        let dir = env::temp_dir().join(format!("dwim-left-{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut bash = Bash::default();
+        let output = bash
+            .run(
+                &dir,
+                &serde_json::json!({
+                    "command": "(until [ -e go ]; do sleep 0.1; done; echo late; echo oops >&2) & echo started",
+                    "timeout": 0
+                }),
+            )
+            .unwrap();
+        let (stdout, stderr) = (bash.outputs.join("1.stdout"), bash.outputs.join("1.stderr"));
+        let line = {
+            let [out, err] = &bash.left[0].streams;
+            left_running(
+                Some(bash.left[0].group),
+                &out.lock().unwrap(),
+                &err.lock().unwrap(),
+            )
+        };
+        assert_eq!(output, format!("started\n{line}\n[exit code 0]"));
+        assert!(line.contains(stdout.to_str().unwrap()), "{line}");
+        assert!(line.contains(stderr.to_str().unwrap()), "{line}");
+        assert_eq!(fs::read_to_string(&stdout).unwrap(), "started\n");
+        fs::write(dir.join("go"), "").unwrap();
+        assert!(eventually(|| !bash.left[0].running()));
+        assert_eq!(fs::read_to_string(&stdout).unwrap(), "started\nlate\n");
+        assert_eq!(fs::read_to_string(&stderr).unwrap(), "oops\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stops_what_a_command_left_running() {
+        // A server never ends, and the call that starts one returns all
+        // the same, long before the timeout.
+        let mut bash = Bash::default();
+        let start = Instant::now();
+        let output = sh("sleep 600 & echo started", &mut bash);
+        assert!(start.elapsed() < Duration::from_secs(30));
+        assert!(output.starts_with("started\n"), "{output}");
+        assert!(output.ends_with("\n[exit code 0]"), "{output}");
+        // The kill the result names stops it.
+        let kill = format!("kill -- -{}", bash.left[0].group);
+        assert!(output.contains(&kill), "{output}");
+        assert_eq!(sh(&kill, &mut bash), "[exit code 0]");
+        assert!(eventually(|| !bash.left[0].running()));
+        // And so does dropping the tool.
+        sh("sleep 600 & sleep 600 &", &mut bash);
+        let streams = bash.left.last().unwrap().streams.clone();
+        drop(bash);
+        assert!(eventually(|| {
+            streams.iter().all(|stream| Arc::strong_count(stream) == 1)
+        }));
+    }
+
+    #[test]
+    fn leaves_alone_what_sent_its_output_elsewhere() {
+        // With its output sent elsewhere it does not have the pipes, which
+        // close when the shell exits: the result says nothing of it, and
+        // it outlives the tool.
+        let mut bash = Bash::default();
+        let start = Instant::now();
+        let output = sh("sleep 600 >/dev/null 2>&1 & echo $!", &mut bash);
+        assert!(start.elapsed() < Duration::from_secs(30));
+        let pid: u32 = output.lines().next().unwrap().parse().unwrap();
+        assert_eq!(output, format!("{pid}\n[exit code 0]"));
+        drop(bash);
+        assert!(sys::process::alive(pid));
+        sh(&format!("kill {pid}"), &mut Bash::default());
     }
 
     #[test]
