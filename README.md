@@ -57,7 +57,12 @@ ahead of time.
   OpenRouter or Vercel's AI Gateway, and a session moves between your
   machine and the cloud without losing the conversation.
 - **Or on your own server.** Give `/login` the address of a llama.cpp or
-  vLLM server running Inkling 2 or Qwen3.8, and the session runs there.
+  vLLM server running Inkling 2, Qwen4 or Qwen3.8, and the session runs
+  there.
+- **Your pick of models.** `/model` moves a session between three
+  families, each with a model for your machine and a larger one for the
+  cloud: Inkling 2 Mini and Small, Qwen4-35B-A3B and Qwen4 Max, and
+  Qwen3.8-27B and Qwen3.8-2.4T-A95B.
 - **Doesn't ask before running commands.** Run it in a sandbox, such as a
   container or a virtual machine.
 

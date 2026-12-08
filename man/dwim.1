@@ -74,23 +74,29 @@ or
 .BR metal .
 .TP
 .BI \-\-model " model"
-Model to run, by name:
+Model to run, by name. There are three families, each with a model that
+runs on this machine and a larger one that takes more memory than a
+machine has, or has no weights to download, and runs only at a host:
 .B inkling2\-mini
-(default), which
+(default) and
+.BR inkling2\-small ;
+.B qwen4\-35b\-a3b
+and
+.BR qwen4\-max ;
+.B qwen3.8\-27b
+and
+.BR qwen3.8\-2.4t\-a95b .
+All six run at OpenRouter and at Vercel's AI Gateway, and
+.B qwen3.8\-27b
+at Cerebras too.
 .B medium
-also names; or
-.BR inkling2\-small ,
-which
+and
 .B large
-also names.
+also name the Inkling 2 models.
+On this machine
 .B inkling2\-mini
-runs at OpenRouter and Vercel's AI Gateway, and on this machine on
-Metal, CUDA and Vulkan. It
-decodes several tokens at a time with its
-drafter, a second file, where the model keeps what is drafted.
-.B inkling2\-small
-takes more memory than a machine has, and runs only at OpenRouter or
-Vercel's AI Gateway.
+runs on Metal, CUDA and Vulkan, and decodes several tokens at a time
+with its drafter, a second file, where the model keeps what is drafted.
 .TP
 .BI \-\-provider " provider"
 Where the model runs:
@@ -161,7 +167,7 @@ How much the model reasons before it replies:
 or
 .B low
 (default).
-Qwen's chat template asks for it with a line at the start of the
+Qwen3.8's chat template asks for it with a line at the start of the
 system prompt, for
 .B xhigh
 and
@@ -169,6 +175,15 @@ and
 only; the line for
 .B high
 is dwim's own.
+Qwen4's has a line for
+.BR xhigh ,
+.B high
+and
+.BR low ,
+and is asked for
+.B high
+in place of
+.BR medium .
 Inkling is told it as a number.
 A host is asked for it with the request, and writes the line itself.
 .B low
@@ -290,7 +305,7 @@ doing. The line under the box names the directory the agent works in.
 Lines starting with a slash are commands:
 .TP
 .B /model
-Open a picker of the models
+Open a picker of the models, each family under its name,
 and under them the provider that runs them:
 up and down move over the models, left and right change the provider,
 enter picks, esc cancels.

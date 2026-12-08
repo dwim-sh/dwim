@@ -34,8 +34,8 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub enum Model {
     /// Inkling 2 Mini, Thinking Machines' looped model of 26 billion
     /// parameters, of which 3.4 billion are active for a token: it runs on
-    /// this machine, where the GPU takes its weights, and at OpenRouter.
-    /// The model dwim runs unless told to run another.
+    /// this machine, where the GPU takes its weights, and at a host. The
+    /// model dwim runs unless told to run another.
     #[default]
     InklingMini,
     /// Inkling 2 Small, the larger of the Inkling 2 models: it takes more
@@ -45,7 +45,7 @@ pub enum Model {
     Qwen27b,
     /// Qwen4-35B-A3B: 35 billion parameters, of which 3 billion are
     /// active for a token. It runs on this machine, where the GPU takes
-    /// its experts as their file has them.
+    /// its experts as their file has them, and at a host.
     Qwen35b,
     /// Qwen3.8-2.4T-A95B, the open weights of Qwen3.8 Max: 2.4 trillion
     /// parameters, of which 95 billion are active for a token. It takes
@@ -91,8 +91,8 @@ impl Model {
         }
     }
 
-    /// Another word the model goes by, if it has one: the Inkling 2 models
-    /// go by their sizes too.
+    /// Another word the model goes by on the command line, if it has one:
+    /// the Inkling 2 models go by their sizes too.
     pub const fn alias(self) -> Option<&'static str> {
         match self {
             Model::InklingMini => Some("medium"),
