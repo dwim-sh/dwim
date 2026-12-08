@@ -132,7 +132,7 @@ pub struct Hosted {
 
 impl Hosted {
     /// `model` at `host`, asked with `key`, reasoning at
-    /// `effort`, with room for `context` tokens of conversation, or
+    /// `effort`, or at the one the model has for it, with room for `context` tokens of conversation, or
     /// [`CONTEXT`], sampled at `temperature`, or as the model's makers
     /// recommend.
     pub fn new(
@@ -156,7 +156,7 @@ impl Hosted {
             model,
             name: (host.model)(model).to_string(),
             tagged: false,
-            effort,
+            effort: model.effort(effort),
             capacity: context.unwrap_or(CONTEXT),
             sampling: Sampling {
                 temperature: temperature.unwrap_or(model.sampling().temperature),
@@ -793,6 +793,31 @@ mod tests {
 
         assert_eq!(asked[0]["reasoning"], json!({ "effort": "xhigh" }));
         assert_eq!(asked[1]["reasoning"], json!({ "effort": "low" }));
+    }
+
+    #[test]
+    fn a_model_is_asked_at_an_effort_its_template_has() {
+        // Qwen4's template has no medium, and a host lists none for it.
+        let (url, serving) = server(vec![events(&[json!({ "content": "Done." })])]);
+        let mut provider = Hosted::new(
+            &openrouter::HOST,
+            "key".to_string(),
+            Model::Qwen35b,
+            Effort::Medium,
+            None,
+            None,
+        );
+        provider.url = url;
+        let chat = Chat {
+            system: "Be brief.".to_string(),
+            turns: vec![Turn::User("Fix it.".to_string())],
+        };
+        provider
+            .reply(&chat, &Generation::default(), |_| ControlFlow::Continue(()))
+            .unwrap();
+
+        let asked = serving.join().unwrap();
+        assert_eq!(asked[0]["reasoning"], json!({ "effort": "high" }));
     }
 
     #[test]

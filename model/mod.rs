@@ -110,6 +110,17 @@ impl Model {
         }
     }
 
+    /// The effort the model reasons at when asked for `effort`: the one
+    /// asked for, where its chat template has it. Qwen4's has no `medium`,
+    /// and reasons at `high` for it, the template's own choice when none
+    /// is named.
+    pub const fn effort(self, effort: Effort) -> Effort {
+        match (self, effort) {
+            (Model::Qwen35b, Effort::Medium) => Effort::High,
+            _ => effort,
+        }
+    }
+
     /// How the model's tokens are sampled where no file of it says how:
     /// at a host.
     pub const fn sampling(self) -> Sampling {
@@ -133,7 +144,7 @@ impl Model {
     /// for `effort`, if it has one.
     pub const fn effort_line(self, effort: Effort) -> Option<&'static str> {
         match self {
-            Model::Qwen35b => Some(qwen::qwen4_effort(effort)),
+            Model::Qwen35b => Some(qwen::qwen4_effort(self.effort(effort))),
             _ => effort.instruction(),
         }
     }

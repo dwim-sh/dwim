@@ -90,8 +90,8 @@ pub fn format(gguf: &Metadata, template: Template) -> Result<Arc<dyn Format>> {
 }
 
 /// The line Qwen4's template opens the system prompt with for an effort:
-/// it has `xhigh`, `high` and `low`, and no `medium`, which is asked for
-/// as `high`, the template's own choice when none is named.
+/// it has `xhigh`, `high` and `low`, and no `medium`, which is not asked
+/// of it.
 pub const fn qwen4_effort(effort: Effort) -> &'static str {
     match effort {
         Effort::Xhigh => "Reasoning effort is set to xhigh.",
