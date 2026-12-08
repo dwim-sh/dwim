@@ -222,13 +222,9 @@ impl Tools {
     }
 
     /// The same, telling `on_progress` what the command a call of `bash`
-    /// runs has printed, as it runs; a call of another tool tells it
-    /// nothing.
-    pub fn run_with(
-        &mut self,
-        call: &ToolCall,
-        on_progress: Option<&mut dyn FnMut(&bash::Progress)>,
-    ) -> String {
+    /// runs has printed, as it runs, and killing the command when
+    /// `on_progress` breaks; a call of another tool tells it nothing.
+    pub fn run_with(&mut self, call: &ToolCall, on_progress: Option<bash::OnProgress>) -> String {
         let Some(tool) = tool(&call.name) else {
             return shown(Err(format!("unknown tool '{}'", call.name)));
         };

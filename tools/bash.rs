@@ -25,6 +25,12 @@
 //! could not go on printing. What has sent its output elsewhere is not the
 //! tool's to stop.
 //!
+//! A command that is running can be stopped: what is told of its progress
+//! can answer that the turn is over, and the command is killed, with what
+//! it started. Without that an interrupted turn waited for the command to
+//! end, a server or a test that hangs for all of its timeout, and a dwim
+//! that was quit in the meantime left the command running behind it.
+//!
 //! A command runs with no terminal: in a session of its own, with the
 //! variables set that tell git and the programs it runs to do without an
 //! editor, a pager, or a prompt. Without them, `git commit --amend` with a
@@ -50,11 +56,12 @@ use std::{
     env,
     fs::{self, File},
     io::{self, ErrorKind, Read, Write},
+    ops::ControlFlow,
     path::{Path, PathBuf},
     process::{self, Command, ExitStatus, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -155,6 +162,9 @@ const CAUGHT_UP: Duration = Duration::from_secs(5);
 /// has made to the project's tracked files.
 const DISCARDS: &str = "not run: this would take away for good the changes you have made to the project's files (git checkout or restore of files, reset --hard, or clean), and those changes are the work. To run the code without your changes, run git stash, then what you want, then git stash pop, which puts them back. git diff shows your changes.";
 
+/// How a command ended that was killed because the turn was interrupted.
+const INTERRUPTED: &str = "[killed: the turn was interrupted]";
+
 /// What the result of a command says while changes stashed in the session
 /// are still in the stash.
 const STASHED: &str =
@@ -172,7 +182,9 @@ const PREVIEW: usize = 32 << 10;
 /// How much of each end of a stream too long for its preview is shown.
 const HALF: usize = PREVIEW / 2;
 
-/// How often a running command's progress is reported, at most.
+/// How often a running command's progress is reported, whether or not it
+/// has printed more, which is how soon it is stopped when the answer is to
+/// stop it.
 const PROGRESS: Duration = Duration::from_millis(100);
 
 /// The longest line of progress reported, in bytes: its end, which is
@@ -212,6 +224,10 @@ pub struct Bash {
 
 /// Tells apart the output directories of the tools of one process.
 static OUTPUT_DIRS: AtomicUsize = AtomicUsize::new(0);
+
+/// What is told what a running command has printed so far, every
+/// [`PROGRESS`] while it runs, and stops the command by breaking.
+pub type OnProgress<'a> = &'a mut dyn FnMut(&Progress) -> ControlFlow<()>;
 
 /// What a running command has printed so far, as it runs: the last line
 /// it printed, from either stream, and how many lines and bytes it has
@@ -266,12 +282,13 @@ impl Bash {
     }
 
     /// The same, telling `on_progress` what the command has printed so
-    /// far, at most every [`PROGRESS`] while it prints.
+    /// far, every [`PROGRESS`] while it runs, and killing the command, with
+    /// what it started, when `on_progress` breaks.
     pub fn run_with(
         &mut self,
         dir: &Path,
         arguments: &Value,
-        on_progress: Option<&mut dyn FnMut(&Progress)>,
+        on_progress: Option<OnProgress>,
     ) -> Result<String, String> {
         let command = required(arguments, NAME, "command")?;
         let timeout = match optional_number(
@@ -322,44 +339,33 @@ impl Bash {
         let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
         let stdout = Arc::new(Mutex::new(Stream::new("stdout", self)));
         let stderr = Arc::new(Mutex::new(Stream::new("stderr", self)));
-        let (done, finished) = mpsc::channel::<()>();
-        let timed_out = AtomicBool::new(false);
         // Each pipe is read on its own thread, so that neither fills up and
         // blocks the command while the other is being read, and tells this
-        // one what it has printed so far; a third kills the command's
-        // process group at the timeout, which closes the pipes too, unless
-        // the command ends first; a fourth waits for the shell. The
-        // readers are not of the scope: they go on reading what the
-        // command left running after the call has returned.
+        // one what it has printed so far; a third waits for the shell.
+        // This one kills the command's process group at the timeout, or
+        // when told to stop, which closes the pipes too. The readers are
+        // not of the scope: they go on reading what the command left
+        // running after the call has returned.
         let (event, events) = mpsc::channel::<Event>();
         read(stdout.clone(), out, event.clone());
         read(stderr.clone(), err, event.clone());
-        let (waited, left) = thread::scope(|s| {
-            if let Some(timeout) = timeout {
-                let timed_out = &timed_out;
-                s.spawn(move || {
-                    if finished.recv_timeout(timeout).is_err() {
-                        timed_out.store(true, Ordering::Relaxed);
-                        sys::process::kill_group(pid);
-                    }
-                });
-            }
+        let (waited, (left, killed)) = thread::scope(|s| {
             let waiter = s.spawn(move || {
                 let waited = child.wait();
-                let _ = done.send(());
                 let _ = event.send(Event::Exited);
                 waited
             });
-            let left = relay(&events, pid, on_progress);
-            (waiter.join().unwrap(), left)
+            let ended = relay(&events, pid, timeout, on_progress);
+            (waiter.join().unwrap(), ended)
         });
-        let mut status = match waited {
-            Ok(_) if timed_out.load(Ordering::Relaxed) => format!(
+        let mut status = match (waited, killed) {
+            (Ok(_), Some(Killed::Timeout)) => format!(
                 "[killed after {} s, the timeout; give a longer timeout if the command needs it, or 0 for none]",
                 timeout.unwrap_or_default().as_secs()
             ),
-            Ok(status) => ended(status),
-            Err(e) => format!("[error: could not wait for {}: {e}]", self.shell.display()),
+            (Ok(_), Some(Killed::Interrupted)) => INTERRUPTED.to_string(),
+            (Ok(status), None) => ended(status),
+            (Err(e), _) => format!("[error: could not wait for {}: {e}]", self.shell.display()),
         };
         if left {
             // What has the pipes is of the command's process group, which
@@ -387,10 +393,18 @@ impl Bash {
 
 impl Drop for Bash {
     fn drop(&mut self) {
-        for left in &self.left {
-            if left.running() {
+        // More than once, for a moment, while any of it still has a pipe
+        // open: a process forked while its group was being killed is not
+        // killed with it.
+        for _ in 0..10 {
+            let running: Vec<&Left> = self.left.iter().filter(|left| left.running()).collect();
+            if running.is_empty() {
+                break;
+            }
+            for left in running {
                 sys::process::kill_group(left.group);
             }
+            thread::sleep(Duration::from_millis(10));
         }
         let _ = fs::remove_dir_all(&self.outputs);
     }
@@ -525,24 +539,36 @@ enum Event {
     Exited,
 }
 
+/// Why a command was killed.
+enum Killed {
+    /// It was still running at its timeout.
+    Timeout,
+    /// What was told of its progress answered to stop it.
+    Interrupted,
+}
+
 /// Passes what the streams of a command tell of as they are read, through
-/// `events`, to `on_progress`, as both streams together, at most every
+/// `events`, to `on_progress`, as both streams together, every
 /// [`PROGRESS`], until the command is over: its shell has exited, and both
-/// streams are read to their ends. Returns whether it ended sooner, with
-/// the pipes still open after the shell had exited: for [`GRACE`] with
-/// something of the process group `group` still running, which has them,
-/// or for [`CAUGHT_UP`] with nothing.
+/// streams are read to their ends. Kills the process group `group`, which
+/// is the command and what it started, when the shell is still running at
+/// `timeout` or `on_progress` breaks, and returns which. Also returns
+/// whether it ended sooner than the command did, with the pipes still
+/// open after the shell had exited: for [`GRACE`] with something of the
+/// group still running, which has them, or for [`CAUGHT_UP`] with nothing.
 fn relay(
     events: &mpsc::Receiver<Event>,
     group: u32,
-    mut on_progress: Option<&mut dyn FnMut(&Progress)>,
-) -> bool {
+    timeout: Option<Duration>,
+    mut on_progress: Option<OnProgress>,
+) -> (bool, Option<Killed>) {
     // Each stream's last word, and when the sink last heard.
     let mut streams: [Option<Progress>; 2] = [None, None];
     let mut latest = 0;
     let mut told = None::<Instant>;
-    let mut news = false;
+    let start = Instant::now();
     let mut exited = None::<Instant>;
+    let mut killed = None::<Killed>;
     loop {
         match events.recv_timeout(PROGRESS) {
             Ok(Event::Printed(progress)) => {
@@ -557,32 +583,45 @@ fn relay(
                     _ => progress.line.clone(),
                 };
                 streams[at] = Some(Progress { line, ..progress });
-                news = true;
             }
             Ok(Event::Exited) => exited = Some(Instant::now()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return (false, killed),
         }
-        if let Some(exited) = exited {
-            let since = exited.elapsed();
-            if since >= CAUGHT_UP || since >= GRACE && sys::process::group_alive(group) {
-                return true;
-            }
+        if killed.is_none()
+            && exited.is_none()
+            && timeout.is_some_and(|timeout| start.elapsed() >= timeout)
+        {
+            killed = Some(Killed::Timeout);
         }
-        let Some(sink) = on_progress.as_mut() else {
-            continue;
-        };
-        if news && told.is_none_or(|told| told.elapsed() >= PROGRESS) {
+        if killed.is_none()
+            && let Some(sink) = on_progress.as_mut()
+            && told.is_none_or(|told| told.elapsed() >= PROGRESS)
+        {
             let line = streams[latest].as_ref().map(|p| p.line.clone());
             let total = |f: fn(&Progress) -> u64| streams.iter().flatten().map(f).sum();
-            sink(&Progress {
+            let flow = sink(&Progress {
                 line: line.unwrap_or_default(),
                 stderr: latest == 1,
                 lines: total(|p| p.lines),
                 bytes: total(|p| p.bytes),
             });
+            if flow.is_break() {
+                killed = Some(Killed::Interrupted);
+            }
             told = Some(Instant::now());
-            news = false;
+        }
+        // Killed again each time round, for as long as something is left
+        // of the group: a process forked while the group was being killed
+        // is not killed with it, and would go on holding the pipes.
+        if killed.is_some() && sys::process::group_alive(group) {
+            sys::process::kill_group(group);
+        }
+        if let Some(exited) = exited {
+            let since = exited.elapsed();
+            if since >= CAUGHT_UP || since >= GRACE && sys::process::group_alive(group) {
+                return (true, killed);
+            }
         }
     }
 }
@@ -1313,7 +1352,10 @@ mod tests {
             &serde_json::json!({
                 "command": "echo one; sleep 0.3; printf '\\033[32mtwo\\033[0m\\n' >&2; sleep 0.3"
             }),
-            Some(&mut |progress: &Progress| told.push(progress.clone())),
+            Some(&mut |progress: &Progress| {
+                told.push(progress.clone());
+                ControlFlow::Continue(())
+            }),
         );
         assert!(output.is_ok());
         let first = told.iter().find(|p| p.line == "one").expect("told of one");
@@ -1328,6 +1370,40 @@ mod tests {
                 bytes: 4 + 13,
             }
         );
+    }
+
+    #[test]
+    fn kills_a_command_when_told_to_stop() {
+        // Told to stop once the command has printed, which is when it is
+        // known to be running: the command and what it started are killed,
+        // so the pipes close and the result comes at once, with what was
+        // printed.
+        let mut bash = Bash::default();
+        let start = Instant::now();
+        let output = bash.run_with(
+            &env::temp_dir(),
+            &serde_json::json!({ "command": "echo started; sleep 600 & sleep 600" }),
+            Some(&mut |progress: &Progress| match progress.bytes {
+                0 => ControlFlow::Continue(()),
+                _ => ControlFlow::Break(()),
+            }),
+        );
+        assert!(start.elapsed() < Duration::from_secs(30));
+        // A shell that outlives its command by a moment may say on its
+        // standard error that the command was killed.
+        let output = output.unwrap();
+        assert!(output.starts_with("started\n"), "{output}");
+        assert!(output.ends_with(INTERRUPTED), "{output}");
+        assert!(bash.left.is_empty(), "{output}");
+        // A command that prints nothing is stopped too.
+        let start = Instant::now();
+        let output = bash.run_with(
+            &env::temp_dir(),
+            &serde_json::json!({ "command": "sleep 600", "timeout": 0 }),
+            Some(&mut |_: &Progress| ControlFlow::Break(())),
+        );
+        assert!(start.elapsed() < Duration::from_secs(30));
+        assert_eq!(output, Ok(INTERRUPTED.to_string()));
     }
 
     #[test]

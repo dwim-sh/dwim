@@ -481,8 +481,8 @@ pub enum Event {
         name: String,
         detail: String,
     },
-    /// What the command a call of `bash` runs has printed so far, while it
-    /// runs: a few times a second while it prints.
+    /// What the command a call of `bash` runs has printed so far, a few
+    /// times a second while it runs. Breaking on it kills the command.
     Progress(bash::Progress),
     /// What the tool returned, as the model sees it.
     Output(String),
@@ -1151,13 +1151,19 @@ impl<S: Session> Harness<S> {
                             // it is.
                             let before = self.tools.changes(&call).then(|| Snapshot::of(&self.dir));
                             let unplanned = self.tools.plan().is_empty();
-                            // What a command prints is shown as it runs.
+                            // What a command prints is shown as it runs,
+                            // and a turn interrupted while it runs kills
+                            // it.
+                            let mut stopped = false;
                             let output = self.tools.run_with(
                                 &call,
                                 Some(&mut |progress| {
-                                    let _ = on_event(Event::Progress(progress.clone()));
+                                    let flow = on_event(Event::Progress(progress.clone()));
+                                    stopped |= flow.is_break();
+                                    flow
                                 }),
                             );
+                            interrupted |= stopped;
                             if let Some(before) = before {
                                 let paths = Snapshot::of(&self.dir).changed(&before);
                                 for path in &paths {
@@ -1429,7 +1435,7 @@ fn event(chunk: Chunk) -> Event {
 
 #[cfg(test)]
 mod tests {
-    use std::{iter, sync::Arc};
+    use std::{iter, sync::Arc, time::Duration};
 
     use crate::{
         inference::{Local, Sampler, testing::Scripted},
@@ -1924,6 +1930,39 @@ mod tests {
         };
         assert_eq!(outputs.len(), 2, "{outputs:?}");
         assert_ne!(outputs[0], NOT_RUN);
+        assert_eq!(outputs[1], NOT_RUN);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn kills_the_command_running_when_the_turn_is_interrupted() {
+        // The turn is interrupted while the first of two commands runs,
+        // one that would take ten minutes: it ends at once, without the
+        // command having succeeded, and the second is not run.
+        let dir = scratch();
+        let scripts = [
+            format!(
+                "{}\n{}",
+                reply_calling(10, "bash", "command", "echo started; sleep 600"),
+                reply_calling(0, "bash", "command", "echo second")
+            ),
+            reply(10, false),
+        ];
+        let mut harness = harness(&scripts, 100_000, "");
+        let start = Instant::now();
+        send_until(
+            &mut harness,
+            "go",
+            |event| matches!(event, Event::Progress(progress) if progress.bytes > 0),
+        );
+        assert!(start.elapsed() < Duration::from_secs(30));
+        let turns: Vec<&Turn> = harness.conversation().collect();
+        let Turn::Results(outputs) = turns[2] else {
+            panic!("{:?}", turns[2])
+        };
+        assert_eq!(outputs.len(), 2, "{outputs:?}");
+        assert!(outputs[0].starts_with("started\n"), "{outputs:?}");
+        assert!(!bash::succeeded(&outputs[0]), "{outputs:?}");
         assert_eq!(outputs[1], NOT_RUN);
         fs::remove_dir_all(dir).unwrap();
     }
