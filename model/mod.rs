@@ -51,18 +51,23 @@ pub enum Model {
     /// parameters, of which 95 billion are active for a token. It takes
     /// more memory than a machine has, and runs where a provider has it.
     QwenMax,
+    /// Qwen4 Max, the largest of the Qwen4 models, which Qwen4-35B-A3B
+    /// shares its architecture with. Its weights are not published, and
+    /// it runs where a provider has it.
+    Qwen4Max,
 }
 
 impl Model {
     /// Every model there is, in the order the shell's pickers show them:
     /// the Inkling 2 models, and the Qwen models, which the pickers do not
     /// show but the command line still names.
-    pub const ALL: [Model; 5] = [
+    pub const ALL: [Model; 6] = [
         Model::InklingMini,
         Model::InklingSmall,
         Model::Qwen27b,
         Model::Qwen35b,
         Model::QwenMax,
+        Model::Qwen4Max,
     ];
 
     /// The models the shell's pickers show, in the order they are shown:
@@ -77,6 +82,7 @@ impl Model {
             Model::Qwen27b => "qwen3.8-27b",
             Model::Qwen35b => "qwen4-35b-a3b",
             Model::QwenMax => "qwen3.8-2.4t-a95b",
+            Model::Qwen4Max => "qwen4-max",
         }
     }
 
@@ -86,7 +92,7 @@ impl Model {
         match self {
             Model::InklingMini => Some("medium"),
             Model::InklingSmall => Some("large"),
-            Model::Qwen27b | Model::Qwen35b | Model::QwenMax => None,
+            Model::Qwen27b | Model::Qwen35b | Model::QwenMax | Model::Qwen4Max => None,
         }
     }
 
@@ -97,7 +103,7 @@ impl Model {
             Model::InklingSmall => None,
             Model::Qwen27b => Some(&qwen::QWEN_27B),
             Model::Qwen35b => Some(&qwen::QWEN4_35B),
-            Model::QwenMax => None,
+            Model::QwenMax | Model::Qwen4Max => None,
         }
     }
 
@@ -116,7 +122,7 @@ impl Model {
     /// is named.
     pub const fn effort(self, effort: Effort) -> Effort {
         match (self, effort) {
-            (Model::Qwen35b, Effort::Medium) => Effort::High,
+            (Model::Qwen35b | Model::Qwen4Max, Effort::Medium) => Effort::High,
             _ => effort,
         }
     }
@@ -127,7 +133,7 @@ impl Model {
         match self {
             Model::InklingMini | Model::InklingSmall => inkling::SAMPLING,
             Model::Qwen27b | Model::QwenMax => qwen::SAMPLING,
-            Model::Qwen35b => qwen::QWEN4_SAMPLING,
+            Model::Qwen35b | Model::Qwen4Max => qwen::QWEN4_SAMPLING,
         }
     }
 
@@ -136,7 +142,7 @@ impl Model {
     pub const fn opens_thought(self) -> bool {
         match self {
             Model::InklingMini | Model::InklingSmall => false,
-            Model::Qwen27b | Model::Qwen35b | Model::QwenMax => true,
+            Model::Qwen27b | Model::Qwen35b | Model::QwenMax | Model::Qwen4Max => true,
         }
     }
 
@@ -144,7 +150,7 @@ impl Model {
     /// for `effort`, if it has one.
     pub const fn effort_line(self, effort: Effort) -> Option<&'static str> {
         match self {
-            Model::Qwen35b => Some(qwen::qwen4_effort(self.effort(effort))),
+            Model::Qwen35b | Model::Qwen4Max => Some(qwen::qwen4_effort(self.effort(effort))),
             _ => effort.instruction(),
         }
     }
@@ -162,7 +168,7 @@ impl Model {
     pub const fn needs_steering(self) -> bool {
         match self {
             Model::InklingMini | Model::InklingSmall => true,
-            Model::Qwen27b | Model::Qwen35b | Model::QwenMax => false,
+            Model::Qwen27b | Model::Qwen35b | Model::QwenMax | Model::Qwen4Max => false,
         }
     }
 
@@ -172,7 +178,7 @@ impl Model {
         match self {
             Model::InklingMini | Model::InklingSmall => inkling::format(gguf),
             Model::Qwen27b | Model::QwenMax => qwen::format(gguf, qwen::Template::Qwen3),
-            Model::Qwen35b => qwen::format(gguf, qwen::Template::Qwen4),
+            Model::Qwen35b | Model::Qwen4Max => qwen::format(gguf, qwen::Template::Qwen4),
         }
     }
 }

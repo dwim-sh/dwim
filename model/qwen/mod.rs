@@ -73,8 +73,8 @@ pub const SAMPLING: Sampling = Sampling {
     seed: 0,
 };
 
-/// How Qwen4's tokens are sampled where no file of it says: as the file
-/// Unsloth converted says.
+/// How a Qwen4 model's tokens are sampled where no file of it says: as
+/// the file of Qwen4-35B-A3B Unsloth converted says.
 pub const QWEN4_SAMPLING: Sampling = Sampling {
     temperature: 1.0,
     top_k: 20,

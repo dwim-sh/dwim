@@ -231,7 +231,7 @@ const ACCOUNT_TOKENS: usize = 1024;
 fn instructions(model: Model) -> String {
     match model {
         Model::InklingMini | Model::InklingSmall => INKLING.to_string(),
-        Model::Qwen27b | Model::Qwen35b | Model::QwenMax => qwen(),
+        Model::Qwen27b | Model::Qwen35b | Model::QwenMax | Model::Qwen4Max => qwen(),
     }
 }
 

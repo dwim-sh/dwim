@@ -219,7 +219,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<bool> {
 
     let max_kl = match named {
         Model::InklingMini | Model::InklingSmall => MAX_KL_ROUTED,
-        Model::Qwen35b => MAX_KL_QWEN4,
+        Model::Qwen35b | Model::Qwen4Max => MAX_KL_QWEN4,
         Model::Qwen27b | Model::QwenMax => MAX_KL,
     };
     let mut gpu = arch::load(gguf, None, Gpu::new()?, 4096, |_, _| {})?;
