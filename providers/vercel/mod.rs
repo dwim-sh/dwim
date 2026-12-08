@@ -46,9 +46,7 @@ pub fn open(
     Ok(Hosted::new(&HOST, key, model, effort, context, temperature))
 }
 
-/// `model` as the gateway names it. Qwen4-35B-A3B is named as the others
-/// are: it is not offered there, and whether the gateway has it is not
-/// known.
+/// `model` as the gateway names it.
 pub fn model(model: Model) -> &'static str {
     match model {
         Model::Qwen27b => "alibaba/qwen3.8-27b",

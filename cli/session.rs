@@ -98,7 +98,7 @@ pub fn provider(provider: Option<Kind>, model: Model) -> Result<Option<Kind>, Bo
             "{model} does not run at Cerebras: it runs with --provider openrouter, or vercel"
         )
         .into()),
-        (Some(Kind::Cerebras), Model::InklingMini) => Err(format!(
+        (Some(Kind::Cerebras), Model::InklingMini | Model::Qwen35b) => Err(format!(
             "{model} is not run at Cerebras: it runs with --provider local, openrouter, or vercel"
         )
         .into()),
@@ -141,15 +141,13 @@ pub fn ready(kind: Kind, model: Model) -> bool {
 }
 
 /// Whether `kind` is a provider of `model`: on this machine the ones with
-/// weights, at Cerebras Qwen3.8-27B, on the user's own server any, and at
-/// the other hosts all but Qwen4-35B-A3B, which is not known to be at
-/// either.
+/// weights, at Cerebras Qwen3.8-27B, and on the user's own server and at
+/// the other hosts any.
 pub fn runs(kind: Kind, model: Model) -> bool {
     match kind {
         Kind::Local => model.weights().is_some(),
         Kind::Cerebras => model == Model::Qwen27b,
-        Kind::OpenRouter | Kind::Vercel => model != Model::Qwen35b,
-        Kind::Endpoint => true,
+        Kind::OpenRouter | Kind::Vercel | Kind::Endpoint => true,
     }
 }
 
@@ -170,13 +168,11 @@ pub fn nowhere(model: Model, config: &Config) -> String {
     }
     match (model, memory::check()) {
         (Model::Qwen27b | Model::Qwen35b | Model::InklingMini, Err(e)) => e.to_string(),
-        (Model::Qwen35b, Ok(())) => {
-            format!("{model} runs only on this machine or on a server of your own")
-        }
         (Model::Qwen27b, Ok(())) => {
             format!("{model} runs only at OpenRouter, Vercel or Cerebras")
         }
-        (Model::InklingMini, Ok(())) | (Model::QwenMax | Model::InklingSmall, _) => {
+        (Model::InklingMini | Model::Qwen35b, Ok(()))
+        | (Model::QwenMax | Model::InklingSmall, _) => {
             format!("{model} runs only at OpenRouter or Vercel")
         }
     }
@@ -410,10 +406,10 @@ pub fn open(
             "{nowhere}: run it at OpenRouter by signing in with /login in dwim, or by setting {}{}",
             openrouter::KEY,
             match settings.model {
-                // No host is known to have it.
-                Model::Qwen35b => return Err(nowhere.into()),
                 Model::Qwen27b => format!("{vercel}, or at Cerebras by setting {}", cerebras::KEY),
-                Model::QwenMax | Model::InklingSmall | Model::InklingMini => vercel,
+                Model::Qwen35b | Model::QwenMax | Model::InklingSmall | Model::InklingMini => {
+                    vercel
+                }
             }
         )
         .into());
