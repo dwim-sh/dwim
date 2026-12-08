@@ -73,8 +73,8 @@ pub const SAMPLING: Sampling = Sampling {
     seed: 0,
 };
 
-/// How Qwen4's tokens are sampled where no file of it says: as the file
-/// Unsloth converted says.
+/// How a Qwen4 model's tokens are sampled where no file of it says: as
+/// the file of Qwen4-35B-A3B Unsloth converted says.
 pub const QWEN4_SAMPLING: Sampling = Sampling {
     temperature: 1.0,
     top_k: 20,
@@ -90,8 +90,8 @@ pub fn format(gguf: &Metadata, template: Template) -> Result<Arc<dyn Format>> {
 }
 
 /// The line Qwen4's template opens the system prompt with for an effort:
-/// it has `xhigh`, `high` and `low`, and no `medium`, which is asked for
-/// as `high`, the template's own choice when none is named.
+/// it has `xhigh`, `high` and `low`, and no `medium`, which is not asked
+/// of it.
 pub const fn qwen4_effort(effort: Effort) -> &'static str {
     match effort {
         Effort::Xhigh => "Reasoning effort is set to xhigh.",

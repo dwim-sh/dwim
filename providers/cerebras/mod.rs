@@ -56,6 +56,7 @@ pub fn model(model: Model) -> &'static str {
         Model::Qwen27b => "qwen-3.8-27b",
         Model::Qwen35b => "qwen-4-35b-a3b",
         Model::QwenMax => "qwen-3.8-2.4t-a95b",
+        Model::Qwen4Max => "qwen-4-max",
         Model::InklingMini => "inkling-2-mini",
         Model::InklingSmall => "inkling-2-small",
     }

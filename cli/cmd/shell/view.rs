@@ -111,18 +111,13 @@ pub fn hosted_listing(host: &Host, model: Model, context: usize, columns: usize)
 /// Where the model runs, for the provider picked that the session is on.
 pub fn provider_notice(provider: Kind, model: Model) -> String {
     match provider.host() {
-        None => format!(
-            "{} runs on this machine, in the dwim server · /server shows it",
-            model.alias().unwrap_or(model.name())
-        ),
-        Some(host) if host.kind == Kind::Endpoint => format!(
-            "{} runs at {}",
-            model.alias().unwrap_or(model.name()),
-            host.name
-        ),
+        None => format!("{model} runs on this machine, in the dwim server · /server shows it"),
+        Some(host) if host.kind == Kind::Endpoint => {
+            format!("{} runs at {}", model.name(), host.name)
+        }
         Some(host) => format!(
             "{} runs at {}, as {}",
-            model.alias().unwrap_or(model.name()),
+            model.name(),
             host.name,
             (host.model)(model)
         ),

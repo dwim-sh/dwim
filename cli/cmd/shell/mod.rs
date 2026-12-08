@@ -674,20 +674,16 @@ impl App {
         }
     }
 
-    /// The model the session goes on with at `provider`: the one it is on if
-    /// it runs there, as the large one does not on this machine or at Cerebras,
-    /// nor Inkling 2 Mini at Cerebras, and the first shown model
-    /// that runs there otherwise, or the Qwen model where none does,
-    /// as at Cerebras.
+    /// The model the session goes on with at `provider`: the one it is on
+    /// if it runs there, and the first of the models that does otherwise.
     fn model_at(&self, provider: Kind) -> Model {
         if session::runs(provider, self.model) {
-            self.model
-        } else {
-            Model::SHOWN
-                .into_iter()
-                .find(|&model| session::runs(provider, model))
-                .unwrap_or(Model::Qwen27b)
+            return self.model;
         }
+        Model::ALL
+            .into_iter()
+            .find(|&model| session::runs(provider, model))
+            .unwrap_or(self.model)
     }
 
     /// Moves the conversation to `model` at `provider`.

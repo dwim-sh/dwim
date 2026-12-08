@@ -16,7 +16,9 @@ use dwim::{
     providers::{
         Any, Conversation, Kind, cerebras,
         dwim::{self as server},
-        endpoint, openrouter, vercel,
+        endpoint,
+        hosted::Host,
+        openrouter, vercel,
     },
     sys::memory,
 };
@@ -80,34 +82,36 @@ pub struct Ready {
 /// otherwise at the user's own server if `/login` kept its address, or
 /// else on this machine if it can, or at a host there is a key to:
 /// OpenRouter, or else Vercel's AI Gateway, or else Cerebras, leaving out
-/// the providers the configuration disables. Inkling 2 Mini runs on this
-/// machine, at OpenRouter or at Vercel's AI Gateway, and the large models,
-/// Inkling 2 Small and Qwen Max, only at OpenRouter or Vercel's AI Gateway. Nowhere, if the
-/// command line named no provider and the model can run neither here nor
-/// at a host without a key: the shell starts without a model then, for
-/// `/login` to sign in. A provider the command line names is only returned
-/// if the model can run there: a local one needs this machine to have the
-/// memory for it.
+/// the providers the configuration disables. Nowhere, if the command line
+/// named no provider and the model can run neither here nor at a host
+/// without a key: the shell starts without a model then, for `/login` to
+/// sign in. A provider the command line names is only returned if the
+/// model can run there: a local one needs this machine to have the memory
+/// for it.
 pub fn provider(provider: Option<Kind>, model: Model) -> Result<Option<Kind>, Box<dyn Error>> {
-    match (provider, model) {
-        (Some(Kind::Local), Model::QwenMax | Model::InklingSmall) => Err(format!(
-            "{model} does not run on this machine: it runs with --provider openrouter, or vercel"
-        )
-        .into()),
-        (Some(Kind::Cerebras), Model::QwenMax | Model::InklingSmall) => Err(format!(
-            "{model} does not run at Cerebras: it runs with --provider openrouter, or vercel"
-        )
-        .into()),
-        (Some(Kind::Cerebras), Model::InklingMini) => Err(format!(
-            "{model} is not run at Cerebras: it runs with --provider local, openrouter, or vercel"
-        )
-        .into()),
-        (Some(Kind::Local), _) => {
+    match provider {
+        Some(kind) if !runs(kind, model) => {
+            let place = match kind.host() {
+                None => "on this machine".to_string(),
+                Some(host) => format!("at {}", host.name),
+            };
+            let named: Vec<String> = KINDS
+                .into_iter()
+                .filter(|&kind| kind != Kind::Endpoint && runs(kind, model))
+                .map(|kind| kind.to_string())
+                .collect();
+            Err(format!(
+                "{model} does not run {place}: it runs with --provider {}",
+                either(&named)
+            )
+            .into())
+        }
+        Some(Kind::Local) => {
             memory::check()?;
             Ok(Some(Kind::Local))
         }
-        (Some(kind), _) => Ok(Some(kind)),
-        (None, model) => {
+        Some(kind) => Ok(Some(kind)),
+        None => {
             let config = Config::load()?;
             Ok(KINDS
                 .into_iter()
@@ -141,15 +145,13 @@ pub fn ready(kind: Kind, model: Model) -> bool {
 }
 
 /// Whether `kind` is a provider of `model`: on this machine the ones with
-/// weights, at Cerebras Qwen3.8-27B, on the user's own server any, and at
-/// the other hosts all but Qwen4-35B-A3B, which is not known to be at
-/// either.
+/// weights, at Cerebras Qwen3.8-27B, and on the user's own server and at
+/// the other hosts any.
 pub fn runs(kind: Kind, model: Model) -> bool {
     match kind {
         Kind::Local => model.weights().is_some(),
         Kind::Cerebras => model == Model::Qwen27b,
-        Kind::OpenRouter | Kind::Vercel => model != Model::Qwen35b,
-        Kind::Endpoint => true,
+        Kind::OpenRouter | Kind::Vercel | Kind::Endpoint => true,
     }
 }
 
@@ -168,17 +170,30 @@ pub fn nowhere(model: Model, config: &Config) -> String {
             disabled.join(" and ")
         );
     }
-    match (model, memory::check()) {
-        (Model::Qwen27b | Model::Qwen35b | Model::InklingMini, Err(e)) => e.to_string(),
-        (Model::Qwen35b, Ok(())) => {
-            format!("{model} runs only on this machine or on a server of your own")
+    match memory::check() {
+        Err(e) if model.weights().is_some() => e.to_string(),
+        _ => {
+            let hosts: Vec<&str> = hosts(model).map(|host| host.name).collect();
+            format!("{model} runs only at {}", either(&hosts))
         }
-        (Model::Qwen27b, Ok(())) => {
-            format!("{model} runs only at OpenRouter, Vercel or Cerebras")
-        }
-        (Model::InklingMini, Ok(())) | (Model::QwenMax | Model::InklingSmall, _) => {
-            format!("{model} runs only at OpenRouter or Vercel")
-        }
+    }
+}
+
+/// The hosts `model` runs at, in the order it is run at the first there
+/// is a key to.
+fn hosts(model: Model) -> impl Iterator<Item = &'static Host> {
+    KINDS
+        .into_iter()
+        .filter(move |&kind| kind != Kind::Endpoint && runs(kind, model))
+        .filter_map(Kind::host)
+}
+
+/// `names` as a choice among them: "a", "a or b", "a, b or c".
+fn either<T: AsRef<str>>(names: &[T]) -> String {
+    let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+    match names.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
+        _ => names.concat(),
     }
 }
 
@@ -405,18 +420,18 @@ pub fn open(
 ) -> Result<(Session, String), Box<dyn Error>> {
     let Some(kind) = provider(settings.provider, settings.model)? else {
         let nowhere = nowhere(settings.model, &Config::load()?);
-        let vercel = format!(", or at Vercel by setting {}", vercel::KEY);
-        return Err(format!(
-            "{nowhere}: run it at OpenRouter by signing in with /login in dwim, or by setting {}{}",
-            openrouter::KEY,
-            match settings.model {
-                // No host is known to have it.
-                Model::Qwen35b => return Err(nowhere.into()),
-                Model::Qwen27b => format!("{vercel}, or at Cerebras by setting {}", cerebras::KEY),
-                Model::QwenMax | Model::InklingSmall | Model::InklingMini => vercel,
-            }
-        )
-        .into());
+        // By signing in where the host has a sign-in, and with a key in
+        // the environment at any.
+        let ways: Vec<String> = hosts(settings.model)
+            .map(|host| match host.kind {
+                Kind::OpenRouter => format!(
+                    "at {} by signing in with /login in dwim, or by setting {}",
+                    host.name, host.key
+                ),
+                _ => format!("at {} by setting {}", host.name, host.key),
+            })
+            .collect();
+        return Err(format!("{nowhere}: run it {}", ways.join(", or ")).into());
     };
     // A host writes the effort's line into the prompt itself, as the
     // model's chat template does, so the line is written here only for

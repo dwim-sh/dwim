@@ -32,7 +32,7 @@ pub fn providers(
 ) -> (Vec<Group>, bool) {
     let usable = |&kind: &Kind| {
         Some(kind) == current
-            || (!config.disabled(kind) && Model::SHOWN.iter().any(|&model| ready(kind, model)))
+            || (!config.disabled(kind) && Model::ALL.iter().any(|&model| ready(kind, model)))
     };
     let groups: Vec<Group> = SHOWN
         .into_iter()
@@ -42,7 +42,7 @@ pub fn providers(
             name: label(kind),
             models: match (kind, served) {
                 (Kind::Endpoint, Some(model)) => vec![model],
-                _ => Model::SHOWN
+                _ => Model::ALL
                     .into_iter()
                     .filter(|&model| runs(kind, model))
                     .collect(),
