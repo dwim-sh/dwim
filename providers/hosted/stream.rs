@@ -52,13 +52,15 @@ pub enum Thinking {
     Opened,
 }
 
-/// Why a reply did not come: what went wrong, and whether the request
-/// may be answered if it is made again, as one a provider failed at is
-/// and one the host refuses for what it asks is not.
+/// Why a reply did not come: what went wrong, whether the request may
+/// be answered if it is made again, as one a provider failed at is and
+/// one the host refuses for what it asks is not, and whether the host
+/// refused it for what it asks.
 #[derive(Debug)]
 pub struct Failure {
     pub message: String,
     pub again: bool,
+    pub refused: bool,
 }
 
 impl Failure {
@@ -67,6 +69,7 @@ impl Failure {
         Self {
             message: format!("{host}: {error}"),
             again: true,
+            refused: false,
         }
     }
 }
@@ -121,6 +124,7 @@ pub fn read(
             return Err(Failure {
                 message: error_message(host, error),
                 again: passes(error),
+                refused: false,
             });
         }
         if let Some(provider) = event["provider"].as_str() {

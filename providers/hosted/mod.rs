@@ -24,9 +24,11 @@
 //! is, and asked for again without a thought, with the thought so far
 //! and the closing put to the model as a reminder to act on. A thought
 //! it has all the same is held to the limit as the first was, a few
-//! times over. A plain answer is asked to write its headings itself, and
-//! tokens are counted by what the provider said the last request took,
-//! with an estimate of what was added since.
+//! times over. A host that refuses to have the model not think, as
+//! OpenRouter does for Inkling 2 Small and Qwen3.8 Max, is asked for
+//! the least thought instead. A plain answer is asked to write its
+//! headings itself, and tokens are counted by what the provider said
+//! the last request took, with an estimate of what was added since.
 
 pub mod key;
 mod stream;
@@ -123,6 +125,8 @@ pub struct Hosted {
     tagged: bool,
     /// How much the model reasons before it replies.
     effort: Effort,
+    /// Whether the host has refused to have the model not reason.
+    reasons: bool,
     capacity: usize,
     sampling: Sampling,
     stats: Stats,
@@ -157,6 +161,7 @@ impl Hosted {
             name: (host.model)(model).to_string(),
             tagged: false,
             effort: model.effort(effort),
+            reasons: false,
             capacity: context.unwrap_or(CONTEXT),
             sampling: Sampling {
                 temperature: temperature.unwrap_or(model.sampling().temperature),
@@ -212,9 +217,10 @@ impl Hosted {
     /// `on_chunk`, and counts what it took. A thought that runs to the
     /// tokens of `ending`, if it has an ending, is ended with the closing
     /// there, as the model's own: the reply is asked for again, without
-    /// a thought, to go on from the thought so far and the closing. A
-    /// thought of that reply, if it has one all the same, is ended the
-    /// same way, [`ENDINGS`] times in all.
+    /// a thought, or with the least of one where the host refuses that,
+    /// to go on from the thought so far and the closing. A thought of
+    /// that reply, if it has one, is ended the same way, [`ENDINGS`]
+    /// times in all.
     fn complete(
         &mut self,
         messages: (Vec<Value>, Vec<Value>),
@@ -248,8 +254,11 @@ impl Hosted {
             // A reply has to come of the thought, so the one after the
             // last ending is let run.
             let most = most.filter(|_| endings < ENDINGS);
-            let thinking = self.thinking(endings == 0);
-            let (outcome, over) = self.ask_within(&body, thinking, most, &mut on_chunk)?;
+            let (outcome, over) = if endings == 0 {
+                self.ask_within(&body, self.thinking(true), most, &mut on_chunk)?
+            } else {
+                self.ask_unthinking(&mut body, most, &mut on_chunk)?
+            };
             if endings > 0 && !outcome.thought.trim().is_empty() {
                 thought.push_str("\n\n");
             }
@@ -273,17 +282,37 @@ impl Hosted {
                     ..outcome
                 });
             }
-            // The model is asked not to think again. A provider that
-            // has it think all the same has that thought held to the
-            // limit as the last was.
             if let Some(last) = body["messages"]
                 .as_array_mut()
                 .and_then(|messages| messages.last_mut())
             {
                 last["content"] = Value::String(format!("{asked}\n\n{}", ended(&thought)));
             }
-            (self.host.ask)(&mut body, &self.sampling, None);
         }
+    }
+
+    /// Asks for the reply `body` asks for, without a thought: the thought
+    /// it had was ended. A host that refuses to have the model not
+    /// reason is asked for the least reasoning instead, then and from
+    /// then on: OpenRouter answers "Reasoning is mandatory for this
+    /// endpoint and cannot be disabled" for Inkling 2 Small and Qwen3.8
+    /// Max, whoever runs them. A thought the reply has all the same is
+    /// held to `most` bytes, as [`Hosted::ask_within`] holds it.
+    fn ask_unthinking(
+        &mut self,
+        body: &mut Value,
+        most: Option<usize>,
+        on_chunk: &mut impl FnMut(Chunk) -> ControlFlow<()>,
+    ) -> std::result::Result<(Outcome, bool), Failure> {
+        if !self.reasons {
+            (self.host.ask)(body, &self.sampling, None);
+            match self.ask_within(body, self.thinking(false), most, on_chunk) {
+                Err(failure) if failure.refused => self.reasons = true,
+                asked => return asked,
+            }
+        }
+        (self.host.ask)(body, &self.sampling, Some(Effort::Low));
+        self.ask_within(body, self.thinking(true), most, on_chunk)
     }
 
     /// Where the thought of a reply comes, `asked` for one or not.
@@ -307,7 +336,7 @@ impl Hosted {
         thinking: Thinking,
         most: Option<usize>,
         on_chunk: &mut impl FnMut(Chunk) -> ControlFlow<()>,
-    ) -> Result<(Outcome, bool)> {
+    ) -> std::result::Result<(Outcome, bool), Failure> {
         let mut retries = RETRIES.iter();
         let mut retried = Vec::new();
         loop {
@@ -337,9 +366,9 @@ impl Hosted {
                         retried.push(failure.message);
                         thread::sleep(*wait);
                     }
-                    None => return Err(failure.into()),
+                    None => return Err(failure),
                 },
-                Err(failure) => return Err(failure.into()),
+                Err(failure) => return Err(failure),
             }
         }
     }
@@ -356,10 +385,7 @@ impl Hosted {
         let started = Instant::now();
         // A request that does not get through has been made again by
         // the time it fails.
-        let response = self.post(&body.to_string()).map_err(|e| Failure {
-            message: e.to_string(),
-            again: false,
-        })?;
+        let response = self.post(&body.to_string())?;
         let waited = started.elapsed().as_secs_f64();
         let outcome = stream::read(BufReader::new(response), self.host.name, thinking, on_chunk)?;
         self.tagged &= !outcome.apart;
@@ -381,8 +407,9 @@ impl Hosted {
 
     /// Posts a request, again after a wait if it is refused for now or
     /// does not get through, and returns the body of the answer, which is
-    /// the reply as it streams.
-    fn post(&self, body: &str) -> Result<impl std::io::Read + use<>> {
+    /// the reply as it streams. A request the host will not take as it
+    /// is, whenever it is made, is one it refused for what it asks.
+    fn post(&self, body: &str) -> std::result::Result<impl std::io::Read + use<>, Failure> {
         let name = self.host.name;
         let mut retries = RETRIES.iter();
         loop {
@@ -408,14 +435,21 @@ impl Hosted {
                         _ => format!("{name}: {status}"),
                     };
                     if status.as_u16() == 401 {
-                        return Err(format!(
-                            "{message} · the key to {name} was refused: {}",
-                            self.host.refused
-                        )
-                        .into());
+                        return Err(Failure {
+                            message: format!(
+                                "{message} · the key to {name} was refused: {}",
+                                self.host.refused
+                            ),
+                            again: false,
+                            refused: false,
+                        });
                     }
                     if !(status.as_u16() == 429 || status.is_server_error()) {
-                        return Err(message.into());
+                        return Err(Failure {
+                            message,
+                            again: false,
+                            refused: true,
+                        });
                     }
                     message
                 }
@@ -423,7 +457,13 @@ impl Hosted {
             };
             match retries.next() {
                 Some(wait) => thread::sleep(*wait),
-                None => return Err(failure.into()),
+                None => {
+                    return Err(Failure {
+                        message: failure,
+                        again: false,
+                        refused: false,
+                    });
+                }
             }
         }
     }
@@ -713,6 +753,15 @@ mod tests {
         body
     }
 
+    /// The answer of a host that refuses a request for what it asks.
+    fn refusal(message: &str) -> String {
+        let body = json!({ "error": { "message": message, "code": 400 } }).to_string();
+        format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
     /// A model at a provider on this machine that answers the requests it
     /// gets with `replies` in turn, and the thread that hands back what
     /// it was asked.
@@ -757,11 +806,17 @@ mod tests {
                 let mut body = vec![0; length];
                 reader.read_exact(&mut body).unwrap();
                 asked.push(serde_json::from_slice(&body).unwrap());
+                // A reply that is a whole answer, as a refusal is, goes
+                // as it is.
+                let answer = if reply.starts_with("HTTP/") {
+                    reply
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{reply}"
+                    )
+                };
                 // A client that has heard enough is gone before the end.
-                let _ = reader.get_mut().write_all(
-                    format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{reply}")
-                        .as_bytes(),
-                );
+                let _ = reader.get_mut().write_all(answer.as_bytes());
             }
             asked
         });
@@ -1032,6 +1087,69 @@ mod tests {
         let content = last["content"].as_str().unwrap();
         assert_eq!(content.matches("Fix it.").count(), 1, "{content}");
         assert_eq!(content.matches("I will decide now.").count(), 3);
+    }
+
+    #[test]
+    fn a_host_that_refuses_a_reply_without_a_thought_is_asked_for_the_least_thought() {
+        // As OpenRouter refuses Inkling 2 Small: the reply whose thought
+        // was ended comes all the same, and the next one to be ended is
+        // not asked for without a thought again.
+        let thinking: Vec<Value> = (0..50)
+            .map(|_| json!({ "reasoning": "Let me reconsider. " }))
+            .collect();
+        let (mut provider, serving) = provider_at(
+            Model::InklingSmall,
+            vec![
+                events(&thinking),
+                refusal("Reasoning is mandatory for this endpoint and cannot be disabled."),
+                events(&[json!({ "content": "Done." })]),
+                events(&thinking),
+                events(&[json!({ "content": "Done again." })]),
+            ],
+        );
+        let chat = Chat {
+            system: "Be brief.".to_string(),
+            turns: vec![Turn::User("Fix it.".to_string())],
+        };
+        let generation = Generation {
+            reserve: 0,
+            thought_limit: Some(2),
+            closing: Some("I will decide now.".to_string()),
+        };
+        for answer in ["Done.", "Done again."] {
+            let completion = provider
+                .reply(&chat, &generation, |_| ControlFlow::Continue(()))
+                .unwrap();
+            assert_eq!(completion.text, answer);
+            assert!(completion.reply.thought_ended);
+            assert_eq!(
+                completion.thought,
+                "Let me reconsider.\n\nI will decide now."
+            );
+        }
+        let asked = serving.join().unwrap();
+
+        let efforts: Vec<&str> = asked
+            .iter()
+            .map(|request| request["reasoning"]["effort"].as_str().unwrap())
+            .collect();
+        assert_eq!(efforts, ["xhigh", "none", "low", "xhigh", "low"]);
+        // What was refused is asked again as it was, but for the effort.
+        assert_eq!(asked[1]["messages"], asked[2]["messages"]);
+    }
+
+    #[test]
+    fn a_request_refused_for_what_it_asks_fails_the_reply() {
+        let (mut provider, serving) = provider(vec![refusal("No such model.")]);
+        let chat = Chat {
+            system: "Be brief.".to_string(),
+            turns: vec![Turn::User("Fix it.".to_string())],
+        };
+        let failure = provider
+            .reply(&chat, &Generation::default(), |_| ControlFlow::Continue(()))
+            .unwrap_err();
+        assert_eq!(failure.to_string(), "OpenRouter: No such model.");
+        assert_eq!(serving.join().unwrap().len(), 1);
     }
 
     #[test]
