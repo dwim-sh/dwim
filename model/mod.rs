@@ -58,21 +58,17 @@ pub enum Model {
 }
 
 impl Model {
-    /// Every model there is, in the order the shell's pickers show them:
-    /// the Inkling 2 models, and the Qwen models, which the pickers do not
-    /// show but the command line still names.
+    /// Every model there is, in the order the shell's picker shows them: a
+    /// family after another, the default's first, and in each the model
+    /// that runs on this machine before the one that does not.
     pub const ALL: [Model; 6] = [
         Model::InklingMini,
         Model::InklingSmall,
-        Model::Qwen27b,
         Model::Qwen35b,
-        Model::QwenMax,
         Model::Qwen4Max,
+        Model::Qwen27b,
+        Model::QwenMax,
     ];
-
-    /// The models the shell's pickers show, in the order they are shown:
-    /// the Inkling 2 ones, which go by their sizes too.
-    pub const SHOWN: [Model; 2] = [Model::InklingMini, Model::InklingSmall];
 
     /// The model's name.
     pub const fn name(self) -> &'static str {
@@ -83,6 +79,15 @@ impl Model {
             Model::Qwen35b => "qwen4-35b-a3b",
             Model::QwenMax => "qwen3.8-2.4t-a95b",
             Model::Qwen4Max => "qwen4-max",
+        }
+    }
+
+    /// The family the model is of, as its makers name it.
+    pub const fn family(self) -> &'static str {
+        match self {
+            Model::InklingMini | Model::InklingSmall => "Inkling 2",
+            Model::Qwen35b | Model::Qwen4Max => "Qwen4",
+            Model::Qwen27b | Model::QwenMax => "Qwen3.8",
         }
     }
 
@@ -198,13 +203,7 @@ impl FromStr for Model {
             .into_iter()
             .find(|model| value == model.name() || Some(value) == model.alias())
             .ok_or_else(|| {
-                let models: Vec<String> = Model::SHOWN
-                    .iter()
-                    .map(|model| match model.alias() {
-                        Some(alias) => format!("{model} or {alias}"),
-                        None => model.to_string(),
-                    })
-                    .collect();
+                let models: Vec<&str> = Model::ALL.iter().map(|model| model.name()).collect();
                 format!("unknown model '{value}' (expected {})", models.join(", "))
             })
     }

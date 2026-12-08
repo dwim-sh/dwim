@@ -1,7 +1,8 @@
-//! The model picker the `/model` command opens: the models by size, and
-//! under them the provider on a line of its own, changed with the left
-//! and right arrows. A model the provider does not run is shown, but not
-//! to be picked. Only the providers a model can run at are shown.
+//! The model picker the `/model` command opens: the models, each family
+//! of them under its name, and under them the provider on a line of its
+//! own, changed with the left and right arrows. A model the provider does
+//! not run is shown, but not to be picked. Only the providers a model can
+//! run at are shown.
 //!
 //! And the provider picker the `/provider` command opens: the providers,
 //! each with a box that is ticked unless it is disabled, and whether a
@@ -98,34 +99,33 @@ impl Picker {
     }
 
     /// The picker as rows, and which of them the cursor is on: the models
-    /// in columns, the one the session is on ticked and one the provider
-    /// does not run dimmed; then the providers on a line, the one picked
-    /// filled; and where to enable more, if there are more.
+    /// under the names of their families, the one the session is on
+    /// ticked and one the provider does not run dimmed; then the providers
+    /// on a line, the one picked filled; and where to enable more, if
+    /// there are more.
     pub fn rows(&self) -> (Vec<Line>, usize) {
         let group = &self.groups[self.provider];
-        let models = self.models();
-        let alias = |model: Model| model.alias().unwrap_or("");
-        let sizes = models.iter().map(|&m| alias(m).len()).max().unwrap_or(0);
-        let mut rows = vec![vec![span("  Select model").bold()], Line::new()];
+        let mut rows = vec![vec![span("  Select model").bold()]];
         let mut cursor = 0;
-        for &model in &models {
-            let size = format!("{:<sizes$}  ", alias(model));
+        let mut family = "";
+        for model in self.models() {
+            if model.family() != family {
+                family = model.family();
+                rows.push(Line::new());
+                rows.push(vec![span(format!("  {family}")).dark_grey()]);
+            }
             let tick = if Some((group.provider, model)) == self.current {
                 "  ✓"
             } else {
                 ""
             };
             rows.push(if !group.models.contains(&model) {
-                vec![span(format!("    {size}{model}")).dark_grey()]
+                vec![span(format!("    {model}")).dark_grey()]
             } else if model == self.model {
                 cursor = rows.len();
-                vec![span(format!("  › {size}{model}{tick}")).bold()]
+                vec![span(format!("  › {model}{tick}")).bold()]
             } else {
-                vec![
-                    span(format!("    {size}")),
-                    span(model.to_string()).dark_grey(),
-                    span(tick),
-                ]
+                vec![span(format!("    {model}{tick}"))]
             });
         }
 
@@ -159,15 +159,10 @@ impl Picker {
         }
     }
 
-    /// The models, in the order they are shown.
+    /// The models a provider runs, in the order they are shown.
     fn models(&self) -> Vec<Model> {
-        let mut models = Vec::new();
-        for &model in self.groups.iter().flat_map(|group| &group.models) {
-            if !models.contains(&model) {
-                models.push(model);
-            }
-        }
-        models
+        let runs = |model: &Model| self.groups.iter().any(|group| group.models.contains(model));
+        Model::ALL.into_iter().filter(runs).collect()
     }
 }
 
