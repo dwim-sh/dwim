@@ -1787,14 +1787,15 @@ impl App {
         let (verb, since, details) = match self.status {
             Status::Idle => return None,
             Status::Running(since) => {
+                // Progress comes whether or not the command has printed.
                 let printed = match &self.progress {
-                    Some(progress) => format!(
+                    Some(progress) if progress.bytes > 0 => format!(
                         " · {} line{} · {}",
                         progress.lines,
                         if progress.lines == 1 { "" } else { "s" },
                         units::bytes(progress.bytes),
                     ),
-                    None => String::new(),
+                    _ => String::new(),
                 };
                 let details = format!("{}{printed} · esc to interrupt", seconds(since));
                 // As much of what is running as fits beside the details.
