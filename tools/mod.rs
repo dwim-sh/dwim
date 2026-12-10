@@ -99,7 +99,8 @@ impl std::str::FromStr for Toolset {
     }
 }
 
-/// The tool called `name`, of either set.
+/// The tool called `name`, of either set: to describe a call, and to tell
+/// what it can do, whichever set the model was given.
 fn tool(name: &str) -> Option<&'static Tool> {
     TOOLS
         .iter()
@@ -232,9 +233,9 @@ impl Signature {
 /// The tools, working in a directory, with what they keep between calls.
 pub struct Tools {
     dir: PathBuf,
+    /// The tools the model was given, the only ones a call of its may run.
+    set: Toolset,
     bash: Bash,
-    /// The program shell commands run through, if not `sh`.
-    shell: Option<PathBuf>,
     /// The Python process of `python`, once a call has started it.
     python: Option<Python>,
     /// The plan of the work, as the model has laid it out.
@@ -247,8 +248,8 @@ impl Tools {
     pub fn new(dir: &Path) -> Self {
         Self {
             dir: dir.to_path_buf(),
+            set: Toolset::Separate,
             bash: Bash::default(),
-            shell: None,
             python: None,
             plan: Plan::default(),
         }
@@ -267,8 +268,20 @@ impl Tools {
     /// Runs bash commands through `shell`, as `shell -c command`, instead
     /// of `sh`.
     pub fn set_shell(&mut self, shell: PathBuf) {
-        self.bash.set_shell(shell.clone());
-        self.shell = Some(shell);
+        self.bash.set_shell(shell);
+    }
+
+    /// Gives the model the tools of `set`, and no others.
+    pub fn set_toolset(&mut self, set: Toolset) {
+        self.set = set;
+    }
+
+    /// Whether calling `call` again can give another result than it just
+    /// did, though nothing else changed: a `python` call, whose process
+    /// keeps what earlier code left, or a `job` call, which waits for more
+    /// of a command still running. Such a call is not refused as a repeat.
+    pub fn may_differ(&self, call: &ToolCall) -> bool {
+        call.name == python::NAME || call.name == job::NAME
     }
 
     /// Whether a call can change files, as one of `bash`, `edit` or
@@ -288,23 +301,55 @@ impl Tools {
     /// runs has printed, as it runs, and killing the command when
     /// `on_progress` breaks; a call of another tool tells it nothing.
     pub fn run_with(&mut self, call: &ToolCall, on_progress: Option<bash::OnProgress>) -> String {
-        let Some(tool) = tool(&call.name) else {
+        let Some(tool) = self.set.tools().iter().find(|tool| tool.name == call.name) else {
             return shown(Err(format!("unknown tool '{}'", call.name)));
         };
         if empty(&call.arguments) {
             return shown(Err(unsent(tool)));
         }
+        shown(self.execute(tool, &call.arguments, on_progress))
+    }
+
+    /// Runs `tool` with `arguments`, and notes for the plan a command that
+    /// ran to its end, or a job seen to end. A command that goes on as a
+    /// job is noted once the job tells it has ended.
+    fn execute(
+        &mut self,
+        tool: &Tool,
+        arguments: &Value,
+        on_progress: Option<bash::OnProgress>,
+    ) -> Result<String, String> {
+        let jobs = self.bash.job_count();
         let result = if tool.name == bash::NAME {
-            self.bash.run_with(&self.dir, &call.arguments, on_progress)
+            self.bash.run_with(&self.dir, arguments, on_progress)
         } else {
-            (tool.run)(self, &call.arguments)
+            (tool.run)(self, arguments)
         };
         if let Ok(text) = &result
-            && let Some(command) = bash::command(tool, &call.arguments)
+            && let Some(command) = bash::command(tool, arguments)
+            && self.bash.job_count() == jobs
         {
             self.plan.ran(command, bash::succeeded(text));
         }
-        shown(result)
+        if result.is_ok()
+            && tool.name == job::NAME
+            && let Some(id) = number(arguments, "id")
+            && let Some((command, passed)) = self.bash.ended_job(id)
+        {
+            self.plan.ran(&command, passed);
+        }
+        result
+    }
+
+    /// Runs `name`, one of `bash`, `edit` and `write`, for the code of a
+    /// `python` call: the same tools as the separate set has, so that both
+    /// sets run commands and change files the same way.
+    fn for_python(&mut self, name: &str, arguments: &Value) -> Result<String, String> {
+        let tool = TOOLS
+            .iter()
+            .find(|tool| tool.name == name && [bash::NAME, edit::NAME, write::NAME].contains(&name))
+            .ok_or_else(|| format!("the python helpers have no tool '{name}'"))?;
+        self.execute(tool, arguments, None)
     }
 
     /// Notes for the step of the plan under way that the file at `path`
@@ -483,6 +528,32 @@ mod tests {
                 .run(&call(r#"{"name": "read", "arguments": {"file": "a"}}"#))
                 .starts_with("error: read needs")
         );
+    }
+
+    #[test]
+    fn notes_a_check_that_went_on_as_a_job_once_the_job_ends() {
+        let mut tools = Tools::new(Path::new("."));
+        tools.plan.lay(vec!["change".to_string()], None);
+        tools.changed("a.rs");
+        let slow =
+            call(r#"{"name": "bash", "arguments": {"command": "sleep 2; true", "timeout": 1}}"#);
+        let detached = tools.run(&slow);
+        assert!(detached.contains("job 1"), "{detached}");
+        assert_eq!(tools.plan().steps()[0].check, None);
+        let wait = call(r#"{"name": "job", "arguments": {"id": 1, "wait": 30}}"#);
+        let ended = tools.run(&wait);
+        assert!(ended.contains("ended"), "{ended}");
+        assert!(tools.plan().steps()[0].check.as_ref().unwrap().passed);
+    }
+
+    #[test]
+    fn runs_only_the_tools_of_the_set_the_model_was_given() {
+        let mut tools = Tools::new(Path::new("."));
+        let python = call(r#"{"name": "python", "arguments": {"code": "print(1)"}}"#);
+        assert!(tools.run(&python).starts_with("error: unknown tool"));
+        tools.set_toolset(Toolset::Python);
+        let read = call(r#"{"name": "read", "arguments": {"path": "Cargo.toml"}}"#);
+        assert!(tools.run(&read).starts_with("error: unknown tool"));
     }
 
     #[test]

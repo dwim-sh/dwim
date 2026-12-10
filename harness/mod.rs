@@ -253,15 +253,15 @@ fn python() -> String {
 
 Already defined in the Python process:
 
-- sh(command, timeout={timeout}): run a shell command; returns its output and exit code as text, with .code.
+- sh(command, timeout={timeout}): run a shell command as the bash tool does, a pipeline failing if any command in it fails; returns its output ending with its exit code, and the code as .code. A command still running at its timeout goes on as a job, with .code None.
 - outline(path): every class, function, struct, impl and trait in a Python or Rust file, with its line range. Start here for a file you have not seen.
 - show(path, name): one whole item by name, such as "Sampler.truncate" or "parse", with the item around it, its siblings and the struct's fields.
 - refs(name, path="."): every line that names it, grouped by the function or item each is in.
 - read(path, start=1, end=None): the file's lines with numbers, 300 at most when end is not given, headed by the item they are in.
 - grep(pattern, path=".", context=0): matching lines, from ripgrep.
-- edit(path, old, new, count=1): replace exact text in a file; it raises if the old text is missing or not unique.
+- edit(path, old, new, start=None): replace old with new in a file, as the edit tool does, and return the lines as they now stand; give start, the line old begins at, when it is in the file more than once. It raises ToolError if old is not found.
 - write(path, text): write a whole file.
-- attempt(edits, check, timeout={timeout}): apply edits, a list of (path, old, new), then run check, a shell command or a function returning True; the edits are kept only if the check passes, and undone otherwise. Returns the verdict and the check's output.
+- attempt(edits, check, timeout={timeout}): apply edits, a list of (path, old, new), then run check, a shell command or a function returning True. The edits are kept only if the check passes, and undone otherwise; if one of them cannot be made, none is. Returns the verdict and the check's output.
 - _out: the list of every earlier call's whole output, by number.
 
 These helpers print nothing: you see what you print, and the value of the last line when it is an expression, as in a Python shell.
@@ -730,6 +730,12 @@ impl<S: Session> Harness<S> {
     /// while the model, and its reading and editing of files, stay here.
     pub fn set_shell(&mut self, shell: PathBuf) {
         self.tools.set_shell(shell);
+    }
+
+    /// Gives the model the tools of `set`: the system prompt the session
+    /// was opened with must declare the same set.
+    pub fn set_toolset(&mut self, set: Toolset) {
+        self.tools.set_toolset(set);
     }
 
     /// Sets how many tool calls in a row without one that changed a file
@@ -1210,8 +1216,9 @@ impl<S: Session> Harness<S> {
                                 detail: detail.clone(),
                             })
                             .is_break();
-                        let this = (!crate::tools::empty(&call.arguments))
-                            .then(|| (call.name.clone(), call.arguments.to_string()));
+                        let this = (!crate::tools::empty(&call.arguments)
+                            && !self.tools.may_differ(&call))
+                        .then(|| (call.name.clone(), call.arguments.to_string()));
                         if !interrupted {
                             observed = Some((call.name.clone(), call.arguments.clone()));
                         }
@@ -2161,6 +2168,33 @@ mod tests {
         assert!(results[0].contains("no arguments"), "{results:?}");
         assert!(results[1].contains("no arguments"), "{results:?}");
         assert_eq!(results[3], REPEATED, "{results:?}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn runs_the_same_python_code_twice_since_its_process_keeps_state() {
+        if Command::new("python3").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = scratch();
+        let path = dir.join("log.jsonl");
+        let count = calling(
+            "python",
+            &[("code", "n = globals().get('n', 0) + 1\nprint(n)")],
+        );
+        let scripts = [count.clone(), count, reply(10, false)];
+        let mut harness = harness_in(&dir, &scripts, &path);
+        harness.set_toolset(Toolset::Python);
+        send(&mut harness, "go");
+        let results: Vec<&String> = harness
+            .conversation()
+            .filter_map(|turn| match turn {
+                Turn::Results(outputs) => outputs.last(),
+                _ => None,
+            })
+            .collect();
+        assert!(results[0].starts_with("1\n"), "{results:?}");
+        assert!(results[1].starts_with("2\n"), "{results:?}");
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -1,10 +1,12 @@
 //! `python`: runs the model's code in a Python process that lives for the
 //! session, so what one call defines the next can use. The process has
-//! helpers for the work, `sh`, `read`, `grep`, `edit`, `write`, `attempt`,
-//! `outline`, `show` and `refs`, written in `python/kernel.py`, and keeps
-//! every call's whole output in `_out`. A call says back only what its
-//! code printed, and the value of its last line when that is an
-//! expression.
+//! helpers for the work, written in `python/kernel.py`: `sh`, `edit` and
+//! `write` ask this process to run the `bash`, `edit` and `write` tools,
+//! the same ones the separate set has, over the pipe the code goes down;
+//! `attempt` is made of them; `read`, `grep`, `outline`, `show` and `refs`
+//! only read, and run in Python. It keeps every call's whole output in
+//! `_out`. A call says back only what its code printed, and the value of
+//! its last line when that is an expression.
 
 use std::{
     env, fs,
@@ -88,9 +90,8 @@ pub struct Python {
 }
 
 impl Python {
-    /// Starts the process in `dir`, its shell commands run through `shell`
-    /// if given.
-    pub fn start(dir: &Path, shell: Option<&Path>) -> Result<Self, String> {
+    /// Starts the process in `dir`.
+    pub fn start(dir: &Path) -> Result<Self, String> {
         let script = env::temp_dir().join(format!(
             "dwim-python-{}-{}.py",
             std::process::id(),
@@ -106,9 +107,6 @@ impl Python {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        if let Some(shell) = shell {
-            command.env("DWIM_SHELL", shell);
-        }
         let mut child = command
             .spawn()
             .map_err(|error| format!("python3 cannot be started here: {error}"))?;
@@ -138,10 +136,16 @@ impl Python {
         })
     }
 
-    /// Runs `code` for at most `timeout` seconds and says what the model
-    /// should see of it. An error means the process is gone, and the
-    /// caller starts a new one.
-    pub fn run(&mut self, code: &str, timeout: u64) -> Result<String, String> {
+    /// Runs `code` for at most `timeout` seconds of its own, the time the
+    /// tools it asks for take not counted, and says what the model should
+    /// see of it. `tool` runs a tool the code asks for. An error means the
+    /// process is gone, and the caller starts a new one.
+    pub fn run(
+        &mut self,
+        code: &str,
+        timeout: u64,
+        mut tool: impl FnMut(&str, &Value) -> Result<String, String>,
+    ) -> Result<String, String> {
         let shape = shape(code);
         let earlier: Vec<usize> = self
             .shapes
@@ -156,24 +160,35 @@ impl Python {
         writeln!(self.input, "{request}")
             .and_then(|()| self.input.flush())
             .map_err(|error| format!("the Python process stopped: {error}"))?;
-        let line = match self
-            .replies
-            .recv_timeout(Duration::from_secs(timeout + GRACE))
-        {
-            Ok(line) => line,
-            Err(RecvTimeoutError::Timeout) => {
-                return Err(format!(
-                    "the code was still running {} s after its timeout of {timeout} s, so the Python process was stopped and started again: what earlier calls defined is gone",
-                    GRACE
-                ));
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                return Err("the Python process ended, so it was started again: what earlier calls defined is gone".to_string());
-            }
+        let reply = loop {
+            let line = match self
+                .replies
+                .recv_timeout(Duration::from_secs(timeout + GRACE))
+            {
+                Ok(line) => line,
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(format!(
+                        "the code was still running {GRACE} s after its timeout of {timeout} s, so the Python process was stopped and started again: what earlier calls defined is gone"
+                    ));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("the Python process ended, so it was started again: what earlier calls defined is gone".to_string());
+                }
+            };
+            let message: Value = serde_json::from_str(&line).map_err(|error| {
+                format!("the Python process answered with something unreadable: {error}")
+            })?;
+            let Some(name) = message["call"].as_str() else {
+                break message;
+            };
+            let answer = match tool(name, &message["arguments"]) {
+                Ok(text) => json!({ "ok": true, "text": text }),
+                Err(error) => json!({ "ok": false, "text": error }),
+            };
+            writeln!(self.input, "{answer}")
+                .and_then(|()| self.input.flush())
+                .map_err(|error| format!("the Python process stopped: {error}"))?;
         };
-        let reply: Value = serde_json::from_str(&line).map_err(|error| {
-            format!("the Python process answered with something unreadable: {error}")
-        })?;
         let mut text = reply["output"].as_str().unwrap_or_default().to_string();
         if text.trim().is_empty() {
             text = "[nothing printed]".to_string();
@@ -207,13 +222,15 @@ impl Tools {
     /// Runs `code` in the session's Python process, starting it if there
     /// is none, or again if the last call ended it.
     fn python_run(&mut self, code: &str, timeout: u64) -> Result<String, String> {
-        if self.python.is_none() {
-            self.python = Some(Python::start(&self.dir, self.shell.as_deref())?);
-        }
-        let python = self.python.as_mut().expect("started above");
-        let result = python.run(code, timeout);
-        if result.is_err() {
-            self.python = None;
+        let mut python = match self.python.take() {
+            Some(python) => python,
+            None => Python::start(&self.dir)?,
+        };
+        let result = python.run(code, timeout, |name, arguments| {
+            self.for_python(name, arguments)
+        });
+        if result.is_ok() {
+            self.python = Some(python);
         }
         result
     }
@@ -305,13 +322,10 @@ mod tests {
 
     #[test]
     fn keeps_an_edit_only_if_its_check_passes() {
-        if python().is_none() {
+        let Some((dir, mut tools)) = workspace("attempt") else {
             return;
-        }
-        let dir = env::temp_dir().join(format!("dwim-python-attempt-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        };
         fs::write(dir.join("f.py"), "x = 1\n").unwrap();
-        let mut tools = Tools::new(&dir);
         let failed = tools
             .python_run(
                 "attempt([('f.py', 'x = 1', 'x = 2')], 'grep -q \"x = 3\" f.py')",
@@ -328,6 +342,69 @@ mod tests {
             .unwrap();
         assert!(passed.contains("passed, edits kept"), "{passed}");
         assert_eq!(fs::read_to_string(dir.join("f.py")).unwrap(), "x = 3\n");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn workspace(name: &str) -> Option<(PathBuf, Tools)> {
+        python()?;
+        let dir = env::temp_dir().join(format!("dwim-python-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let tools = Tools::new(&dir);
+        Some((dir, tools))
+    }
+
+    #[test]
+    fn leaves_every_file_as_it_was_when_one_edit_of_an_attempt_fails() {
+        let Some((dir, mut tools)) = workspace("partial") else {
+            return;
+        };
+        fs::write(dir.join("a.py"), "a = 1\n").unwrap();
+        fs::write(dir.join("b.py"), "b = 1\n").unwrap();
+        let result = tools
+            .python_run(
+                "attempt([('a.py', 'a = 1', 'a = 2'), ('b.py', 'missing', 'x')], 'true')",
+                30,
+            )
+            .unwrap();
+        assert!(result.contains("not applied"), "{result}");
+        assert_eq!(fs::read_to_string(dir.join("a.py")).unwrap(), "a = 1\n");
+        assert_eq!(fs::read_to_string(dir.join("b.py")).unwrap(), "b = 1\n");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_check_piped_through_another_command_fails_when_its_test_does() {
+        let Some((dir, mut tools)) = workspace("pipe") else {
+            return;
+        };
+        fs::write(dir.join("a.py"), "a = 1\n").unwrap();
+        let code = tools.python_run("sh('false | tail -1').code", 30).unwrap();
+        assert!(code.starts_with("1\n"), "{code}");
+        let result = tools
+            .python_run(
+                "attempt([('a.py', 'a = 1', 'a = 2')], 'false | tail -1')",
+                30,
+            )
+            .unwrap();
+        assert!(result.contains("failed, edits undone"), "{result}");
+        assert_eq!(fs::read_to_string(dir.join("a.py")).unwrap(), "a = 1\n");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn undoes_edits_whose_check_cannot_run_at_all() {
+        let Some((dir, mut tools)) = workspace("broken") else {
+            return;
+        };
+        fs::write(dir.join("a.py"), "a = 1\n").unwrap();
+        let result = tools
+            .python_run(
+                "attempt([('a.py', 'a = 1', 'a = 2')], 'python3 -c \"import no_such_module\"')",
+                30,
+            )
+            .unwrap();
+        assert!(result.contains("failed, edits undone"), "{result}");
+        assert_eq!(fs::read_to_string(dir.join("a.py")).unwrap(), "a = 1\n");
         fs::remove_dir_all(&dir).unwrap();
     }
 

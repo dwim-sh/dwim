@@ -8,7 +8,7 @@ use crate::tools::{
     number, optional_number, string,
 };
 
-const NAME: &str = "job";
+pub const NAME: &str = "job";
 
 pub const TOOL: Tool = Tool {
     name: NAME,

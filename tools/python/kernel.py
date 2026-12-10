@@ -1,8 +1,8 @@
 import ast, builtins, contextlib, io, json, os, re, signal, subprocess, sys, traceback, types
 
-LOG = []
 LIMIT = 6000
-SHELL = os.environ.get("DWIM_SHELL") or "/bin/sh"
+CHANNEL = None
+REQUESTS = None
 
 
 def _clip(text, limit=LIMIT):
@@ -16,27 +16,31 @@ class Out(str):
     pass
 
 
-def sh(command, timeout=120):
-    LOG.append({"name": "bash", "detail": command})
-    process = subprocess.Popen([SHELL, "-c", command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", start_new_session=True)
+class ToolError(Exception):
+    pass
+
+
+def _tool(name, arguments):
+    left = signal.alarm(0)
     try:
-        out, err = process.communicate(timeout=timeout)
-        code = process.returncode
-        late = ""
-    except BaseException:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGKILL)
-        out, err = process.communicate()
-        code = None
-        late = f"\n[stopped after {timeout} s, its timeout, with what it started]"
-    text = out + (("\n" if out and err else "") + err if err else "") + late
-    result = Out(text.rstrip() + f"\n[exit {code}]")
-    result.code = code
+        CHANNEL.write(json.dumps({"call": name, "arguments": arguments}) + "\n")
+        CHANNEL.flush()
+        answer = json.loads(REQUESTS.readline())
+    finally:
+        if left:
+            signal.alarm(left)
+    return answer["ok"], answer["text"]
+
+
+def sh(command, timeout=120):
+    ok, text = _tool("bash", {"command": command, "timeout": timeout})
+    codes = re.findall(r"\[exit code (-?\d+)\]", text) if ok else []
+    result = Out(text if ok else f"error: {text}")
+    result.code = int(codes[-1]) if codes else None
     return result
 
 
 def read(path, start=1, end=None):
-    LOG.append({"name": "read", "detail": f"{path} {start}-{end or ''}"})
     lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
     end = end or min(len(lines), start + 299)
     shown = "\n".join(f"{n:5} {lines[n - 1]}" for n in range(start, min(end, len(lines)) + 1))
@@ -49,7 +53,6 @@ def read(path, start=1, end=None):
 
 
 def grep(pattern, path=".", context=0):
-    LOG.append({"name": "grep", "detail": f"{pattern} {path}"})
     command = ["rg", "-n", "--no-heading", "-C", str(context), "-e", pattern, path]
     try:
         done = subprocess.run(command, capture_output=True, text=True, timeout=60)
@@ -59,24 +62,20 @@ def grep(pattern, path=".", context=0):
 
 
 def write(path, text):
-    LOG.append({"name": "write", "detail": path})
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    open(path, "w", encoding="utf-8").write(text)
-    return Out(f"[wrote {path}: {text.count(chr(10)) + 1} lines]")
+    ok, result = _tool("write", {"path": path, "content": text})
+    if not ok:
+        raise ToolError(result)
+    return Out(result)
 
 
-def edit(path, old, new, count=1):
-    LOG.append({"name": "edit", "detail": path})
-    text = open(path, encoding="utf-8").read()
-    found = text.count(old)
-    if found == 0:
-        raise ValueError(f"edit {path}: the old text is not in the file")
-    if count == 1 and found > 1:
-        raise ValueError(f"edit {path}: the old text is in the file {found} times; give more of it, or count={found}")
-    text = text.replace(old, new) if count != 1 else text.replace(old, new, 1)
-    open(path, "w", encoding="utf-8").write(text)
-    line = text[: text.find(new)].count("\n") + 1 if new else 0
-    return Out(f"[edited {path} at line {line}]")
+def edit(path, old, new, start=None):
+    arguments = {"path": path, "old_string": old, "new_string": new}
+    if start is not None:
+        arguments["start"] = start
+    ok, result = _tool("edit", arguments)
+    if not ok:
+        raise ToolError(result)
+    return Out(result)
 
 
 def _check(check, timeout):
@@ -90,53 +89,27 @@ def _check(check, timeout):
     return result.code == 0, str(result)
 
 
-def _apply(edits):
-    saved = {}
-    for path, old, new in edits:
-        if path not in saved:
-            saved[path] = open(path, encoding="utf-8").read() if os.path.exists(path) else None
-        text = open(path, encoding="utf-8").read()
-        found = text.count(old)
-        if found != 1:
-            raise ValueError(f"{path}: the old text is in the file {found} times, not once")
-        open(path, "w", encoding="utf-8").write(text.replace(old, new, 1))
-    return saved
-
-
 def _restore(saved):
     for path, text in saved.items():
-        if text is None:
-            os.remove(path)
-        else:
-            open(path, "w", encoding="utf-8").write(text)
-
-
-def _signature(output):
-    lines = [line for line in output.splitlines() if re.search(r"Error|error|exit \d|syntax", line)]
-    return re.sub(r"\d+", "N", "\n".join(lines[-3:]))
-
-
-def _crashed(output):
-    return bool(re.search(r"syntax error|command not found|No such file or directory|ModuleNotFoundError|ImportError|SyntaxError|NameError|no tests ran|not found: |ERROR: usage|\[exit (2|4|5|126|127)\]", output))
+        with contextlib.suppress(ToolError):
+            write(path, text)
 
 
 def attempt(edits, check, timeout=120, keep=True):
-    LOG.append({"name": "edit", "detail": ", ".join(sorted({path for path, _, _ in edits}))})
+    saved = {}
     try:
-        saved = _apply(edits)
-    except (OSError, ValueError) as error:
-        return Out(f"[not applied: {error}]")
+        for path, _, _ in edits:
+            if path not in saved:
+                saved[path] = open(path, encoding="utf-8").read()
+        for path, old, new in edits:
+            edit(path, old, new)
+    except (OSError, ToolError) as error:
+        _restore(saved)
+        return Out(f"[not applied, and every file is as it was: {error}]")
     passed, output = _check(check, timeout)
-    edited = {path: open(path, encoding="utf-8").read() for path in saved if os.path.exists(path)}
     if not (passed and keep):
         _restore(saved)
     verdict = "passed, edits kept" if passed and keep else "passed, edits undone" if passed else "failed, edits undone"
-    if not passed and keep:
-        before, original = _check(check, timeout)
-        if not before and _signature(original) == _signature(output) and _crashed(output):
-            for path, text in edited.items():
-                open(path, "w", encoding="utf-8").write(text)
-            verdict = "the check fails the same way without your edits, so the check itself is broken; your edits are kept. Fix the check"
     return Out(f"[{verdict}]\n" + _clip(output.rstrip(), 3000))
 
 
@@ -187,7 +160,6 @@ def _items(path):
 
 
 def outline(path):
-    LOG.append({"name": "read", "detail": f"{path} outline"})
     found, lines = _items(path)
     rows = [f"{start:5}-{end:<5} {'  ' * name.count('.')}{kind} {name.split('.')[-1]}: {head[:110]}" for name, kind, start, end, head in found if kind not in ("const", "static", "type") or name.count(".") == 0]
     return Out(f"{path}: {len(lines)} lines\n" + "\n".join(rows))
@@ -219,7 +191,6 @@ def _context(path, found, start, end):
 
 
 def show(path, name):
-    LOG.append({"name": "read", "detail": f"{path} {name}"})
     found, lines = _items(path)
     matches = [item for item in found if item[0] == name or item[0].endswith("." + name) or item[0].split("<")[0] == name]
     if not matches:
@@ -233,7 +204,6 @@ def show(path, name):
 
 
 def refs(name, path="."):
-    LOG.append({"name": "grep", "detail": f"refs {name} {path}"})
     try:
         done = subprocess.run(["rg", "-n", "--no-heading", "-w", "--type-add", "src:*.{py,rs,js,ts,go,c,h,cpp}", "-t", "src", name, path], capture_output=True, text=True, timeout=60)
         out = done.stdout
@@ -256,7 +226,7 @@ def refs(name, path="."):
     return Out("\n".join(f"{key}\n" + "\n".join(rows[:8]) + (f"\n  ... {len(rows) - 8} more" if len(rows) > 8 else "") for key, rows in groups.items()) or "[no match]")
 
 
-BASE = {"outline": outline, "show": show, "refs": refs, "attempt": attempt, "sh": sh, "read": read, "grep": grep, "write": write, "edit": edit, "__name__": "__main__", "__builtins__": builtins}
+BASE = {"ToolError": ToolError, "outline": outline, "show": show, "refs": refs, "attempt": attempt, "sh": sh, "read": read, "grep": grep, "write": write, "edit": edit, "__name__": "__main__", "__builtins__": builtins}
 SPACE = dict(BASE)
 
 
@@ -276,7 +246,6 @@ def alarm(signum, frame):
 
 
 def run(code, timeout):
-    LOG.clear()
     buffer = io.StringIO()
     signal.signal(signal.SIGALRM, alarm)
     signal.alarm(timeout)
@@ -304,8 +273,10 @@ def run(code, timeout):
 
 
 def main():
+    global CHANNEL, REQUESTS
     channel = os.fdopen(os.dup(1), "w")
     requests = os.fdopen(os.dup(0), "r")
+    CHANNEL, REQUESTS = channel, requests
     os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
     os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
     sys.stdout = io.TextIOWrapper(io.FileIO(1, "w", closefd=False))
@@ -314,7 +285,7 @@ def main():
         message = json.loads(line)
         output = run(message["code"], message.get("timeout", 600))
         SPACE.setdefault("_out", []).append(output)
-        channel.write(json.dumps({"output": _clip(output.rstrip(), 12000), "log": list(LOG), "defined": defined()}) + "\n")
+        channel.write(json.dumps({"output": _clip(output.rstrip(), 12000), "defined": defined()}) + "\n")
         channel.flush()
 
 

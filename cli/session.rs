@@ -291,6 +291,7 @@ pub fn harness(
     harness.set_steering(settings.steering);
     harness.set_thinking_budget(settings.thinking_budget);
     harness.set_model(settings.model);
+    harness.set_toolset(settings.tools);
     if let Some(shell) = settings.shell.clone() {
         harness.set_shell(shell);
     }
