@@ -27,6 +27,8 @@ pub const HOST: Host = Host {
     ask,
     key: KEY,
     refused: "/login signs in again",
+    continues: false,
+    settle: None,
 };
 
 /// `model` at OpenRouter, with the key in the environment or kept from a

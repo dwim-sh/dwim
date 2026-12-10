@@ -77,6 +77,8 @@ pub struct Host {
     pub key: &'static str,
     /// What to do about a key the host refuses.
     pub refused: &'static str,
+    pub continues: bool,
+    pub settle: Option<fn(agent: &Agent, url: &str)>,
 }
 
 /// Tokens of conversation a session has room for unless told: half of
@@ -248,14 +250,15 @@ impl Hosted {
             .and_then(|last| last["content"].as_str())
             .unwrap_or("")
             .to_string();
+        let continues = self.host.continues && self.model.opens_thought();
         let mut thought = String::new();
         let mut endings = 0;
         loop {
             // A reply has to come of the thought, so the one after the
             // last ending is let run.
             let most = most.filter(|_| endings < ENDINGS);
-            let (outcome, over) = if endings == 0 {
-                self.ask_within(&body, self.thinking(true), most, &mut on_chunk)?
+            let (outcome, over) = if endings == 0 || continues {
+                self.ask_within(&body, self.thinking(endings == 0), most, &mut on_chunk)?
             } else {
                 self.ask_unthinking(&mut body, most, &mut on_chunk)?
             };
@@ -281,6 +284,21 @@ impl Hosted {
                     thought_ended: true,
                     ..outcome
                 });
+            }
+            if let Some(settle) = self.host.settle {
+                settle(&self.agent, &self.url);
+            }
+            if continues {
+                let start = format!("{thought}\n</think>\n\n");
+                if let Some(messages) = body["messages"].as_array_mut() {
+                    if endings > 1 {
+                        messages.pop();
+                    }
+                    messages
+                        .push(json!({ "role": "assistant", "content": "", "reasoning": start }));
+                }
+                (self.host.ask)(&mut body, &self.sampling, Some(effort));
+                continue;
             }
             if let Some(last) = body["messages"]
                 .as_array_mut()
@@ -770,15 +788,21 @@ mod tests {
     }
 
     fn provider_at(model: Model, replies: Vec<String>) -> (Hosted, thread::JoinHandle<Vec<Value>>) {
+        hosted_at(&openrouter::HOST, model, replies)
+    }
+
+    static CONTINUING: Host = Host {
+        continues: true,
+        ..openrouter::HOST
+    };
+
+    fn hosted_at(
+        host: &'static Host,
+        model: Model,
+        replies: Vec<String>,
+    ) -> (Hosted, thread::JoinHandle<Vec<Value>>) {
         let (url, serving) = server(replies);
-        let mut provider = Hosted::new(
-            &openrouter::HOST,
-            "key".to_string(),
-            model,
-            Effort::Xhigh,
-            None,
-            None,
-        );
+        let mut provider = Hosted::new(host, "key".to_string(), model, Effort::Xhigh, None, None);
         provider.url = url;
         (provider, serving)
     }
@@ -1038,6 +1062,47 @@ mod tests {
         assert!(
             content.contains("Let me reconsider.\n\nI will decide now."),
             "{content}"
+        );
+    }
+
+    #[test]
+    fn a_thought_that_runs_to_its_limit_is_continued_from_where_it_was_at_a_host_that_continues() {
+        let thinking: Vec<Value> = (0..50)
+            .map(|_| json!({ "reasoning": "Let me reconsider. " }))
+            .chain([json!({ "content": "Never said." })])
+            .collect();
+        let (mut provider, serving) = hosted_at(
+            &CONTINUING,
+            Model::QwenMax,
+            vec![events(&thinking), events(&[json!({ "content": "Done." })])],
+        );
+        let chat = Chat {
+            system: "Be brief.".to_string(),
+            turns: vec![Turn::User("Fix it.".to_string())],
+        };
+        let generation = Generation {
+            reserve: 0,
+            thought_limit: Some(2),
+            closing: Some("I will decide now.".to_string()),
+        };
+        let completion = provider
+            .reply(&chat, &generation, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let asked = serving.join().unwrap();
+
+        assert_eq!(completion.text, "Done.");
+        assert!(completion.reply.thought_ended);
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked[1]["reasoning"], asked[0]["reasoning"]);
+        let first = asked[0]["messages"].as_array().unwrap();
+        let second = asked[1]["messages"].as_array().unwrap();
+        assert_eq!(second[..first.len()], first[..]);
+        let last = second.last().unwrap();
+        assert_eq!(second.len(), first.len() + 1);
+        assert_eq!(last["role"], "assistant");
+        assert_eq!(
+            last["reasoning"],
+            "Let me reconsider.\n\nI will decide now.\n</think>\n\n"
         );
     }
 

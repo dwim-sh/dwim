@@ -28,6 +28,8 @@ pub const HOST: Host = Host {
     ask,
     key: KEY,
     refused: "make another in the Cerebras cloud console, and give it with /login",
+    continues: false,
+    settle: None,
 };
 
 /// Qwen3.8-27B at Cerebras, with the key in the environment or kept

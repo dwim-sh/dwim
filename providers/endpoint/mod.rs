@@ -1,6 +1,9 @@
 //! The user's own chat completions server, such as llama.cpp's or vLLM's.
 
-use std::time::Duration;
+use std::{
+    thread,
+    time::{Duration, Instant},
+};
 
 use serde_json::{Value, json};
 use ureq::Agent;
@@ -30,6 +33,8 @@ const SERVER: Host = Host {
     ask,
     key: "",
     refused: "/login takes a key the server takes",
+    continues: true,
+    settle: Some(settle),
 };
 
 const THOUGHT_IN_TEXT: &str = "reads the tool calls of a reply but sends its thought in the \
@@ -289,6 +294,54 @@ fn ask(body: &mut Value, sampling: &Sampling, effort: Option<Effort>) {
     for message in body["messages"].as_array_mut().into_iter().flatten() {
         if let Some(thought) = message.get("reasoning").cloned() {
             message["reasoning_content"] = thought;
+        }
+    }
+    let continuing = body["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .is_some_and(|last| last["role"] == "assistant");
+    if continuing {
+        body["continue_final_message"] = json!(true);
+        body["add_generation_prompt"] = json!(false);
+    }
+}
+
+const SETTLING: Duration = Duration::from_secs(3);
+
+fn settle(agent: &Agent, url: &str) {
+    let base = base_of(url);
+    let root = base.strip_suffix("/v1").unwrap_or(&base);
+    let slots = format!("{root}/slots");
+    let busy = || -> Option<Vec<(u64, u64)>> {
+        let text = agent
+            .get(&slots)
+            .config()
+            .timeout_global(Some(SETTLING))
+            .build()
+            .call()
+            .ok()?
+            .into_body()
+            .read_to_string()
+            .ok()?;
+        let slots: Value = serde_json::from_str(&text).ok()?;
+        Some(
+            slots
+                .as_array()?
+                .iter()
+                .filter(|slot| slot["is_processing"] == true)
+                .filter_map(|slot| Some((slot["id"].as_u64()?, slot["id_task"].as_u64()?)))
+                .collect(),
+        )
+    };
+    let Some(dropped) = busy().filter(|dropped| !dropped.is_empty()) else {
+        return;
+    };
+    let started = Instant::now();
+    while started.elapsed() < SETTLING {
+        thread::sleep(Duration::from_millis(50));
+        match busy() {
+            Some(now) if dropped.iter().all(|slot| now.contains(slot)) => {}
+            _ => return,
         }
     }
 }
