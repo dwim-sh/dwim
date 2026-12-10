@@ -3,7 +3,7 @@
 //! helpers for the work, written in `python/kernel.py`: `sh`, `edit` and
 //! `write` ask this process to run the `bash`, `edit` and `write` tools,
 //! the same ones the separate set has, over the pipe the code goes down;
-//! `attempt` is made of them; `read`, `grep`, `outline`, `show` and `refs`
+//! `attempt` and `original` are made of them; `read`, `grep`, `outline`, `show` and `refs`
 //! only read, and run in Python. It keeps every call's whole output in
 //! `_out`. A call says back only what its code printed, and the value of
 //! its last line when that is an expression.
@@ -405,6 +405,43 @@ mod tests {
             .unwrap();
         assert!(result.contains("failed, edits undone"), "{result}");
         assert_eq!(fs::read_to_string(dir.join("a.py")).unwrap(), "a = 1\n");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn runs_a_check_on_the_committed_code_without_touching_the_files() {
+        let Some((dir, mut tools)) = workspace("original") else {
+            return;
+        };
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+        };
+        git(&["init", "-q"]);
+        fs::write(dir.join("a.py"), "a = 1\n").unwrap();
+        git(&["add", "."]);
+        git(&[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-qm",
+            "a",
+        ]);
+        fs::write(dir.join("a.py"), "a = 2\n").unwrap();
+        let before = tools
+            .python_run("original('grep -q \"a = 1\" a.py')", 60)
+            .unwrap();
+        assert!(before.contains("without your changes: passed"), "{before}");
+        assert_eq!(fs::read_to_string(dir.join("a.py")).unwrap(), "a = 2\n");
+        let now = tools
+            .python_run("sh('grep -q \"a = 1\" a.py').code", 30)
+            .unwrap();
+        assert!(now.starts_with("1\n"), "{now}");
         fs::remove_dir_all(&dir).unwrap();
     }
 

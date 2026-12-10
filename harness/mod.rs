@@ -262,6 +262,7 @@ Already defined in the Python process:
 - edit(path, old, new, start=None): replace old with new in a file, as the edit tool does, and return the lines as they now stand; give start, the line old begins at, when it is in the file more than once. It raises ToolError if old is not found.
 - write(path, text): write a whole file.
 - attempt(edits, check, timeout={timeout}): apply edits, a list of (path, old, new), then run check, a shell command or a function returning True. The edits are kept only if the check passes, and undone otherwise; if one of them cannot be made, none is. Returns the verdict and the check's output.
+- original(check, timeout={timeout}): run check, a shell command, on the code as last committed, in a copy of the repository, and say whether it passed. Your changes in the files are not touched.
 - _out: the list of every earlier call's whole output, by number.
 
 These helpers print nothing: you see what you print, and the value of the last line when it is an expression, as in a Python shell.
@@ -276,6 +277,7 @@ print(attempt([("src/pkg/a.py", "return x or default", "return x if x is not Non
 ```
 
 - Make code changes with attempt, so a change that breaks the check is undone at once.
+- To see how the code behaved before your change, such as whether a new test fails without your fix, use original(check). Never undo, stash or check out your changes in the files to find out: if the time runs out before they are back, the work is lost.
 - Print only what you need to see; keep big values in variables and look at slices of them. When a helper you write would be useful again, define it as a function: it stays, and the functions you have defined are listed after each result.
 - For anything about the project, its files, its git history, or the system, find out with code before you answer. When you are not sure how something behaves, a library, the language or the system, do not recall it from memory: run a small experiment, or read the source that is installed, then decide. An experiment costs one call; recalling costs far more and can be wrong.
 - When a request could be a question or a task, treat it as a task and do it.

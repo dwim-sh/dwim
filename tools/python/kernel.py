@@ -113,6 +113,21 @@ def attempt(edits, check, timeout=120, keep=True):
     return Out(f"[{verdict}]\n" + _clip(output.rstrip(), 3000))
 
 
+def original(check, timeout=120):
+    place = f"/tmp/dwim-original-{os.getpid()}"
+    made = sh(f"git worktree add --detach --force {place} HEAD >/dev/null 2>&1 && echo made", 60)
+    if "made" not in made:
+        return Out(f"[could not make a copy of the committed code: {made}]")
+    try:
+        for name in (".venv", "node_modules", ".cargo"):
+            if os.path.isdir(name) and not os.path.exists(f"{place}/{name}"):
+                os.symlink(os.path.abspath(name), f"{place}/{name}")
+        passed, output = _check(f"cd {place} && {check}" if isinstance(check, str) else check, timeout)
+    finally:
+        sh(f"git worktree remove --force {place}; rm -rf {place}", 60)
+    return Out(f"[on the committed code, without your changes: {'passed' if passed else 'failed'}]\n" + _clip(output.rstrip(), 3000))
+
+
 _RUST_ITEM = re.compile(r"^(\s*)(?:pub(?:\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+|extern\s+\"[^\"]*\"\s+)*(fn|struct|enum|trait|impl|mod|union|type|const|static|macro_rules!)\s*([^\s({<;=:]*)")
 
 
@@ -226,7 +241,7 @@ def refs(name, path="."):
     return Out("\n".join(f"{key}\n" + "\n".join(rows[:8]) + (f"\n  ... {len(rows) - 8} more" if len(rows) > 8 else "") for key, rows in groups.items()) or "[no match]")
 
 
-BASE = {"ToolError": ToolError, "outline": outline, "show": show, "refs": refs, "attempt": attempt, "sh": sh, "read": read, "grep": grep, "write": write, "edit": edit, "__name__": "__main__", "__builtins__": builtins}
+BASE = {"ToolError": ToolError, "original": original, "outline": outline, "show": show, "refs": refs, "attempt": attempt, "sh": sh, "read": read, "grep": grep, "write": write, "edit": edit, "__name__": "__main__", "__builtins__": builtins}
 SPACE = dict(BASE)
 
 
