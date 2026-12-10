@@ -277,6 +277,7 @@ print(attempt([("src/pkg/a.py", "return x or default", "return x if x is not Non
 ```
 
 - Make code changes with attempt, so a change that breaks the check is undone at once.
+- A call's code may run at most {longest} seconds, and you wait for it. Run anything that may take long, or may hang, through sh with a timeout, not subprocess: a command still running at its timeout goes on as a job, and you keep working.
 - To see how the code behaved before your change, such as whether a new test fails without your fix, use original(check). Never undo, stash or check out your changes in the files to find out: if the time runs out before they are back, the work is lost.
 - Print only what you need to see; keep big values in variables and look at slices of them. When a helper you write would be useful again, define it as a function: it stays, and the functions you have defined are listed after each result.
 - For anything about the project, its files, its git history, or the system, find out with code before you answer. When you are not sure how something behaves, a library, the language or the system, do not recall it from memory: run a small experiment, or read the source that is installed, then decide. An experiment costs one call; recalling costs far more and can be wrong.
@@ -286,6 +287,7 @@ print(attempt([("src/pkg/a.py", "return x or default", "return x if x is not Non
 - A `<system-reminder>` block at the end of a tool's result is from the harness, not the tool: read it and follow it.
 - Keep going until the request is done, then reply in a few sentences with what you found or did."#,
         timeout = crate::tools::python::TIMEOUT,
+        longest = crate::tools::python::LONGEST,
     )
 }
 

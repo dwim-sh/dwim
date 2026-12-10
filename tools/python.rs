@@ -23,12 +23,18 @@ use std::{
 
 use serde_json::{Value, json};
 
-use crate::tools::{Parameter, Signature, Tool, Tools, bash::LONGEST, optional_number, required};
+use crate::tools::{Parameter, Signature, Tool, Tools, bash, optional_number, required};
 
 pub const NAME: &str = "python";
 
 /// Seconds a call's code may run when the call does not say.
 pub const TIMEOUT: u64 = 120;
+
+/// Most seconds a call's code may run, whatever the call says: the agent
+/// waits for the code, so no call may hold it longer than a bash command
+/// does before it goes on as a job. A longer command belongs in `sh`,
+/// whose command goes on as a job past its timeout.
+pub const LONGEST: u64 = bash::TIMEOUT;
 
 /// Seconds past its own limit a call is waited for before the process is
 /// taken to be stuck and is started again.
@@ -60,7 +66,7 @@ fn signature() -> Signature {
             Parameter::string("code", "The Python code to run."),
             Parameter::integer(
                 "timeout",
-                format!("Seconds the code may run (default {TIMEOUT}, at most {LONGEST})."),
+                format!("Seconds the code may run (default {TIMEOUT}, at most {LONGEST}). For a command that may take longer, use sh, whose command goes on as a job past its timeout."),
             )
             .optional(),
         ],
