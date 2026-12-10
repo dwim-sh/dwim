@@ -37,6 +37,7 @@
 //! session's tokens went.
 
 pub mod compaction;
+mod monitor;
 mod snapshot;
 mod steering;
 mod transcript;
@@ -52,7 +53,11 @@ use std::{
 };
 
 use crate::{
-    harness::{snapshot::Snapshot, steering::Feature},
+    harness::{
+        monitor::{Monitor, Step},
+        snapshot::Snapshot,
+        steering::Feature,
+    },
     model::{Chunk, Effort, Model, Session, Turn},
     tools::{ToolCall, Tools, bash, plan::Plan, read},
 };
@@ -116,7 +121,7 @@ pub const NUDGE_AFTER: usize = 20;
 /// [`NUDGE_AFTER`] calls without a change: a reminder, which it may follow
 /// with a change or with what it still needs to find out, and which takes
 /// nothing from it, neither its thought nor its tools.
-const NUDGE: &str = "<system-reminder>You have made many tool calls since you last changed a file. If you know what to change, make the change now with edit, then run the reproduction or the tests to check it. If you don't, say in a sentence what you still need to find out, and find that out next.</system-reminder>";
+const NUDGE: &str = "<system-reminder>You have made many tool calls since you last changed a file. If you know what to change, make the change now with edit, then run the reproduction or the tests to check it. If the work changes no file, go on with it. If you don't know yet, say in a sentence what you still need to find out, and find that out next.</system-reminder>";
 
 /// Most times in a turn the model is told to go on in auto mode: enough
 /// for the status reports of a long task, few enough that one that never
@@ -242,7 +247,7 @@ fn instructions(model: Model) -> String {
 /// A bug reported as a question it explained and left in 10 trials of 12,
 /// where the longer words said both to treat a question as a task and
 /// that a question needs no plan; told to fix it even so, it left none.
-const INKLING: &str = r#"You are `dwim`, a coding agent working in the user's project directory at a Unix command line. Your tools are bash, read, edit, write, grep, glob, plan and done. Use them without asking.
+const INKLING: &str = r#"You are `dwim`, a coding agent working in the user's project directory at a Unix command line. Your tools are bash, job, read, edit, write, grep, glob, plan and done. Use them without asking.
 
 - Before you change anything, call plan with the steps you see. Call done as each step is finished.
 - Read files with read, not cat.
@@ -271,7 +276,7 @@ fn qwen() -> String {
 - To find where something is, use grep for text and glob for file names, not find, grep or ls through bash: they leave out what git ignores and show line numbers to read from.
 - To read a file, use read, not cat: a page of up to {page} numbered lines from the line you give, or from the first, that says where the next page starts. Prefer one larger read over many small slices: read the whole function or class you are working on, and the code around it, rather than a few lines at a time, and use grep to find specific content in a large file.
 - To create a file, or replace one wholly, use write, not a heredoc. To change lines in a file, use edit, not sed or a script: give the lines that change as read shows them, with a line or two around them to find the place, and the lines to put in their place; a change in several places is several edits. Its result shows the lines as they now stand, so don't read the file back to check.
-- If a command fails, read the error and try another way. A command's result ends with its exit code, and what it printed to standard error comes after a `[stderr]` line. A command is killed after {timeout} seconds unless you give it a longer timeout; give a long build or test run one.
+- If a command fails, read the error and try another way. A command's result ends with its exit code, and what it printed to standard error comes after a `[stderr]` line. A command still running after {timeout} seconds, or the timeout you give it, goes on in the background as a job: the result gives its number, and the job tool waits for it, shows what it printed since, or stops it. Wait for a long build or test run with job rather than starting it again.
 - When a command prints more than fits, the result shows the start and the end of its output and names a file that holds all of it, with the line to read it from: use read on that file instead of running the command again.
 - Once a command or a read has given you what you needed, use it and take the next step: don't run the same command again, and don't read the same lines again.
 - To fix a problem, find the code responsible, make the smallest change that fixes it, then run the code or its tests to check the change, and iterate: if the check fails, read the error, change the code again, and check again.
@@ -586,6 +591,8 @@ pub struct Harness<S: Session> {
     /// The transcript of the whole session.
     transcript: Transcript,
     steering: Steering,
+    monitor: Monitor,
+    stuck: Option<String>,
 }
 
 /// Where a conversation's time has gone: the model's, by what it was
@@ -634,6 +641,8 @@ impl<S: Session> Harness<S> {
             said: Vec::new(),
             transcript: Transcript::none(),
             steering: Steering::default(),
+            monitor: Monitor::default(),
+            stuck: None,
         };
         harness.limit_thoughts(THINKING_BUDGET);
         Ok(harness)
@@ -908,6 +917,8 @@ impl<S: Session> Harness<S> {
         self.called = false;
         self.planned = false;
         self.asked = false;
+        self.monitor.clear();
+        self.stuck = None;
         let after = self.plan_so_far(on_event);
         let after = match (after, self.auto) {
             (Some(plan), true) => Some(format!("{plan}\n\n{UNATTENDED}")),
@@ -1011,7 +1022,7 @@ impl<S: Session> Harness<S> {
             };
             // The results that reach the cap need room for the account
             // they get too.
-            let capped = self.steps >= self.max_calls;
+            let capped = self.steps >= self.max_calls || self.stuck.is_some();
             let more = if capped { self.account_tokens()? } else { 0 };
             if !compaction::make_room(self, &fed, more, on_event)? {
                 // Results that a compaction was to make room for still
@@ -1048,7 +1059,10 @@ impl<S: Session> Harness<S> {
                 };
                 self.session.feed_results(outputs)?;
                 self.record(input, prompt)?;
-                let outcome = self.account(on_event)?;
+                let prompt_for = self.stuck.take();
+                let outcome =
+                    self.account(prompt_for.as_deref().unwrap_or(STEPS_PROMPT), on_event)?;
+                self.monitor.clear();
                 if outcome == Outcome::Cut || !self.go_on() {
                     return Ok(outcome);
                 }
@@ -1087,6 +1101,10 @@ impl<S: Session> Harness<S> {
                 &before,
                 &self.session.stats(),
             );
+            if reply.calls.is_empty() && reply.thought_ended && self.steers(Feature::Monitor) {
+                let fired = self.monitor.idle();
+                self.transcript.signal(fired);
+            }
             self.record(input, prompt)?;
             self.record(
                 Turn::Reply {
@@ -1096,6 +1114,12 @@ impl<S: Session> Harness<S> {
                 },
                 false,
             )?;
+            if reply.capped && self.went_on < AUTO_ROUNDS {
+                self.went_on += 1;
+                input = Turn::User(too_long(reply.unfinished.as_deref()));
+                prompt = true;
+                continue;
+            }
             if reply.cut {
                 return Ok(Outcome::Cut);
             }
@@ -1126,6 +1150,7 @@ impl<S: Session> Harness<S> {
                 let mut seconds = None;
                 let mut changed = false;
                 let mut reminder = None;
+                let mut observed = None;
                 self.steps += 1;
                 self.called = true;
                 let output = match ToolCall::parse(call) {
@@ -1138,10 +1163,14 @@ impl<S: Session> Harness<S> {
                                 detail: detail.clone(),
                             })
                             .is_break();
-                        let this = Some((call.name.clone(), call.arguments.to_string()));
+                        let this = (!crate::tools::empty(&call.arguments))
+                            .then(|| (call.name.clone(), call.arguments.to_string()));
+                        if !interrupted {
+                            observed = Some((call.name.clone(), call.arguments.clone()));
+                        }
                         if interrupted {
                             NOT_RUN.to_string()
-                        } else if self.steers(Feature::Repeated) && this == last {
+                        } else if self.steers(Feature::Repeated) && this.is_some() && this == last {
                             REPEATED.to_string()
                         } else {
                             last = this;
@@ -1186,8 +1215,25 @@ impl<S: Session> Harness<S> {
                     Err(e) => format!("error: malformed tool call: {e}"),
                 };
                 self.transcript.output(&output, seconds);
+                let mut steer = None;
+                if let Some((name, arguments)) = observed
+                    && self.steers(Feature::Monitor)
+                    && let Some(fired) = self.monitor.call(&name, &arguments, &output, changed)
+                {
+                    self.transcript.signal(fired);
+                    match fired.step(self.auto) {
+                        Some(Step::Note(note)) => steer = Some(note),
+                        Some(Step::Stop(prompt)) => self.stuck = Some(prompt),
+                        None => {}
+                    }
+                }
                 interrupted = interrupted || on_event(Event::Output(output.clone())).is_break();
                 let mut output = output;
+                if let Some(steer) = steer {
+                    output.push_str("\n\n");
+                    output.push_str(&steer);
+                    self.transcript.nudge(&steer);
+                }
                 if let Some(reminder) = reminder {
                     output.push_str("\n\n");
                     output.push_str(&reminder);
@@ -1314,13 +1360,12 @@ impl<S: Session> Harness<S> {
     /// Asks the model, once it has made [`MAX_CALLS`] calls in a turn, for
     /// an account of the turn, which it gives without tools, reported as
     /// `Text` pieces, and records the exchange. The turn ends with it.
-    fn account(&mut self, on_event: OnEvent) -> Result<Outcome, Box<dyn Error>> {
-        self.transcript
-            .user(STEPS_PROMPT, None, self.session.tokens());
+    fn account(&mut self, prompt: &str, on_event: OnEvent) -> Result<Outcome, Box<dyn Error>> {
+        self.transcript.user(prompt, None, self.session.tokens());
         let before = self.session.stats();
         let answer = self
             .session
-            .answer(STEPS_PROMPT, &[], self.account_limit(), |text| {
+            .answer(prompt, &[], self.account_limit(), |text| {
                 self.transcript.stream("text", text);
                 on_event(Event::Text(text.to_string()))
             })?;
@@ -1333,7 +1378,7 @@ impl<S: Session> Harness<S> {
             &before,
             &self.session.stats(),
         );
-        self.record(Turn::User(STEPS_PROMPT.to_string()), true)?;
+        self.record(Turn::User(prompt.to_string()), true)?;
         self.record(
             Turn::Reply {
                 text: answer.text,
@@ -1430,6 +1475,15 @@ fn event(chunk: Chunk) -> Event {
         Chunk::Thought(text) => Event::Thought(text.to_string()),
         Chunk::Text(text) => Event::Text(text.to_string()),
         Chunk::Token => Event::Token,
+    }
+}
+
+fn too_long(unfinished: Option<&str>) -> String {
+    match unfinished.filter(|name| !name.is_empty()) {
+        Some(name) => format!(
+            "Your last reply ran to the most tokens one reply may have while it was writing a call to {name}, and was cut off there: the call was not made, and nothing changed. Make it in smaller parts: write a large file a part at a time, or write a short script that generates it and run that."
+        ),
+        None => "Your last reply ran to the most tokens one reply may have and was cut off there. Go on from where it stopped, in smaller parts.".to_string(),
     }
 }
 
@@ -2023,7 +2077,7 @@ mod tests {
     #[test]
     fn runs_the_same_call_twice_with_the_repeat_guard_off() {
         let scripts = [reply(10, true), reply(10, true), reply(10, false)];
-        let mut harness = harness_steered(&scripts, 100_000, "", "repeated");
+        let mut harness = harness_steered(&scripts, 100_000, "", "repeated,monitor");
         send(&mut harness, "go");
         assert_eq!(harness.stats().calls, 2);
         let results: Vec<_> = harness
@@ -2034,6 +2088,63 @@ mod tests {
             })
             .collect();
         assert_eq!(results, ["ok\n[exit code 0]", "ok\n[exit code 0]"]);
+    }
+
+    #[test]
+    fn a_call_whose_arguments_were_lost_is_not_taken_for_a_repeat() {
+        let dir = scratch();
+        let path = dir.join("log.jsonl");
+        let lost = calling("bash", &[]);
+        let scripts = [
+            lost.clone(),
+            lost,
+            calling("bash", &[("command", "echo hi")]),
+            calling("bash", &[("command", "echo hi")]),
+            reply(10, false),
+        ];
+        let mut harness = harness_in(&dir, &scripts, &path);
+        send(&mut harness, "go");
+        let results: Vec<&String> = harness
+            .conversation()
+            .filter_map(|turn| match turn {
+                Turn::Results(outputs) => outputs.last(),
+                _ => None,
+            })
+            .collect();
+        assert!(results[0].contains("no arguments"), "{results:?}");
+        assert!(results[1].contains("no arguments"), "{results:?}");
+        assert_eq!(results[3], REPEATED, "{results:?}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn steers_a_model_going_round_in_circles_and_then_stops_the_turn() {
+        let dir = scratch();
+        let path = dir.join("log.jsonl");
+        let ls = calling("bash", &[("command", "echo same")]);
+        let pwd = calling("bash", &[("command", "echo other")]);
+        let scripts: Vec<String> = iter::repeat_n([ls, pwd], 6)
+            .flatten()
+            .chain([reply_saying(10, 20, false)])
+            .collect();
+        let mut harness = harness_in(&dir, &scripts, &path);
+        send(&mut harness, "go");
+        let results: Vec<&String> = harness
+            .conversation()
+            .filter_map(|turn| match turn {
+                Turn::Results(outputs) => outputs.last(),
+                _ => None,
+            })
+            .collect();
+        assert!(!results[1].contains("<system-reminder>"), "{results:?}");
+        assert!(results[2].contains("Use what you have"), "{results:?}");
+        assert!(results[3].contains("not working"), "{results:?}");
+        assert_eq!(results.len(), 5, "{results:?}");
+        let asked = harness.conversation().any(|turn| {
+            matches!(turn, Turn::User(message) if message.contains("what you need from the user"))
+        });
+        assert!(asked);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// A reply after a short thought that calls `tool` with `parameters`.
@@ -2804,7 +2915,7 @@ mod tests {
         assert!(prompt.contains(&instructions(Model::Qwen27b)));
         // The tools' limits as the tools have them.
         assert!(prompt.contains(&format!("a page of up to {} numbered lines", read::PAGE)));
-        assert!(prompt.contains(&format!("killed after {} seconds", bash::TIMEOUT)));
+        assert!(prompt.contains(&format!("running after {} seconds", bash::TIMEOUT)));
         let agents = fs::read_to_string(dir.join("AGENTS.md")).unwrap();
         assert!(prompt.contains(&format!("From AGENTS.md:\n\n{}", agents.trim())));
         // What changes between runs is not in the prompt, so that the state

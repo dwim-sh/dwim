@@ -1,6 +1,7 @@
 //! The tools the model can call: `bash`, which runs a shell command,
-//! `read`, which gives it a file a page at a time, `edit`, which replaces
-//! a string in a file with another, `write`, which writes a file whole,
+//! `job`, which waits for one that went on past its timeout, `read`,
+//! which gives it a file a page at a time, `edit`, which replaces a
+//! string in a file with another, `write`, which writes a file whole,
 //! `grep`, which searches files for a pattern, `glob`, which lists the
 //! files whose paths match one, and `plan` and `done`, which lay out the
 //! plan of the work and finish a step of it. Each is a [`Tool`]: the signature the
@@ -14,6 +15,7 @@ mod done;
 mod edit;
 mod glob;
 mod grep;
+mod job;
 pub mod plan;
 pub mod read;
 mod write;
@@ -43,8 +45,9 @@ pub struct Tool {
 }
 
 /// The tools, in the order the system prompt lists them.
-static TOOLS: [Tool; 8] = [
+static TOOLS: [Tool; 9] = [
     bash::TOOL,
+    job::TOOL,
     read::TOOL,
     edit::TOOL,
     write::TOOL,
@@ -118,6 +121,13 @@ impl Parameter {
             kind: "string",
             description: description.into(),
             required: true,
+        }
+    }
+
+    fn boolean(name: &'static str, description: impl Into<String>) -> Self {
+        Self {
+            kind: "boolean",
+            ..Self::string(name, description)
         }
     }
 
@@ -228,6 +238,9 @@ impl Tools {
         let Some(tool) = tool(&call.name) else {
             return shown(Err(format!("unknown tool '{}'", call.name)));
         };
+        if empty(&call.arguments) {
+            return shown(Err(unsent(tool)));
+        }
         let result = if tool.name == bash::NAME {
             self.bash.run_with(&self.dir, &call.arguments, on_progress)
         } else {
@@ -264,6 +277,28 @@ pub fn describe(call: &ToolCall) -> String {
     tool(&call.name)
         .and_then(|tool| (tool.describe)(&call.arguments))
         .unwrap_or_else(|| call.arguments.to_string())
+}
+
+pub fn empty(arguments: &Value) -> bool {
+    arguments.is_null()
+        || arguments
+            .as_object()
+            .is_some_and(|fields| fields.is_empty())
+}
+
+fn unsent(tool: &Tool) -> String {
+    let needed: Vec<String> = (tool.signature)()
+        .parameters
+        .iter()
+        .filter(|p| p.required)
+        .map(|p| format!("'{}'", p.name))
+        .collect();
+    format!(
+        "this call to {} reached the tools with no arguments, so it was not run. If you wrote them, they were lost on the way: call {} again with {}, each as a parameter of the call.",
+        tool.name,
+        tool.name,
+        needed.join(" and ")
+    )
 }
 
 /// The string argument `key`, which `tool` needs.
@@ -387,13 +422,25 @@ mod tests {
         );
         assert!(
             tools
-                .run(&call(r#"{"name": "bash", "arguments": {}}"#))
+                .run(&call(r#"{"name": "bash", "arguments": {"cmd": "ls"}}"#))
                 .starts_with("error: bash needs")
         );
         assert!(
             tools
-                .run(&call(r#"{"name": "read", "arguments": {}}"#))
+                .run(&call(r#"{"name": "read", "arguments": {"file": "a"}}"#))
                 .starts_with("error: read needs")
+        );
+    }
+
+    #[test]
+    fn tells_of_a_call_whose_arguments_were_lost() {
+        let dir = std::env::temp_dir();
+        let mut tools = Tools::new(&dir);
+        let output = tools.run(&call(r#"{"name": "edit", "arguments": {}}"#));
+        assert!(output.contains("no arguments"), "{output}");
+        assert!(
+            output.contains("'path'") && output.contains("'old_string'"),
+            "{output}"
         );
     }
 

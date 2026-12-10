@@ -573,13 +573,16 @@ impl Provider for Hosted {
             thought: outcome.thought.clone(),
         };
         let state = self.after(chat, reply, outcome.usage);
+        let capped = outcome.cut && room > MAX_REPLY;
         Ok(Completion {
             reply: Reply {
                 calls: outcome.calls,
-                cut: outcome.cut,
+                cut: outcome.cut && !capped,
                 thought_ended: outcome.thought_ended,
                 provider: outcome.provider,
                 retried: outcome.retried,
+                capped,
+                unfinished: outcome.unfinished.filter(|_| capped),
             },
             text: outcome.text,
             thought: outcome.thought,
@@ -1152,6 +1155,93 @@ mod tests {
         let content = last["content"].as_str().unwrap();
         assert_eq!(content.matches("Fix it.").count(), 1, "{content}");
         assert_eq!(content.matches("I will decide now.").count(), 3);
+    }
+
+    fn capped_at_the_limit() -> String {
+        let call = json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "function": {
+            "name": "write",
+            "arguments": "{\"path\": \"big.txt\", \"content\": \"aaaa"
+        } }] } }] });
+        let end = json!({ "choices": [{ "delta": {}, "finish_reason": "length" }] });
+        format!("data: {call}\n\ndata: {end}\n\ndata: [DONE]\n\n")
+    }
+
+    #[test]
+    fn a_reply_cut_at_the_most_one_reply_may_have_is_not_taken_for_a_full_context() {
+        let (mut provider, serving) = provider(vec![capped_at_the_limit()]);
+        let chat = Chat {
+            system: "Be brief.".to_string(),
+            turns: vec![Turn::User("Write it.".to_string())],
+        };
+        let generation = Generation {
+            reserve: 0,
+            thought_limit: None,
+            closing: None,
+        };
+        let completion = provider
+            .reply(&chat, &generation, |_| ControlFlow::Continue(()))
+            .unwrap();
+        serving.join().unwrap();
+
+        assert!(completion.reply.capped);
+        assert!(!completion.reply.cut);
+        assert_eq!(completion.reply.unfinished.as_deref(), Some("write"));
+    }
+
+    #[test]
+    fn a_reply_cut_for_room_in_a_small_context_is_cut() {
+        let (mut provider, serving) = provider(vec![capped_at_the_limit()]);
+        provider.capacity = 4096;
+        let chat = Chat {
+            system: "Be brief.".to_string(),
+            turns: vec![Turn::User("Write it.".to_string())],
+        };
+        let generation = Generation {
+            reserve: 0,
+            thought_limit: None,
+            closing: None,
+        };
+        let completion = provider
+            .reply(&chat, &generation, |_| ControlFlow::Continue(()))
+            .unwrap();
+        serving.join().unwrap();
+
+        assert!(completion.reply.cut);
+        assert!(!completion.reply.capped);
+    }
+
+    #[test]
+    fn the_model_is_told_its_call_was_too_long_and_the_conversation_is_kept() {
+        let (provider, serving) = provider(vec![
+            capped_at_the_limit(),
+            events(&[json!({ "content": "I will write it in parts." })]),
+        ]);
+        let dir = std::env::temp_dir();
+        let mut harness = crate::harness::Harness::new(
+            crate::providers::conversation::Conversation::new(provider),
+            &dir,
+            |_| Ok(()),
+        )
+        .unwrap();
+        let mut events = Vec::new();
+        harness
+            .send("Write big.txt.", |event| {
+                events.push(format!("{event:?}"));
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        let asked = serving.join().unwrap();
+
+        assert_eq!(asked.len(), 2);
+        let last = asked[1]["messages"].as_array().unwrap().last().unwrap();
+        let told = last["content"].as_str().unwrap();
+        assert!(told.contains("a call to write"), "{told}");
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.contains("Compact") || event == "Cut"),
+            "{events:?}"
+        );
     }
 
     #[test]

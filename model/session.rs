@@ -106,6 +106,10 @@ pub struct Reply {
     pub provider: Option<String>,
     #[serde(default)]
     pub retried: Vec<String>,
+    #[serde(default)]
+    pub capped: bool,
+    #[serde(default)]
+    pub unfinished: Option<String>,
 }
 
 /// A plain answer, and whether it was stopped short for room.

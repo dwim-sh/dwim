@@ -2,9 +2,42 @@
 
 use std::{
     io,
-    os::unix::process::{CommandExt, ExitStatusExt},
+    os::{
+        fd::{AsFd, AsRawFd},
+        unix::process::{CommandExt, ExitStatusExt},
+    },
     process::{Command, ExitStatus},
+    ptr,
+    sync::{
+        Once,
+        atomic::{AtomicI32, Ordering},
+    },
+    time::Duration,
 };
+
+static RUNNING: [AtomicI32; 32] = [const { AtomicI32::new(0) }; 32];
+
+static HANDLED: Once = Once::new();
+
+const ENDING: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGINT];
+
+pub struct Held(Option<usize>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(slot) = self.0 {
+            RUNNING[slot].store(0, Ordering::SeqCst);
+        }
+    }
+}
+
+pub fn hold(pid: u32) -> Held {
+    HANDLED.call_once(handle_ending);
+    Held(RUNNING.iter().position(|slot| {
+        slot.compare_exchange(0, pid as i32, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }))
+}
 
 /// Makes `command` call `setsid(2)` before exec, so the child leads a new
 /// session and process group and has no controlling terminal.
@@ -40,6 +73,16 @@ pub fn group_alive(pid: u32) -> bool {
     unsafe { libc::kill(-(pid as libc::pid_t), 0) == 0 }
 }
 
+pub fn readable(pipe: &impl AsFd, wait: Duration) -> bool {
+    let mut fd = libc::pollfd {
+        fd: pipe.as_fd().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let wait = wait.as_millis().min(libc::c_int::MAX as u128) as libc::c_int;
+    unsafe { libc::poll(&mut fd, 1, wait) > 0 }
+}
+
 /// Returns whether a process with `pid` exists, including a zombie that
 /// has not been reaped.
 ///
@@ -49,6 +92,34 @@ pub fn alive(pid: u32) -> bool {
     // SAFETY: signal 0 sends nothing; it only checks that `pid` exists.
     let refused = unsafe { libc::kill(pid as libc::pid_t, 0) } != 0;
     !refused || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+fn handle_ending() {
+    for signal in ENDING {
+        unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(signal, ptr::null(), &mut old) != 0
+                || old.sa_sigaction != libc::SIG_DFL
+            {
+                continue;
+            }
+            let mut new: libc::sigaction = std::mem::zeroed();
+            new.sa_sigaction = ended as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            libc::sigemptyset(&mut new.sa_mask);
+            new.sa_flags = libc::SA_RESETHAND;
+            libc::sigaction(signal, &new, ptr::null_mut());
+        }
+    }
+}
+
+extern "C" fn ended(signal: libc::c_int) {
+    for slot in &RUNNING {
+        let pid = slot.load(Ordering::SeqCst);
+        if pid > 0 {
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
+    }
+    unsafe { libc::raise(signal) };
 }
 
 /// Returns the signal that terminated the process, if any.
@@ -147,6 +218,52 @@ mod tests {
         assert_ne!(group, ours, "a signal to this group does not reach it");
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    #[test]
+    fn a_held_group_is_killed_when_a_signal_ends_this_process() {
+        let mut holder = Command::new(std::env::current_exe().unwrap());
+        holder
+            .args([
+                "--exact",
+                "sys::unix::process::tests::holds_a_group",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("DWIM_HOLD", "1")
+            .stdout(Stdio::piped());
+        let mut holder = holder.spawn().unwrap();
+        let mut out = BufReader::new(holder.stdout.take().unwrap());
+        let mut line = String::new();
+        let pid = loop {
+            line.clear();
+            assert_ne!(out.read_line(&mut line).unwrap(), 0, "the holder ended");
+            if let Some(pid) = line.trim().strip_prefix("held ") {
+                break pid.parse::<u32>().unwrap();
+            }
+        };
+        unsafe { libc::kill(holder.id() as libc::pid_t, libc::SIGTERM) };
+        assert_eq!(signal(holder.wait().unwrap()), Some(libc::SIGTERM));
+        let started = Instant::now();
+        while alive(pid) && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!alive(pid));
+    }
+
+    #[test]
+    #[ignore = "run by a_held_group_is_killed_when_a_signal_ends_this_process"]
+    fn holds_a_group() {
+        if std::env::var_os("DWIM_HOLD").is_none() {
+            return;
+        }
+        let mut command = Command::new("sleep");
+        command.arg("60");
+        own_session(&mut command);
+        let mut child = command.spawn().unwrap();
+        let _held = hold(child.id());
+        println!("held {}", child.id());
+        let _ = child.wait();
     }
 
     #[test]

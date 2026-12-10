@@ -9,6 +9,7 @@ pub enum Feature {
     Rules,
     Reminders,
     Repeated,
+    Monitor,
     Nudge,
     GoOn,
     StepsLeft,
@@ -17,10 +18,11 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Feature; 8] = [
+    pub const ALL: [Feature; 9] = [
         Feature::Rules,
         Feature::Reminders,
         Feature::Repeated,
+        Feature::Monitor,
         Feature::Nudge,
         Feature::GoOn,
         Feature::StepsLeft,
@@ -33,6 +35,7 @@ impl Feature {
             Feature::Rules => "rules",
             Feature::Reminders => "reminders",
             Feature::Repeated => "repeated",
+            Feature::Monitor => "monitor",
             Feature::Nudge => "nudge",
             Feature::GoOn => "go-on",
             Feature::StepsLeft => "steps-left",

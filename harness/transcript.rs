@@ -26,7 +26,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::{
-    harness::{Stats, Steering, now},
+    harness::{Stats, Steering, monitor::Fired, now},
     sys,
 };
 
@@ -252,6 +252,10 @@ impl Transcript {
         if !reply.retried.is_empty() {
             record["retried"] = json!(reply.retried);
         }
+        if reply.capped {
+            record["capped"] = json!(true);
+            record["unfinished"] = json!(reply.unfinished);
+        }
         self.write("reply", record);
     }
 
@@ -288,6 +292,13 @@ impl Transcript {
     /// has gone long without changing a file.
     pub fn nudge(&mut self, text: &str) {
         self.write("nudge", json!({ "text": text }));
+    }
+
+    pub fn signal(&mut self, fired: Fired) {
+        self.write(
+            "signal",
+            json!({ "signal": fired.signal.name(), "level": fired.level }),
+        );
     }
 
     /// Records the plan of the work as it now stands, as the model is told
