@@ -106,7 +106,11 @@ pub const THINKING_BUDGET: Option<usize> = Some(2048);
 /// by another call. A hundred is far past what a task's worth of calls
 /// takes. Under a plan they are counted from the start of the step under
 /// way: a turn of five steps took 94 calls to its fifth, and was stopped
-/// in the middle of it.
+/// in the middle of it. A turn no one is there to read, in auto mode, is
+/// not stopped by its count: asked for an account there, a model told to
+/// end with DONE ended one with it, under the work it said remained, and
+/// the run ended there (dwim-evals, December 2026). The monitor still
+/// stops a turn going round in circles.
 pub const MAX_CALLS: usize = 100;
 
 /// Tool calls in a row without one that changed a file, after
@@ -1079,7 +1083,7 @@ impl<S: Session> Harness<S> {
             };
             // The results that reach the cap need room for the account
             // they get too.
-            let capped = self.steps >= self.max_calls || self.stuck.is_some();
+            let capped = (self.steps >= self.max_calls && !self.auto) || self.stuck.is_some();
             let more = if capped { self.account_tokens()? } else { 0 };
             if !compaction::make_room(self, &fed, more, on_event)? {
                 // Results that a compaction was to make room for still
@@ -2735,10 +2739,9 @@ mod tests {
     }
 
     #[test]
-    fn goes_on_after_the_account_at_the_call_cap() {
-        // In auto mode, the account at a cap of two is answered with word
-        // to go on, the count starts over with the tools on, and the turn
-        // ends when a reply says it is done.
+    fn asks_for_no_account_at_the_call_cap_in_auto_mode() {
+        // In auto mode, a cap of two stops nothing: the third call runs,
+        // and the turn ends when a reply says it is done.
         let scripts = [
             reply_calling(10, "bash", "command", "echo 0"),
             reply_calling(10, "bash", "command", "echo 1"),
@@ -2750,15 +2753,13 @@ mod tests {
         harness.set_auto(true);
         send(&mut harness, "go");
         let turns: Vec<&Turn> = harness.conversation().collect();
-        let at = turns
-            .iter()
-            .position(|turn| matches!(turn, Turn::User(m) if m == STEPS_PROMPT))
-            .expect("asked for an account");
         assert!(
-            matches!(turns[at + 2], Turn::User(m) if m == GO_ON),
+            !turns
+                .iter()
+                .any(|turn| matches!(turn, Turn::User(m) if m == STEPS_PROMPT)),
             "{turns:?}"
         );
-        assert!(matches!(turns[at + 3], Turn::Reply { calls, .. } if calls.len() == 1));
+        assert_eq!(harness.stats().calls, 3);
         assert!(matches!(turns.last(), Some(Turn::Reply { text, .. }) if said_done(text)));
     }
 
