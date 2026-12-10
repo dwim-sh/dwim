@@ -559,7 +559,12 @@ mod tests {
 
     fn chat(model: Model, message: &str) -> Chat {
         Chat {
-            system: harness::system_prompt(&env::current_dir().unwrap(), model, None),
+            system: harness::system_prompt(
+                &env::current_dir().unwrap(),
+                model,
+                None,
+                crate::tools::Toolset::Separate,
+            ),
             turns: vec![Turn::User(message.to_string())],
         }
     }
@@ -593,7 +598,12 @@ mod tests {
         let Some((provider, model)) = real_endpoint() else {
             return;
         };
-        let system = harness::system_prompt(&env::current_dir().unwrap(), model, None);
+        let system = harness::system_prompt(
+            &env::current_dir().unwrap(),
+            model,
+            None,
+            crate::tools::Toolset::Separate,
+        );
         let mut session = Conversation::new(provider);
         session.start(&system, |_, _| {}).unwrap();
         let reply = session

@@ -59,7 +59,7 @@ use crate::{
         steering::Feature,
     },
     model::{Chunk, Effort, Model, Session, Turn},
-    tools::{ToolCall, Tools, bash, plan::Plan, read},
+    tools::{ToolCall, Tools, Toolset, bash, plan::Plan, read},
 };
 
 pub use crate::harness::{steering::Steering, transcript::Transcript};
@@ -231,13 +231,60 @@ const FRESH: usize = 2;
 /// context with room for it. A small context allows a sixteenth of itself.
 const ACCOUNT_TOKENS: usize = 1024;
 
-/// How the agent should behave, as `model` is told it: each family of
-/// models has its own words.
-fn instructions(model: Model) -> String {
-    match model {
-        Model::InklingMini | Model::InklingSmall => INKLING.to_string(),
-        Model::Qwen27b | Model::Qwen35b | Model::QwenMax | Model::Qwen4Max => qwen(),
+/// How the agent should behave, as `model` is told it with the tools of
+/// `set`: each family of models has its own words for the separate tools,
+/// and all are told the same of `python`.
+fn instructions(model: Model, set: Toolset) -> String {
+    match (set, model) {
+        (Toolset::Python, _) => python(),
+        (Toolset::Separate, Model::InklingMini | Model::InklingSmall) => INKLING.to_string(),
+        (Toolset::Separate, Model::Qwen27b | Model::Qwen35b | Model::QwenMax | Model::Qwen4Max) => qwen(),
     }
+}
+
+/// How the agent should behave with `python`: a whole step in a call,
+/// edits made with `attempt` so that one that breaks the check is undone,
+/// and an experiment in place of recalling. On ten repository tasks with
+/// Qwen 4 the prototype of this passed every task, where the separate
+/// tools passed 21 trials of 28 (dwim-evals, December 2026).
+fn python() -> String {
+    format!(
+        r#"You are `dwim`, a coding agent working in the user's project directory. You have a python tool: your code runs in a Python process that stays alive for the whole session, in the project directory, so variables, imports and functions you define stay there for later calls. You also have plan and done tools that lay out the plan of the work for the user and finish a step of it. Use them at any time without asking.
+
+Already defined in the Python process:
+
+- sh(command, timeout={timeout}): run a shell command; returns its output and exit code as text, with .code.
+- outline(path): every class, function, struct, impl and trait in a Python or Rust file, with its line range. Start here for a file you have not seen.
+- show(path, name): one whole item by name, such as "Sampler.truncate" or "parse", with the item around it, its siblings and the struct's fields.
+- refs(name, path="."): every line that names it, grouped by the function or item each is in.
+- read(path, start=1, end=None): the file's lines with numbers, 300 at most when end is not given, headed by the item they are in.
+- grep(pattern, path=".", context=0): matching lines, from ripgrep.
+- edit(path, old, new, count=1): replace exact text in a file; it raises if the old text is missing or not unique.
+- write(path, text): write a whole file.
+- attempt(edits, check, timeout={timeout}): apply edits, a list of (path, old, new), then run check, a shell command or a function returning True; the edits are kept only if the check passes, and undone otherwise. Returns the verdict and the check's output.
+- _out: the list of every earlier call's whole output, by number.
+
+These helpers print nothing: you see what you print, and the value of the last line when it is an expression, as in a Python shell.
+
+- Work in few calls. One call should do a whole step: look at several places, make every edit the step needs, and run the check, using Python's loops and conditions. For example:
+
+```python
+for path in ["src/pkg/a.py", "src/pkg/b.py"]:
+    print(grep("def parse", path, context=3))
+print(attempt([("src/pkg/a.py", "return x or default", "return x if x is not None else default")],
+              ".venv/bin/python -m pytest tests/test_a.py -q 2>&1 | tail -15"))
+```
+
+- Make code changes with attempt, so a change that breaks the check is undone at once.
+- Print only what you need to see; keep big values in variables and look at slices of them. When a helper you write would be useful again, define it as a function: it stays, and the functions you have defined are listed after each result.
+- For anything about the project, its files, its git history, or the system, find out with code before you answer. When you are not sure how something behaves, a library, the language or the system, do not recall it from memory: run a small experiment, or read the source that is installed, then decide. An experiment costs one call; recalling costs far more and can be wrong.
+- When a request could be a question or a task, treat it as a task and do it.
+- Check a change by running the project's own tests. Where what you see differs from what the request describes, the request says what the code should do.
+- Don't stop to ask the user to choose. Where the request leaves a choice open, make the choice a careful engineer would, give it in the plan's `assumes`, and go on.
+- A `<system-reminder>` block at the end of a tool's result is from the harness, not the tool: read it and follow it.
+- Keep going until the request is done, then reply in a few sentences with what you found or did."#,
+        timeout = crate::tools::python::TIMEOUT,
+    )
 }
 
 /// How the agent should behave, as the Inkling 2 models are told it: a
@@ -326,15 +373,15 @@ Reminder:
 /// it, and the project's own instructions
 /// from its `AGENTS.md` if it has one. Where the agent is goes in [`environment`]
 /// instead, so that the prompt is the same from one run to the next.
-pub fn system_prompt(dir: &Path, model: Model, effort: Option<Effort>) -> String {
+pub fn system_prompt(dir: &Path, model: Model, effort: Option<Effort>, set: Toolset) -> String {
     let mut prompt = String::new();
     if let Some(line) = effort.and_then(|effort| model.effort_line(effort)) {
         prompt.push_str(line);
         prompt.push_str("\n\n");
     }
-    prompt.push_str(&tools());
+    prompt.push_str(&tools(set));
     prompt.push_str("\n\n");
-    prompt.push_str(&instructions(model));
+    prompt.push_str(&instructions(model, set));
     if let Ok(instructions) = fs::read_to_string(dir.join("AGENTS.md")) {
         let instructions = truncate(instructions.trim(), MAX_INSTRUCTIONS);
         prompt.push_str("\n\n# Project instructions\n\nFrom AGENTS.md:\n\n");
@@ -345,10 +392,10 @@ pub fn system_prompt(dir: &Path, model: Model, effort: Option<Effort>) -> String
 
 /// The tools, declared as the model's chat template puts them: the start of
 /// the system prompt, before what the user's system prompt says.
-fn tools() -> String {
+fn tools(set: Toolset) -> String {
     format!(
         "# Tools\n\nYou have access to the following functions:\n\n<tools>\n{}\n</tools>\n\n{CALLING}",
-        crate::tools::signatures()
+        crate::tools::signatures(set)
     )
 }
 
@@ -2873,15 +2920,20 @@ mod tests {
         // As the model's template does: a line for xhigh and for low, and
         // one for high, ahead of the tools, and none for medium.
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        assert!(system_prompt(dir, Model::Qwen27b, Some(Effort::Medium)).starts_with("# Tools\n"));
+        assert!(
+            system_prompt(dir, Model::Qwen27b, Some(Effort::Medium), Toolset::Separate)
+                .starts_with("# Tools\n")
+        );
         // A host writes the line itself, so its prompt is given none.
-        assert!(system_prompt(dir, Model::Qwen27b, None).starts_with("# Tools\n"));
+        assert!(
+            system_prompt(dir, Model::Qwen27b, None, Toolset::Separate).starts_with("# Tools\n")
+        );
         for (effort, word) in [
             (Effort::Xhigh, "xhigh"),
             (Effort::High, "high"),
             (Effort::Low, "low"),
         ] {
-            let prompt = system_prompt(dir, Model::Qwen27b, Some(effort));
+            let prompt = system_prompt(dir, Model::Qwen27b, Some(effort), Toolset::Separate);
             let line = format!("Reasoning effort is set to {word}.");
             assert!(prompt.starts_with(&line), "{prompt}");
             assert!(prompt.contains(".\n\n# Tools\n"));
@@ -2896,7 +2948,7 @@ mod tests {
             (Effort::Medium, "high"),
             (Effort::Low, "low"),
         ] {
-            let prompt = system_prompt(dir, Model::Qwen35b, Some(effort));
+            let prompt = system_prompt(dir, Model::Qwen35b, Some(effort), Toolset::Separate);
             let line = format!("Reasoning effort is set to {word}.\n\n# Tools\n");
             assert!(prompt.starts_with(&line), "{prompt}");
         }
@@ -2905,14 +2957,14 @@ mod tests {
     #[test]
     fn describes_the_project() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let prompt = system_prompt(dir, Model::Qwen27b, Some(Effort::Medium));
+        let prompt = system_prompt(dir, Model::Qwen27b, Some(Effort::Medium), Toolset::Separate);
         assert!(prompt.starts_with("# Tools\n"));
         assert!(
             prompt.contains("<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\"")
         );
         assert!(prompt.contains("\n{\"type\": \"function\", \"function\": {\"name\": \"read\""));
         assert!(prompt.contains(CALLING));
-        assert!(prompt.contains(&instructions(Model::Qwen27b)));
+        assert!(prompt.contains(&instructions(Model::Qwen27b, Toolset::Separate)));
         // The tools' limits as the tools have them.
         assert!(prompt.contains(&format!("a page of up to {} numbered lines", read::PAGE)));
         assert!(prompt.contains(&format!("running after {} seconds", bash::TIMEOUT)));

@@ -7,6 +7,7 @@ use dwim::{
     harness::Steering,
     model::{Device, Model},
     providers::Kind,
+    tools::Toolset,
 };
 
 use crate::{config::Config, session::Settings};
@@ -112,6 +113,12 @@ pub struct Opts {
     #[argh(option, arg_name = "program")]
     pub shell: Option<PathBuf>,
 
+    /// the tools the model works with: separate, a tool for each kind of
+    /// work, or python, one tool whose code runs in a Python process kept
+    /// for the session (default: separate)
+    #[argh(option, arg_name = "set", default = "Toolset::Separate")]
+    pub tools: Toolset,
+
     /// file to write the session's transcript to, as JSON Lines (default:
     /// a new file under ~/.local/state/dwim/projects/)
     #[argh(option, arg_name = "file")]
@@ -158,6 +165,7 @@ impl Opts {
             temperature: self.temperature,
             speculate: self.speculate,
             shell: self.shell.clone(),
+            tools: self.tools,
             served: None,
         }
     }

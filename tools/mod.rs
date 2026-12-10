@@ -4,7 +4,10 @@
 //! string in a file with another, `write`, which writes a file whole,
 //! `grep`, which searches files for a pattern, `glob`, which lists the
 //! files whose paths match one, and `plan` and `done`, which lay out the
-//! plan of the work and finish a step of it. Each is a [`Tool`]: the signature the
+//! plan of the work and finish a step of it. With [`Toolset::Python`] the
+//! model has `python` in place of the first seven: its code runs in a
+//! Python process kept for the session, with helpers for the same work.
+//! Each is a [`Tool`]: the signature the
 //! system prompt declares it with, whether it can change files, how a call
 //! reads on screen, and what it does. The tools work in the directory the
 //! agent does: a path a call gives is taken from there.
@@ -17,6 +20,7 @@ mod glob;
 mod grep;
 mod job;
 pub mod plan;
+pub mod python;
 pub mod read;
 mod write;
 
@@ -28,7 +32,7 @@ use std::{
 use serde_json::Value;
 
 pub use crate::tools::call::ToolCall;
-use crate::tools::{bash::Bash, plan::Plan};
+use crate::tools::{bash::Bash, plan::Plan, python::Python};
 
 /// A tool: what the model is told of it, and what it does.
 pub struct Tool {
@@ -57,14 +61,56 @@ static TOOLS: [Tool; 9] = [
     done::TOOL,
 ];
 
-/// The tool called `name`.
-fn tool(name: &str) -> Option<&'static Tool> {
-    TOOLS.iter().find(|tool| tool.name == name)
+/// The tools with [`Toolset::Python`], in the order the system prompt
+/// lists them.
+static PYTHON_TOOLS: [Tool; 3] = [python::TOOL, plan::TOOL, done::TOOL];
+
+/// Which tools the model is given.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Toolset {
+    /// A tool for each kind of work: bash, read, edit and the rest.
+    #[default]
+    Separate,
+    /// `python`, whose code does the work through helpers, with `plan` and
+    /// `done`.
+    Python,
 }
 
-/// The tools' signatures, one per line, as the system prompt lists them.
-pub fn signatures() -> String {
+impl Toolset {
+    fn tools(self) -> &'static [Tool] {
+        match self {
+            Toolset::Separate => &TOOLS,
+            Toolset::Python => &PYTHON_TOOLS,
+        }
+    }
+}
+
+impl std::str::FromStr for Toolset {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "separate" => Ok(Toolset::Separate),
+            "python" => Ok(Toolset::Python),
+            _ => Err(format!(
+                "no set of tools is called '{text}': there are separate and python"
+            )),
+        }
+    }
+}
+
+/// The tool called `name`, of either set.
+fn tool(name: &str) -> Option<&'static Tool> {
     TOOLS
+        .iter()
+        .chain(PYTHON_TOOLS.iter())
+        .find(|tool| tool.name == name)
+}
+
+/// The signatures of the tools of `set`, one per line, as the system
+/// prompt lists them.
+pub fn signatures(set: Toolset) -> String {
+    set.tools()
         .iter()
         .map(|tool| (tool.signature)().json(tool.name))
         .collect::<Vec<_>>()
@@ -187,6 +233,10 @@ impl Signature {
 pub struct Tools {
     dir: PathBuf,
     bash: Bash,
+    /// The program shell commands run through, if not `sh`.
+    shell: Option<PathBuf>,
+    /// The Python process of `python`, once a call has started it.
+    python: Option<Python>,
     /// The plan of the work, as the model has laid it out.
     plan: Plan,
 }
@@ -198,6 +248,8 @@ impl Tools {
         Self {
             dir: dir.to_path_buf(),
             bash: Bash::default(),
+            shell: None,
+            python: None,
             plan: Plan::default(),
         }
     }
@@ -215,7 +267,8 @@ impl Tools {
     /// Runs bash commands through `shell`, as `shell -c command`, instead
     /// of `sh`.
     pub fn set_shell(&mut self, shell: PathBuf) {
-        self.bash.set_shell(shell);
+        self.bash.set_shell(shell.clone());
+        self.shell = Some(shell);
     }
 
     /// Whether a call can change files, as one of `bash`, `edit` or
@@ -446,13 +499,15 @@ mod tests {
 
     #[test]
     fn lists_the_tools() {
-        let signatures = signatures();
-        assert_eq!(signatures.lines().count(), TOOLS.len());
-        for (line, tool) in signatures.lines().zip(&TOOLS) {
-            let signature: Value = serde_json::from_str(line).unwrap();
-            assert_eq!(signature["type"], "function");
-            assert_eq!(signature["function"]["name"], tool.name);
-            assert!(signature["function"]["parameters"]["required"].is_array());
+        for set in [Toolset::Separate, Toolset::Python] {
+            let signatures = signatures(set);
+            assert_eq!(signatures.lines().count(), set.tools().len());
+            for (line, tool) in signatures.lines().zip(set.tools()) {
+                let signature: Value = serde_json::from_str(line).unwrap();
+                assert_eq!(signature["type"], "function");
+                assert_eq!(signature["function"]["name"], tool.name);
+                assert!(signature["function"]["parameters"]["required"].is_array());
+            }
         }
         // As Python's json.dumps writes it, which the template's tojson
         // does, with the constants the tools work by in the prose.

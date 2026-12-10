@@ -21,6 +21,7 @@ use dwim::{
         openrouter, vercel,
     },
     sys::memory,
+    tools::Toolset,
 };
 
 use crate::config::Config;
@@ -50,6 +51,8 @@ pub struct Settings {
     pub speculate: usize,
     /// The program the model's shell commands run through, or `sh`.
     pub shell: Option<PathBuf>,
+    /// Which tools the model is given.
+    pub tools: Toolset,
     /// What the user's own server said it serves when last asked.
     pub served: Option<endpoint::Served>,
 }
@@ -441,6 +444,7 @@ pub fn open(
         &env::current_dir()?,
         settings.model,
         (kind == Kind::Local).then_some(effort),
+        settings.tools,
     );
     let (model, context, temperature) = (settings.model, settings.context, settings.temperature);
     let hosted = match kind {
@@ -683,6 +687,7 @@ mod tests {
             temperature: None,
             speculate: 0,
             shell: None,
+            tools: Toolset::Separate,
             served: None,
         }
     }
