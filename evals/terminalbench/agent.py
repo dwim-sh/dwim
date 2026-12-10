@@ -10,7 +10,7 @@ server is of its own build, and the program mounted is the same file.
 With a host for its provider, `dwim` asks the host from the container,
 with the key from Harbor's environment.
 """
-import asyncio, os, shlex
+import asyncio, json, os, shlex
 
 from harbor.agents.base import BaseAgent
 from harbor.environments.base import BaseEnvironment
@@ -25,6 +25,8 @@ SOCKETS = "/run/dwim"
 # socket mounted, which is named for the user the server runs as.
 RUNTIME = "/tmp/dwim-runtime"
 
+CONFIG = "/tmp/dwim-config"
+
 # The keys to the hosts, given to `dwim` in the container if Harbor has
 # them.
 KEYS = ("OPENROUTER_API_KEY", "AI_GATEWAY_API_KEY", "CEREBRAS_API_KEY")
@@ -33,10 +35,11 @@ KEYS = ("OPENROUTER_API_KEY", "AI_GATEWAY_API_KEY", "CEREBRAS_API_KEY")
 class Dwim(BaseAgent):
     """`dwim` answering the task's instruction as a one-off prompt."""
 
-    def __init__(self, logs_dir, model_name=None, *, provider="local", socket=None, args=None, version=None, **kwargs):
+    def __init__(self, logs_dir, model_name=None, *, provider="local", socket=None, endpoint=None, args=None, version=None, **kwargs):
         super().__init__(logs_dir, None, **kwargs)
         self.provider = provider
         self.socket = socket
+        self.endpoint = endpoint
         self.args = list(args or [])
         self._version = version
 
@@ -71,10 +74,13 @@ class Dwim(BaseAgent):
             *self.args, "--", instruction,
         ]
         script = f"mkdir -p {logs} {RUNTIME} && chmod 700 {RUNTIME} && echo $$ > {RUNTIME}/pid && "
+        if self.endpoint:
+            config = shlex.quote(json.dumps({"endpoint": {"url": self.endpoint}}))
+            script += f"mkdir -p {CONFIG}/dwim && printf %s {config} > {CONFIG}/dwim/config.json && "
         if self.provider == "local":
             script += f"ln -sf {SOCKETS}/{shlex.quote(self.socket)} {RUNTIME}/dwim-$(id -u).sock && "
         script += f"exec {shlex.join(command)} > {logs}/dwim.txt 2>&1"
-        env = {"XDG_RUNTIME_DIR": RUNTIME} | {key: os.environ[key] for key in KEYS if os.environ.get(key)}
+        env = {"XDG_RUNTIME_DIR": RUNTIME, "XDG_CONFIG_HOME": CONFIG} | {key: os.environ[key] for key in KEYS if os.environ.get(key)}
         try:
             ran = await environment.exec(script, env=env)
         except asyncio.CancelledError:

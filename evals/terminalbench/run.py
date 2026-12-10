@@ -62,7 +62,7 @@ LISTENING = 30
 
 # The providers `dwim` can be asked to use, as its `--provider` names them,
 # and the variable each host's key is in, as agent.py gives it to `dwim`.
-PROVIDERS = ("local", "openrouter", "vercel", "cerebras")
+PROVIDERS = ("local", "openrouter", "vercel", "cerebras", "endpoint")
 KEYS = {"openrouter": "OPENROUTER_API_KEY", "vercel": "AI_GATEWAY_API_KEY", "cerebras": "CEREBRAS_API_KEY"}
 
 
@@ -94,14 +94,19 @@ def arguments():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dataset", default=DATASET, help="dataset to run, as Harbor names it (default: %(default)s)")
     parser.add_argument("--task", action="append", help="task to run, or a glob of tasks, repeatable (default: all of the dataset)")
+    parser.add_argument("--exclude", action="append", help="task to leave out, or a glob of tasks, repeatable")
     parser.add_argument("--limit", type=int, help="run only so many tasks")
     parser.add_argument("--provider", choices=PROVIDERS, default="local", help="where the model runs: on this machine, or at a host with the key in the environment (default: %(default)s)")
+    parser.add_argument("--endpoint", help="the server's address as the containers reach it, as http://host:port, for --provider endpoint")
+    parser.add_argument("--agent-timeout-multiplier", type=float, default=1.0, help="times each task's time limit for the agent (default: %(default)s)")
     parser.add_argument("--workers", type=int, default=2, help="tasks run at once, and sessions the server has room for (default: %(default)s)")
     parser.add_argument("--run-id", help="name of the run, to start or to take up (default: the dataset and dwim's commit)")
     parser.add_argument("--runs", default=str(ROOT / "evals" / "runs"), help="where runs are kept (default: %(default)s)")
     parser.add_argument("--binary", help="the program to run, built for Linux and glibc 2.28 (default: built with cargo-zigbuild)")
     args = parser.parse_args(argv)
     args.dwim_args = dwim_args
+    if (args.provider == "endpoint") != bool(args.endpoint):
+        parser.error("--provider endpoint and --endpoint go together")
     if args.provider == "local" and platform.system() != "Linux":
         parser.error("the model runs here for the containers only on Linux: run with --provider and a host")
     return args
@@ -167,16 +172,18 @@ def manifest(args, binary):
     version = subprocess.run([binary, "--version"], capture_output=True, text=True).stdout.strip()
     return {
         "dataset": args.dataset,
-        "tasks": {"names": args.task, "limit": args.limit},
+        "tasks": {"names": args.task, "excluded": args.exclude, "limit": args.limit},
         "agent": {
             "name": "dwim",
             "version": version.removeprefix("dwim "),
             "commit": git("log", "-1", "--format=%H", "--", *source).strip(),
             "dirty": bool(git("status", "--porcelain", "--", *source).strip()),
             "provider": args.provider,
+            **({"endpoint": args.endpoint} if args.endpoint else {}),
             "arguments": args.dwim_args,
         },
         "workers": args.workers,
+        "agent_timeout_multiplier": args.agent_timeout_multiplier,
         "started": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
         "host": {"system": platform.system(), "release": platform.release(), "machine": platform.machine()},
     }
@@ -247,14 +254,19 @@ def harbor(args, binary, run, server):
         if server:
             mounts += server.mounts()
             kwargs["socket"] = server.socket
+        if args.endpoint:
+            kwargs["endpoint"] = args.endpoint
         command = [
             executable, "run", "--dataset", args.dataset, "--agent", "agent:Dwim",
             "--jobs-dir", run, "--job-name", "job", "--n-concurrent", str(args.workers),
             "--mounts", json.dumps(mounts), "--yes",
+            "--agent-timeout-multiplier", str(args.agent_timeout_multiplier),
             *[option for key, value in kwargs.items() for option in ("--ak", f"{key}={json.dumps(value)}")],
         ]
         for task in args.task or []:
             command += ["--include-task-name", task]
+        for task in args.exclude or []:
+            command += ["--exclude-task-name", task]
         if args.limit:
             command += ["--n-tasks", str(args.limit)]
     subprocess.run([str(part) for part in command], env=env, check=False)
@@ -267,7 +279,7 @@ def report(run, keep):
     the dataset, so that a later run's takes the place of an earlier one's."""
     said = json.loads((run / "manifest.json").read_text())
     agent = said["agent"]
-    trials = sorted(trial(path) for path in (run / "job").glob("*/result.json"))
+    trials = sorted((trial(path) for path in (run / "job").glob("*/result.json")), key=lambda t: t["task"])
     if not trials:
         print(f"no tasks ran: see {run / 'job'}", file=sys.stderr)
         return
@@ -279,11 +291,13 @@ def report(run, keep):
     lines = [
         f"# {name}", "", "| | |", "|---|---|",
         f"| Dataset | {said['dataset']}, {len(trials)} task{'' if len(trials) == 1 else 's'} |",
+        *([f"| Left out | {', '.join(said['tasks']['excluded'])} |"] if said.get("tasks", {}).get("excluded") else []),
         f"| Agent | dwim {agent['version']}, commit {agent['commit'][:12]}{', with changes not committed' if agent['dirty'] else ''} |",
         f"| Model | {'; '.join(served) or agent['provider']} |",
         *settings(known),
         f"| Arguments | {' '.join(agent['arguments']) or 'none'} |",
         f"| Tasks at once | {said['workers']} |",
+        f"| Time limit | {said.get('agent_timeout_multiplier', 1.0)} times each task's |",
         f"| Started | {said['started']} |",
         "", f"**{solved} of {len(trials)} solved.**", "", "| Outcome | Tasks |", "|---|---|",
     ]
