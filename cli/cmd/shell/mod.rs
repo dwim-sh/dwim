@@ -36,7 +36,7 @@ use dwim::{
     sys::browser,
     tools::plan::Plan,
 };
-use ratatui::style::Stylize;
+use ratatui::{layout::Rect, style::Stylize};
 
 use crate::{
     config::{self, Config},
@@ -54,7 +54,7 @@ use worker::{Reply, Request, Worker};
 const TICK: Duration = Duration::from_millis(80);
 
 /// Runs the shell until the user quits, showing thinking and expanding
-/// new tool entries if `verbose` is set, or once ctrl+o is pressed, and
+/// new tool entries if `verbose` is set, or once /verbose is used, and
 /// keeping a transcript of the session in `transcript`, or a new file in
 /// the user's state directory.
 pub fn run(
@@ -109,7 +109,8 @@ pub fn run(
         thinking_budget,
         auto: false,
         plan: Plan::default(),
-        activity: None,
+        details_button: None,
+        work: activity::Work::default(),
         redirect: None,
         unheeded: false,
         lines: Vec::new(),
@@ -320,7 +321,7 @@ enum Status {
     Reading(Instant),
     /// Running a tool the model called: the model has nothing
     /// to do until the tool's output arrives.
-    Running,
+    Running(Instant),
     /// Waiting for the model, which another session has, since when.
     Waiting(Instant),
     Generating {
@@ -388,8 +389,10 @@ struct App {
     auto: bool,
     /// The plan of the work, as the harness last reported it.
     plan: Plan,
-    /// The tool currently running, whose entry stays in the conversation.
-    activity: Option<activity::Tool>,
+    /// Where the footer expands or collapses work details.
+    details_button: Option<Rect>,
+    /// Tasks and their calls, retained together for live and later inspection.
+    work: activity::Work,
     /// What the user wrote while the model worked: the model is stopped
     /// for it, and it is sent once the turn has ended.
     redirect: Option<String>,
@@ -422,9 +425,8 @@ impl App {
             if event::poll(TICK)? {
                 match event::read()? {
                     Key::Key(key) if key.kind != KeyEventKind::Release => {
-                        // The selection is already copied: Ctrl+C after
-                        // it, out of habit, only clears it, and does
-                        // not quit.
+                        // Dragging already copied the text. Ctrl+C after
+                        // that only clears the highlight, without quitting.
                         let copied = self.screen.has_selection()
                             && key.modifiers.contains(KeyModifiers::CONTROL)
                             && matches!(key.code, KeyCode::Char('c' | 'C'));
@@ -438,16 +440,26 @@ impl App {
                         None => self.input.insert(&tui::sanitize(&text)),
                     },
                     Key::Mouse(mouse) => match mouse.kind {
-                        MouseEventKind::ScrollUp => self.scroll(false),
-                        MouseEventKind::ScrollDown => self.scroll(true),
+                        MouseEventKind::ScrollUp => self.scroll(false, mouse.row as usize),
+                        MouseEventKind::ScrollDown => self.scroll(true, mouse.row as usize),
                         MouseEventKind::Down(MouseButton::Left) => {
                             self.screen.press(mouse.row as usize, mouse.column as usize);
                         }
                         MouseEventKind::Drag(MouseButton::Left) => {
                             self.screen.drag(mouse.row as usize, mouse.column as usize);
                         }
-                        MouseEventKind::Up(MouseButton::Left) => {
-                            self.screen.release(mouse.row as usize);
+                        MouseEventKind::Up(MouseButton::Left) if self.screen.release() => {
+                            if self.details_button.is_some_and(|button| {
+                                button.contains((mouse.column, mouse.row).into())
+                            }) {
+                                self.toggle_details();
+                            } else {
+                                if let Some(id) = self.screen.hit(mouse.row as usize) {
+                                    self.work.toggle(Some(id));
+                                    self.sync_work();
+                                    self.screen.focus(id);
+                                }
+                            }
                         }
                         _ => {}
                     },
@@ -469,8 +481,8 @@ impl App {
         }
     }
 
-    /// Scrolls the conversation, or moves through the open picker.
-    fn scroll(&mut self, down: bool) {
+    /// Scrolls the area under the pointer, or moves through the open picker.
+    fn scroll(&mut self, down: bool, row: usize) {
         if let Some(picker) = &mut self.picker {
             picker.step(down);
         } else if let Some(providers) = &mut self.providers {
@@ -478,7 +490,7 @@ impl App {
         } else if let Some(logins) = &mut self.logins {
             logins.step(down);
         } else {
-            self.screen.scroll(if down { 3 } else { -3 });
+            self.screen.scroll_at(row, if down { 3 } else { -3 });
         }
     }
 
@@ -520,22 +532,33 @@ impl App {
             }
             return false;
         }
+        if ctrl && key.code == KeyCode::Char('o') {
+            self.toggle_details();
+            return false;
+        }
+        if key.code == KeyCode::Esc && self.work.close(self.screen.selected()) {
+            self.screen.leave_selection();
+            self.sync_work();
+            return false;
+        }
         if ctrl && key.code == KeyCode::Char('t') {
-            if self.screen.tools_focused() {
-                self.screen.leave_tools();
-            } else {
-                self.screen.focus_tools();
+            if let Some(id) = self.work.open_tool() {
+                self.sync_work();
+                self.screen.focus(id);
             }
             return false;
         }
-        if self.screen.tools_focused() {
+        if let Some(selected) = self.screen.selected() {
             match key.code {
-                KeyCode::Up => self.screen.step_tool(false),
-                KeyCode::Down => self.screen.step_tool(true),
-                KeyCode::Enter | KeyCode::Char(' ') => self.screen.toggle_tool(),
-                KeyCode::Esc => self.screen.leave_tools(),
+                KeyCode::Up => self.screen.step_selection(false),
+                KeyCode::Down => self.screen.step_selection(true),
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    self.work.toggle(Some(selected));
+                    self.sync_work();
+                }
+                KeyCode::Esc => self.screen.leave_selection(),
                 _ => {
-                    self.screen.leave_tools();
+                    self.screen.leave_selection();
                     return self.input_key(key, ctrl, busy);
                 }
             }
@@ -546,7 +569,7 @@ impl App {
                 if matches!(
                     self.status,
                     Status::Reading(_)
-                        | Status::Running
+                        | Status::Running(_)
                         | Status::Waiting(_)
                         | Status::Generating { .. }
                 ) {
@@ -560,7 +583,8 @@ impl App {
             KeyCode::Char('d') if ctrl && self.input.is_empty() => return true,
             // With no turn to stop, esc sets a plan with steps left aside.
             KeyCode::Esc if !busy && self.ready && self.waiting() => {
-                self.plan = Plan::default();
+                self.plan.clear();
+                self.work.plan(&self.plan);
                 self.say(&[vec![span("● The plan is set aside").dark_gray()]]);
                 self.worker.send(Request::SetPlanAside);
             }
@@ -573,14 +597,13 @@ impl App {
                 self.input.insert("\n")
             }
             KeyCode::Char('j') if ctrl => self.input.insert("\n"),
-            KeyCode::Char('o') if ctrl => {
-                self.verbose = !self.verbose;
-                if self.verbose
-                    && self.segment == Segment::Thought
-                    && matches!(self.status, Status::Generating { .. })
-                {
-                    self.commit(false);
-                }
+            KeyCode::Enter if matches!(self.input.text().trim(), "/details" | "/steps") => {
+                self.input.take();
+                self.toggle_details();
+            }
+            KeyCode::Enter if self.input.text().trim() == "/verbose" => {
+                self.input.take();
+                self.toggle_verbose();
             }
             KeyCode::Enter
                 if !busy || (!self.ready && self.input.text().trim().starts_with('/')) =>
@@ -613,6 +636,37 @@ impl App {
             _ => {}
         }
         false
+    }
+
+    /// Changes only the disclosure: the worker and the draft are left alone.
+    fn toggle_details(&mut self) {
+        let id = self.work.toggle(None);
+        self.screen.leave_selection();
+        self.sync_work();
+        if self.work.expanded()
+            && !self.work.live()
+            && let Some(id) = id
+        {
+            self.screen.focus(id);
+        }
+    }
+
+    fn toggle_verbose(&mut self) {
+        self.verbose = !self.verbose;
+        if self.verbose
+            && self.segment == Segment::Thought
+            && matches!(self.status, Status::Generating { .. })
+        {
+            self.commit(false);
+        }
+    }
+
+    fn sync_work(&mut self) {
+        self.work.sync(
+            &mut self.screen,
+            &mut self.lines,
+            self.unheeded || self.redirect.is_some(),
+        );
     }
 
     /// Handles a key press while the model picker is open: left and right
@@ -1048,7 +1102,7 @@ impl App {
             && matches!(
                 self.status,
                 Status::Reading(_)
-                    | Status::Running
+                    | Status::Running(_)
                     | Status::Waiting(_)
                     | Status::Generating { .. }
             )
@@ -1069,7 +1123,7 @@ impl App {
         if message.is_empty() {
             return;
         }
-        self.screen.follow();
+        self.screen.follow_conversation();
         self.input.take();
         self.recalled = None;
         if self.history.last() != Some(&message) {
@@ -1107,7 +1161,7 @@ impl App {
         if message.is_empty() {
             return;
         }
-        self.screen.follow();
+        self.screen.follow_conversation();
         self.input.take();
         self.recalled = None;
         if self.history.last() != Some(&message) {
@@ -1179,17 +1233,25 @@ impl App {
             .enumerate()
         {
             let prompt = if i == 0 {
-                span("› ").bold()
+                span("› ").green()
             } else {
                 span("  ")
             };
-            self.lines.push(vec![prompt, span(line).bold()]);
+            self.lines.push(vec![prompt, span(line)]);
         }
         self.lines.push(Line::new());
     }
 
     /// Asks the model's thread for `request`, a turn, starting a reply.
     fn start(&mut self, request: Request) {
+        if matches!(request, Request::Message(_)) {
+            let resume = !self.plan.is_empty() && !self.plan.finished();
+            self.work.begin(resume);
+            if !resume {
+                self.plan.clear();
+            }
+            self.sync_work();
+        }
         let (columns, _) = self.screen.size();
         self.reply.clear();
         self.segment = Segment::Text;
@@ -1215,12 +1277,7 @@ impl App {
                 self.stats = stats;
                 self.reply.truncate(self.reply.trim_end().len());
                 self.commit(true);
-                if let Some(tool) = self.activity.take() {
-                    tool.finish(
-                        &mut self.screen,
-                        "error: interrupted before a result arrived",
-                    );
-                }
+                self.work.finish(self.interrupted);
                 self.unheeded = false;
                 self.status = Status::Idle;
                 // What the user wrote while the model worked is the next
@@ -1276,8 +1333,8 @@ impl App {
                     .push(vec![span(format!("● {notice}")).dark_gray()]);
             }
             Reply::Error(e) => {
-                if let Some(tool) = self.activity.take() {
-                    tool.finish(&mut self.screen, &format!("error: {e}"));
+                if self.work.active() {
+                    self.work.output(&format!("error: {e}"));
                 }
                 self.finish();
                 self.lines
@@ -1403,14 +1460,12 @@ impl App {
             }
             Event::Plan(plan) => {
                 self.finish();
-                let (columns, _) = self.screen.size();
-                self.lines
-                    .extend(view::plan_news(&self.plan, &plan, columns));
+                self.work.plan(&plan);
                 self.plan = plan;
+                self.sync_work();
             }
-            // The plan shows over the input box, and a step in the
-            // conversation as it is finished: not the calls that say so,
-            // unless one goes wrong.
+            // Steps update in the work view. A failed planning call is
+            // retained there with the other calls.
             Event::Call { name, .. } if name == "plan" || name == "done" => {
                 self.call = name;
                 self.status = Status::Reading(Instant::now());
@@ -1420,41 +1475,20 @@ impl App {
                     && !output.starts_with("error:") => {}
             Event::Call { name, detail } => {
                 self.finish();
-                let lines = std::mem::take(&mut self.lines);
-                self.activity = Some(activity::Tool::new(
-                    &mut self.screen,
-                    &lines,
-                    &name,
-                    &detail,
-                    self.verbose,
-                ));
-                self.blank = false;
+                self.work.call(&name, &detail, self.verbose);
                 self.call = name;
-                self.status = Status::Running;
+                self.status = Status::Running(Instant::now());
+                self.sync_work();
             }
-            Event::Progress(progress) => {
-                if let Some(tool) = &self.activity {
-                    tool.progress(&mut self.screen, &progress);
-                }
-            }
+            Event::Progress(progress) => self.work.progress(&progress),
             Event::Output(output) => {
-                if self.activity.is_none() {
+                if !self.work.active() {
                     self.finish();
-                    let lines = std::mem::take(&mut self.lines);
-                    self.activity = Some(activity::Tool::new(
-                        &mut self.screen,
-                        &lines,
-                        &self.call,
-                        "",
-                        self.verbose,
-                    ));
+                    self.work.call(&self.call, "", self.verbose);
                 }
-                if let Some(tool) = self.activity.take() {
-                    tool.finish(&mut self.screen, &output);
-                }
-                self.blank = false;
-                // The tool is done, and its output is the model's to read.
+                self.work.output(&output);
                 self.status = Status::Reading(Instant::now());
+                self.sync_work();
             }
             Event::Cut | Event::Compacting | Event::Compacted { .. } => {}
         }
@@ -1544,6 +1578,14 @@ impl App {
                 None => "No transcript is kept".to_string(),
             }),
             Command::Help => view::help(columns),
+            Command::Details => {
+                self.toggle_details();
+                return;
+            }
+            Command::Verbose => {
+                self.toggle_verbose();
+                return;
+            }
             Command::ThinkingBudget => view::notice(view::budget_notice(self.thinking_budget)),
             Command::Auto => view::notice(view::auto_notice(self.auto)),
             Command::Model
@@ -1584,6 +1626,8 @@ impl App {
 
     fn draw(&mut self) -> Result<(), Box<dyn Error>> {
         let (columns, rows) = self.screen.size();
+        self.details_button = None;
+        self.sync_work();
         let mut streaming = Vec::new();
 
         // The line of the reply still being generated. An empty reply has no
@@ -1609,22 +1653,10 @@ impl App {
         // the conversation already ends in one: the message a reply is to,
         // and a tool's output, do.
         let blank = self.lines.last().map_or(self.blank, Line::is_empty);
-        if !streaming.is_empty() || !blank {
+        if self.work.live() || !streaming.is_empty() || !blank {
             live.push(Line::new());
         }
-        // The plan as it stands, while it has steps left or the model is
-        // still at work, and what the user wrote that the model is being
-        // stopped for.
         let working = self.working();
-        if !self.plan.is_empty() && (working || !self.plan.finished()) {
-            live.extend(view::plan(
-                &self.plan,
-                working,
-                self.unheeded || self.redirect.is_some(),
-                columns,
-            ));
-            live.push(Line::new());
-        }
         if let Some(message) = &self.redirect {
             for (i, text) in tui::wrap(message, columns.saturating_sub(4))
                 .into_iter()
@@ -1642,15 +1674,6 @@ impl App {
             live.push(status);
         }
 
-        let border = |left: &str, right: &str| {
-            vec![
-                span(format!(
-                    "{left}{}{right}",
-                    "─".repeat(columns.saturating_sub(2))
-                ))
-                .dark_gray(),
-            ]
-        };
         // A picker, or the sign-in, in place of the input box while it is
         // open.
         let panel = if let Some(picker) = &self.picker {
@@ -1696,24 +1719,23 @@ impl App {
 
         // Keep room for the conversation by limiting the draft to a third
         // of the screen, scrolled to show the cursor.
-        let (text, (row, column)) = self.input.layout(columns.saturating_sub(6).max(1));
+        let (text, (row, column)) = self.input.layout(columns.saturating_sub(2).max(1));
         let height = rows
             .saturating_sub(live.len() + 3)
             .max(1)
             .min((rows / 3).max(1));
         let first = (row + 1).saturating_sub(height);
-        live.push(border("╭", "╮"));
-        let cursor = (live.len() + row - first, 4 + column);
+        live.push(vec![span("─".repeat(columns)).dark_gray()]);
+        let cursor = (live.len() + row - first, 2 + column);
         for (i, line) in text.into_iter().enumerate().skip(first).take(height) {
-            let prompt = match (i, &self.status) {
-                (0, Status::Idle) => span("› ").bold(),
-                (0, _) => span("› ").dark_gray(),
+            let prompt = match i {
+                0 => span("› ").green(),
                 _ => span("  "),
             };
             let content = if self.input.is_empty() && self.provider.is_none() {
                 span("Type /login to connect a model").dark_gray()
             } else if self.input.is_empty() && working {
-                span("Say what to change, and it changes course · esc stops it").dark_gray()
+                span("Add a thought…").dark_gray()
             } else if self.input.is_empty() && self.waiting() {
                 span("Say go on, or what to change in the plan").dark_gray()
             } else if self.input.is_empty() {
@@ -1721,10 +1743,13 @@ impl App {
             } else {
                 span(line)
             };
-            live.push(tui::boxed(vec![prompt, content], columns));
+            live.push(vec![prompt, content]);
         }
-        live.push(border("╰", "╯"));
+        live.push(vec![span("─".repeat(columns)).dark_gray()]);
         live.push(self.footer());
+        if live.len() > rows {
+            self.details_button = None;
+        }
 
         let lines = std::mem::take(&mut self.lines);
         if let Some(last) = lines.last() {
@@ -1761,36 +1786,65 @@ impl App {
         }
         let (frame, verb, details) = self.doing()?;
         Some(vec![
-            span(format!("{frame} {verb}")).bold(),
-            span(format!(" {details}")).dark_gray(),
+            span(format!("{frame} ")).light_yellow(),
+            span(verb).bold(),
+            span(format!("  {details}")).dark_gray(),
         ])
     }
 
-    /// The line under the input box: the directory the agent works in, at
-    /// the left, and at the right, how far along loading the model is
-    /// while it loads, and the provider and model it runs at after.
-    fn footer(&self) -> Line {
-        let (columns, _) = self.screen.size();
-        if self.screen.scrolling() {
-            return tui::truncate(
-                &vec![span("  Scrolled up · Ctrl+End: bottom").light_cyan()],
-                columns,
-            );
-        }
-        let left = format!("  {}", view::tilde(&self.cwd));
+    /// The directory at the left, with the details hint and provider/model
+    /// at the right. The hint stays available in a narrow terminal.
+    fn footer(&mut self) -> Line {
+        let (columns, rows) = self.screen.size();
+        let action = if self.work.expanded() {
+            "Ctrl+O less"
+        } else if self.work.available() {
+            "Ctrl+O details"
+        } else {
+            ""
+        };
+        let left = if self.screen.scrolling() {
+            "Scrolled up · Ctrl+End: bottom".to_string()
+        } else {
+            view::tilde(&self.cwd)
+        };
         let loading = match self.doing() {
             Some((frame, verb, details)) if !self.ready => {
                 let details: Vec<&str> = details.split_whitespace().collect();
-                Some(format!("{frame} {verb} {}  ", details.join(" ")))
+                Some(format!("{frame} {verb} {}", details.join(" ")))
             }
             _ => None,
         };
         let right = match (&loading, self.provider) {
             (Some(loading), _) => loading.clone(),
-            (None, Some(provider)) => format!("{provider}/{}  ", self.model),
+            (None, Some(provider)) => format!("{provider}/{}", self.model),
             (None, None) => String::new(),
         };
         let width = |text: &str| tui::width(&vec![span(text)]);
+        if !action.is_empty() {
+            let action = tui::truncate(&vec![span(action)], columns);
+            let action_width = tui::width(&action);
+            let right = if width(&left) + action_width + width(&right) + 4 <= columns {
+                right
+            } else {
+                String::new()
+            };
+            let gap = if right.is_empty() { 0 } else { 2 };
+            let start = columns - action_width - width(&right) - gap;
+            let mut line = tui::truncate(&vec![span(left).dark_gray()], start.saturating_sub(2));
+            line.push(span(" ".repeat(start - tui::width(&line))));
+            line.extend(action.into_iter().map(|span| span.light_cyan()));
+            if !right.is_empty() {
+                line.push(span(format!("  {right}")).dark_gray());
+            }
+            self.details_button = Some(Rect::new(
+                (self.screen.left() + start) as u16,
+                rows.saturating_sub(1) as u16,
+                action_width as u16,
+                1,
+            ));
+            return line;
+        }
         let line = match columns.checked_sub(width(&left) + width(&right)) {
             _ if right.is_empty() => left,
             Some(pad) if pad >= 2 => format!("{left}{}{right}", " ".repeat(pad)),
@@ -1813,7 +1867,7 @@ impl App {
             |since: Instant| SPINNER[(since.elapsed().as_millis() / 150) as usize % SPINNER.len()];
         let (verb, since, details) = match self.status {
             Status::Idle => return None,
-            Status::Running => return None,
+            Status::Running(since) => ("Running…", since, seconds(since)),
             Status::Downloading {
                 since, done, total, ..
             } => (
@@ -1838,37 +1892,26 @@ impl App {
                 format!("{} · {}", percent(read, total), seconds(since)),
             ),
             Status::Switching(since) => ("Switching model…", since, seconds(since)),
-            Status::Reading(since) => (
-                "Reading…",
-                since,
-                format!("{} · esc to interrupt", seconds(since)),
-            ),
+            Status::Reading(since) => ("Reading…", since, seconds(since)),
             Status::Waiting(since) => (
                 "Waiting for the model…",
                 since,
-                format!(
-                    "another session has it · {} · esc to interrupt",
-                    seconds(since)
-                ),
+                format!("another session has it · {}", seconds(since)),
             ),
             Status::Generating { start, tokens } => (
                 match self.segment {
                     Segment::Thought => "Thinking…",
-                    Segment::Text => "Generating…",
+                    Segment::Text => "Writing reply…",
                     Segment::Note => "Compacting…",
                 },
                 start,
                 {
-                    // No rate before a second has passed or a token arrived,
-                    // and the word `tok/s` is left out with it.
-                    let mut details = view::rate(tokens as f64, start.elapsed())
-                        .map_or(String::new(), |rate| format!("{rate:>5.1} tok/s · "));
-                    details.push_str(match (self.segment, self.verbose) {
-                        (Segment::Thought, false) => "ctrl+o to show · ",
-                        (Segment::Thought, true) => "ctrl+o to hide · ",
-                        (Segment::Text | Segment::Note, _) => "",
-                    });
-                    details.push_str("esc to interrupt");
+                    let mut details = seconds(start);
+                    if self.verbose
+                        && let Some(rate) = view::rate(tokens as f64, start.elapsed())
+                    {
+                        details.push_str(&format!(" · {rate:.1} tok/s"));
+                    }
                     details
                 },
             ),

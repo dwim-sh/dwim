@@ -285,6 +285,15 @@ pub struct Progress {
     pub bytes: u64,
     /// Recent output from both streams, in the order it was received.
     pub tail: Vec<ProgressLine>,
+    /// Output received since the preceding report, up to the retention cap.
+    pub output: Vec<Output>,
+}
+
+/// Bytes from one pipe, before decoding or terminal escape filtering.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Output {
+    pub stderr: bool,
+    pub bytes: Vec<u8>,
 }
 
 /// A line of live command output, including a line still being written.
@@ -554,6 +563,9 @@ impl Bash {
         if ended {
             job.held = None;
             thread::sleep(PROGRESS);
+        }
+        if let Some(sink) = on_progress.as_mut() {
+            let _ = sink(&job.progress.lock().unwrap().snapshot());
         }
         let printed = job.since();
         job.told |= ended;
@@ -856,6 +868,9 @@ fn relay(
             Ok(Event::Exited) => exited = Some(Instant::now()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(sink) = on_progress.as_mut() {
+                    let _ = sink(&progress.lock().unwrap().snapshot());
+                }
                 return Relayed::Over {
                     left: false,
                     interrupted,
@@ -900,6 +915,8 @@ struct Live {
     streams: [Option<Progress>; 2],
     tail: VecDeque<ProgressLine>,
     latest: usize,
+    output: Vec<Output>,
+    retained: [usize; 2],
 }
 
 impl Live {
@@ -917,7 +934,19 @@ impl Live {
         self.streams[at] = Some(Progress { line, ..progress });
     }
 
-    fn snapshot(&self) -> Progress {
+    fn capture(&mut self, stderr: bool, bytes: &[u8]) {
+        let kept = &mut self.retained[usize::from(stderr)];
+        let count = bytes.len().min((RETAINED as usize).saturating_sub(*kept));
+        if count > 0 {
+            self.output.push(Output {
+                stderr,
+                bytes: bytes[..count].to_vec(),
+            });
+            *kept += count;
+        }
+    }
+
+    fn snapshot(&mut self) -> Progress {
         let total = |f: fn(&Progress) -> u64| self.streams.iter().flatten().map(f).sum();
         Progress {
             line: self.streams[self.latest]
@@ -928,6 +957,7 @@ impl Live {
             lines: total(|p| p.lines),
             bytes: total(|p| p.bytes),
             tail: self.tail.iter().cloned().collect(),
+            output: std::mem::take(&mut self.output),
         }
     }
 }
@@ -968,7 +998,9 @@ fn read(
                 Ok(0) => break,
                 Ok(n) => {
                     stream.push(&buf[..n]);
-                    progress.lock().unwrap().update(stream.progress());
+                    let mut progress = progress.lock().unwrap();
+                    progress.capture(stream.name == "stderr", &buf[..n]);
+                    progress.update(stream.progress());
                     let _ = events.send(Event::Printed);
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
@@ -1109,6 +1141,7 @@ impl Stream {
             lines: self.newlines,
             bytes: self.total,
             tail: progress_tail(&self.tail, self.newlines, self.name == "stderr"),
+            output: Vec::new(),
         }
     }
 
@@ -1824,6 +1857,33 @@ mod tests {
     }
 
     #[test]
+    fn live_output_includes_a_burst_larger_than_the_tail_without_repeating_it() {
+        let mut bash = Bash::default();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let output = bash
+            .run_with(
+                &env::temp_dir(),
+                &serde_json::json!({ "command": "seq 1 2000; printf 'warning\\n' >&2" }),
+                Some(&mut |progress: &Progress| {
+                    for chunk in &progress.output {
+                        if chunk.stderr {
+                            stderr.extend_from_slice(&chunk.bytes);
+                        } else {
+                            stdout.extend_from_slice(&chunk.bytes);
+                        }
+                    }
+                    ControlFlow::Continue(())
+                }),
+            )
+            .unwrap();
+        assert!(succeeded(&output));
+        let expected = (1..=2000).map(|n| format!("{n}\n")).collect::<String>();
+        assert_eq!(String::from_utf8(stdout).unwrap(), expected);
+        assert_eq!(stderr, b"warning\n");
+    }
+
+    #[test]
     fn tells_what_a_command_prints_as_it_runs() {
         // A line on each stream, then a pause long enough to be told of
         // both before the command ends.
@@ -1862,6 +1922,7 @@ mod tests {
                         number: 0
                     },
                 ],
+                output: Vec::new(),
             }
         );
     }

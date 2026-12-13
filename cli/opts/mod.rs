@@ -72,7 +72,7 @@ pub struct Opts {
     pub serve: bool,
 
     /// show thinking and expand new tool entries in the shell
-    /// (ctrl+o toggles)
+    /// (/verbose toggles)
     #[argh(switch)]
     pub thinking: bool,
 

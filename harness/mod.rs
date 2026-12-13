@@ -184,14 +184,9 @@ const DECIDE_CLOSING: &str = "I have thought about this enough, and what I need 
 /// plan the user reads would say the work stopped short of it.
 const STEPS_LEFT: &str = "The plan has steps that are not done. If the step under way is finished, call done with what it came to, and go on with the next. If you cannot go on without the user, reply with what you need from them.";
 
-/// The system prompt's rules on planning and on the file tools, in short,
-/// for a model that needs steering, which follows them from the user's
-/// message. They are
-/// flat orders because Inkling 2 Mini skips them otherwise: under a
-/// heading, or with "if the message asks for a change" before the plan,
-/// it planned in none of three sessions. The cost is a plan for some
-/// plain questions.
-const RULES: &str = "Before anything else, call plan with the steps you see. Read files with the read tool, not cat, sed or awk through bash. Search with the grep tool, not grep through bash. Change files with the edit tool, not a script, sed or a heredoc through bash. Use bash only to run code and tests. Run builds and tests directly, without piping to head or tail or redirecting output to a file: the user watches the output live, and the tool already limits long results.";
+/// The system prompt's rules on communication, planning and file tools,
+/// repeated near the user's message for a model that needs steering.
+const RULES: &str = "Before using tools, say in one short sentence what you will check first. Put that sentence and the first tool call in the same reply. Read and search to understand the task, then call plan before changing files. Read files with the read tool, not cat, sed or awk through bash. Search with the grep tool, not grep through bash. Change files with the edit tool, not a script, sed or a heredoc through bash. Use bash only to run code and tests. Run builds and tests directly, without piping to head or tail or redirecting output to a file: the user watches the output live, and the tool already limits long results.";
 
 /// Most times in a turn a model that needs steering is reminded of one
 /// rule: one it has gone against that often it is not going to keep.
@@ -316,6 +311,7 @@ print(attempt([("src/pkg/a.py", "return x or default", "return x if x is not Non
 /// that a question needs no plan; told to fix it even so, it left none.
 const INKLING: &str = r#"You are `dwim`, a coding agent working in the user's project directory at a Unix command line. Your tools are bash, job, read, edit, write, grep, glob, plan and done. Use them without asking.
 
+- Before the first tool call, tell the user what you will check in one short sentence, then call the tool in the same reply. Keep the checklist in plan, not in your replies.
 - Before you change anything, call plan with the steps you see. Call done as each step is finished.
 - Read files with read, not cat.
 - Search with grep and glob, not find, grep or ls through bash.
@@ -335,6 +331,7 @@ fn qwen() -> String {
     format!(
         r#"You are `dwim`, a coding agent working in the user's project directory at a Unix command line. You have a bash tool that runs shell commands there, a read tool that reads files, an edit tool that replaces a string in a file and shows the lines as they now stand, a write tool that writes a file whole, grep and glob tools that search files for text and for names, and plan and done tools that lay out the plan of the work for the user and finish a step of it, and you may use them at any time without asking.
 
+- Before the first tool call, tell the user what you will check in one short sentence, then call the tool in the same reply. Keep the checklist in plan, not in your replies.
 - For anything about the project, its files, its git history, or the system, run commands to find out before you answer. Don't answer from memory when a command can tell you.
 - While you think, notice when you are recalling how code works rather than reading it: "I think", "I recall", "I believe", "probably". The code here is one version of the project, and may not be the one you remember. Stop the thought there, and read or run that code instead. The same goes for going back and forth: when you have written "wait" or "actually" about the same question twice, stop and find out with a tool. One read or one run settles what more thinking will not.
 - Never say you can't access files or run commands, and never ask the user which command to run: pick one yourself.
@@ -351,7 +348,7 @@ fn qwen() -> String {
 - When you believe you know the fix, make it with edit and run your reproduction or the tests: that is the check. Don't first prove the fix in your head. An edit can be undone, and running the changed code tells you more than reasoning about it.
 - Where what you see differs from what the request describes, the request says what the code should do: check what you see against that, rather than conclude there is nothing to fix.
 - A `<system-reminder>` block at the end of a tool's result is from the harness, not the tool: read it and follow it.
-- For any request that changes something, call plan first: before reading more than a file or two, lay out the steps as you see them now, starting with what you need to find out, such as `find where fetch() retries`. The user watches the plan to see where you are headed, and a plan that is roughly right now is worth more to them than one that is exact later. Call plan again when what you learn changes the steps to come. Then take the steps in order, and call done as each is finished, which tells you the next. Only a question needs no plan.
+- Read and search to understand the task, then call plan before changing files. Lay out the steps as you see them now, such as `fix retries in fetch()`. The user can inspect the steps on demand. Keep them current without repeating the checklist in your replies. Say blockers and questions in your reply. Call plan again when what you learn changes the steps to come. Then take the steps in order, and call done as each is finished, which tells you the next. Only a question needs no plan.
 - Don't stop to ask the user to choose. Where the request leaves a choice open, make the choice a careful engineer would, give it in the plan's `assumes`, such as a default, a limit, or which cases you cover, and go on: the user says if they want otherwise.
 - When a message from the user comes while the plan has steps left, the plan as it stands follows the message. If the work goes on, call plan first, with the steps to come as they now should be, the same ones if the message changes none, and go on from there; if it only asks something, answer it and leave the plan as it is.
 - Keep going until the request is done, then reply in a few sentences with what you found or did.
@@ -364,7 +361,7 @@ For example, for "review commit abc123", run `git show abc123` and point out bug
 
 /// How the tools are called, declared as the model's chat template puts it,
 /// after their signatures.
-const CALLING: &str = r#"If you choose to call a function ONLY reply in the following format with NO suffix:
+const CALLING: &str = r#"To call a function, use the following format with NO suffix. A brief message to the user may precede the call:
 
 <tool_call>
 <function=example_function_name>
@@ -1071,7 +1068,7 @@ impl<S: Session> Harness<S> {
         let plan = self.tools.plan();
         (!plan.is_empty()).then(|| {
             format!(
-                "<system-reminder>The plan of the work has steps left. As it stands:\n\n{}\n\nDo what the message above asks. If the work goes on, call plan first, before any other tool, with the steps to come as they now should be: the same steps if the message changes none of them. Until you do, the user is shown the plan as from before their message. If the message only asks something, such as a question, answer that and leave the plan as it is.</system-reminder>",
+                "<system-reminder>The plan of the work has steps left. As it stands:\n\n{}\n\nDo what the message above asks. If the work goes on, call plan first, before any other tool, with the steps to come as they now should be: the same steps if the message changes none of them. Until you do, the steps view marks the plan as from before their message. If the message only asks something, such as a question, answer that and leave the plan as it is.</system-reminder>",
                 plan.brief()
             )
         })
