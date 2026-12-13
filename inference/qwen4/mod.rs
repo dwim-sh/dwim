@@ -2455,9 +2455,16 @@ mod tests {
         let [straight, detoured, rewound] = rewinding(&path, Cpu);
         assert_ne!(straight, detoured);
         assert_eq!(straight, rewound);
-        if let Ok(gpu) = Gpu::new().map_err(|e| eprintln!("skipping the GPU rewind: {e}")) {
-            let [straight, _, rewound] = rewinding(&path, gpu);
-            close(&rewound, &straight, 2e-3, "rewound on the GPU");
+        match Gpu::new() {
+            Ok(gpu) if gpu.takes_packed() => {
+                let [straight, _, rewound] = rewinding(&path, gpu);
+                close(&rewound, &straight, 2e-3, "rewound on the GPU");
+            }
+            Ok(gpu) => eprintln!(
+                "skipping the GPU rewind: {} takes no packed weights",
+                gpu.name()
+            ),
+            Err(e) => eprintln!("skipping the GPU rewind: {e}"),
         }
         // There is no mark to rewind to before one is made, nor after a
         // reset.
