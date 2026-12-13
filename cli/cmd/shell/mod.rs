@@ -1770,9 +1770,9 @@ impl App {
         ])
     }
 
-    /// The line under the input box: the provider the model runs at and
-    /// the directory the agent works in, at the left, and while the model
-    /// loads, how far along that is, at the right.
+    /// The line under the input box: the directory the agent works in, at
+    /// the left, and at the right, how far along loading the model is
+    /// while it loads, and the provider and model it runs at after.
     fn footer(&self) -> Line {
         let (columns, _) = self.screen.size();
         if self.screen.scrolling() {
@@ -1781,23 +1781,25 @@ impl App {
                 columns,
             );
         }
-        let cwd = view::tilde(&self.cwd);
-        let left = match self.provider {
-            Some(provider) => format!("  {provider} · {cwd}"),
-            None => format!("  {cwd}"),
-        };
-        let right = match self.doing() {
+        let left = format!("  {}", view::tilde(&self.cwd));
+        let loading = match self.doing() {
             Some((frame, verb, details)) if !self.ready => {
                 let details: Vec<&str> = details.split_whitespace().collect();
-                format!("{frame} {verb} {}  ", details.join(" "))
+                Some(format!("{frame} {verb} {}  ", details.join(" ")))
             }
-            _ => String::new(),
+            _ => None,
+        };
+        let right = match (&loading, self.provider) {
+            (Some(loading), _) => loading.clone(),
+            (None, Some(provider)) => format!("{provider}/{}  ", self.model),
+            (None, None) => String::new(),
         };
         let width = |text: &str| tui::width(&vec![span(text)]);
         let line = match columns.checked_sub(width(&left) + width(&right)) {
             _ if right.is_empty() => left,
             Some(pad) if pad >= 2 => format!("{left}{}{right}", " ".repeat(pad)),
-            _ => format!("  {right}"),
+            _ if loading.is_some() => format!("  {right}"),
+            _ => left,
         };
         tui::truncate(&vec![span(line).dark_gray()], columns)
     }
