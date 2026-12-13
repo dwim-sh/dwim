@@ -306,8 +306,16 @@ fn ask(body: &mut Value, sampling: &Sampling, effort: Option<Effort>) {
     }
 }
 
+/// Most time [`settle`] waits, and the timeout of each of its requests.
 const SETTLING: Duration = Duration::from_secs(3);
 
+/// Waits until a llama.cpp server has let go of the request dropped when a
+/// thought was cut at its budget: such a server goes on with a request
+/// whose stream was closed until it next writes to it, and the slot that
+/// has the prompt cached is not free for the continuation until then. It
+/// asks the server's `/slots` for the slots at work, and waits for them to
+/// change, for [`SETTLING`] at most; a server with no `/slots`, which is
+/// not llama.cpp's, is not waited for.
 fn settle(agent: &Agent, url: &str) {
     let base = base_of(url);
     let root = base.strip_suffix("/v1").unwrap_or(&base);

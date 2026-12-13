@@ -77,7 +77,13 @@ pub struct Host {
     pub key: &'static str,
     /// What to do about a key the host refuses.
     pub refused: &'static str,
+    /// Whether the host goes on with a reply from what it is given of
+    /// it, so that a thought cut at its budget is continued with its
+    /// closing, and the prompt it has cached is kept, rather than asked
+    /// for again whole.
     pub continues: bool,
+    /// What to wait for, at the host at `url`, before a thought cut at
+    /// its budget is continued, if anything.
     pub settle: Option<fn(agent: &Agent, url: &str)>,
 }
 

@@ -38,6 +38,8 @@ pub struct Outcome {
     pub retried: Vec<String>,
     /// Whether the server sent the thought apart from the text.
     pub apart: bool,
+    /// The tool whose call the reply was making when it was cut, if it
+    /// was making one.
     pub unfinished: Option<String>,
 }
 
