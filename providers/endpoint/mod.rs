@@ -300,37 +300,60 @@ fn ask(body: &mut Value, sampling: &Sampling, effort: Option<Effort>) {
         .as_array()
         .and_then(|messages| messages.last())
         .is_some_and(|last| last["role"] == "assistant");
-    if continuing {
-        body["continue_final_message"] = json!(true);
-        body["add_generation_prompt"] = json!(false);
+    match (continuing, body.as_object_mut()) {
+        (true, _) => {
+            body["continue_final_message"] = json!(true);
+            body["add_generation_prompt"] = json!(false);
+        }
+        (false, Some(fields)) => {
+            fields.remove("continue_final_message");
+            fields.remove("add_generation_prompt");
+        }
+        (false, None) => {}
     }
 }
 
-/// Most time [`settle`] waits, and the timeout of each of its requests.
+/// Most time [`settle`] waits in all, its requests to the server too.
 const SETTLING: Duration = Duration::from_secs(3);
+
+/// How long [`settle`] waits between its first two looks at the server's
+/// slots; it waits twice as long each time after, up to [`LOOKS_APART`].
+const FIRST_LOOK: Duration = Duration::from_millis(50);
+
+/// The longest [`settle`] waits between two looks at the server's slots.
+const LOOKS_APART: Duration = Duration::from_millis(400);
 
 /// Waits until a llama.cpp server has let go of the request dropped when a
 /// thought was cut at its budget: such a server goes on with a request
 /// whose stream was closed until it next writes to it, and the slot that
 /// has the prompt cached is not free for the continuation until then. It
-/// asks the server's `/slots` for the slots at work, and waits for them to
-/// change, for [`SETTLING`] at most; a server with no `/slots`, which is
-/// not llama.cpp's, is not waited for.
-fn settle(agent: &Agent, url: &str) {
+/// asks the server's `/slots`, with `key` if there is one, for the slots
+/// at work, and waits for the one at work to let go, for [`SETTLING`] in
+/// all at most. It does not wait where no slot is at work, or where
+/// several are, since it cannot tell which of them is this session's;
+/// nor at a server with no `/slots`, which is not llama.cpp's.
+fn settle(agent: &Agent, url: &str, key: &str) {
+    let deadline = Instant::now() + SETTLING;
     let base = base_of(url);
     let root = base.strip_suffix("/v1").unwrap_or(&base);
     let slots = format!("{root}/slots");
     let busy = || -> Option<Vec<(u64, u64)>> {
-        let text = agent
-            .get(&slots)
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        let mut request = agent.get(&slots);
+        if !key.is_empty() {
+            request = request.header("Authorization", format!("Bearer {key}"));
+        }
+        let response = request
             .config()
-            .timeout_global(Some(SETTLING))
+            .timeout_global(Some(left))
             .build()
             .call()
-            .ok()?
-            .into_body()
-            .read_to_string()
-            .ok()?;
+            .ok()
+            .filter(|response| response.status().is_success())?;
+        let text = response.into_body().read_to_string().ok()?;
         let slots: Value = serde_json::from_str(&text).ok()?;
         Some(
             slots
@@ -341,14 +364,19 @@ fn settle(agent: &Agent, url: &str) {
                 .collect(),
         )
     };
-    let Some(dropped) = busy().filter(|dropped| !dropped.is_empty()) else {
+    let Some(&[dropped]) = busy().as_deref() else {
         return;
     };
-    let started = Instant::now();
-    while started.elapsed() < SETTLING {
-        thread::sleep(Duration::from_millis(50));
+    let mut wait = FIRST_LOOK;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        thread::sleep(wait.min(left));
+        wait = (wait * 2).min(LOOKS_APART);
         match busy() {
-            Some(now) if dropped.iter().all(|slot| now.contains(slot)) => {}
+            Some(now) if now.contains(&dropped) => {}
             _ => return,
         }
     }
@@ -371,6 +399,83 @@ mod tests {
         providers::{Conversation, Provider},
         tools::ToolCall,
     };
+
+    /// A server that answers every request with `slots`, until it has
+    /// answered `times` of them or a second past [`SETTLING`], and says
+    /// what each request's `Authorization` was.
+    fn slots_server(slots: Value, times: usize) -> (String, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let serving = thread::spawn(move || {
+            let mut keys = Vec::new();
+            listener.set_nonblocking(true).unwrap();
+            let until = Instant::now() + SETTLING + Duration::from_secs(1);
+            while keys.len() < times && Instant::now() < until {
+                let Ok((stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut key = String::new();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("authorization")
+                    {
+                        key = value.trim().to_string();
+                    }
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                keys.push(key);
+                let body = slots.to_string();
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = reader.get_mut().write_all(answer.as_bytes());
+            }
+            keys
+        });
+        (url, serving)
+    }
+
+    #[test]
+    fn waits_for_the_slot_at_work_at_most_its_time_in_all_and_with_the_key() {
+        let busy = json!([{ "id": 0, "id_task": 7, "is_processing": true }]);
+        let (url, serving) = slots_server(busy, 100);
+        let agent = Agent::new_with_defaults();
+        let start = Instant::now();
+        settle(&agent, &url, "secret");
+        let waited = start.elapsed();
+        assert!(
+            waited >= SETTLING - Duration::from_millis(500),
+            "{waited:?}"
+        );
+        assert!(waited < SETTLING + Duration::from_millis(500), "{waited:?}");
+        let keys = serving.join().unwrap();
+        assert!(keys.len() > 2 && keys.len() < 20, "{keys:?}");
+        assert!(keys.iter().all(|key| key == "Bearer secret"), "{keys:?}");
+    }
+
+    #[test]
+    fn does_not_wait_where_it_cannot_tell_which_slot_is_its_own() {
+        let busy = json!([
+            { "id": 0, "id_task": 7, "is_processing": true },
+            { "id": 1, "id_task": 8, "is_processing": true },
+        ]);
+        let (url, serving) = slots_server(busy, 1);
+        let start = Instant::now();
+        settle(&Agent::new_with_defaults(), &url, "");
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(serving.join().unwrap(), vec![String::new()]);
+    }
 
     #[test]
     fn the_server_alone_is_asked_under_v1_and_any_other_address_as_given() {

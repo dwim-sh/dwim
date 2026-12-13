@@ -151,6 +151,20 @@ impl Model {
         }
     }
 
+    /// The thought of a reply to be continued from after it, as the reply's
+    /// reasoning is sent for the chat template to write, so that the
+    /// prompt ends past the thought's close, closed once. Qwen3.8's
+    /// template closes a thought itself; Qwen4's writes it as it is, and
+    /// leaves it open where the reply is empty.
+    pub fn thought_to_continue(self, thought: &str) -> String {
+        match self {
+            Model::Qwen35b | Model::Qwen4Max => format!("{thought}\n</think>\n\n"),
+            Model::InklingMini | Model::InklingSmall | Model::Qwen27b | Model::QwenMax => {
+                thought.to_string()
+            }
+        }
+    }
+
     /// The line the model's chat template opens the system prompt with
     /// for `effort`, if it has one.
     pub const fn effort_line(self, effort: Effort) -> Option<&'static str> {
