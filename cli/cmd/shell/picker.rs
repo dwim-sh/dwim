@@ -11,11 +11,11 @@
 //! And the sign-in picker the `/login` command opens: the hosts, each with
 //! whether there is a key to it.
 
-use crossterm::style::Stylize;
 use dwim::{
     model::Model,
     providers::{Kind, hosted::Host},
 };
+use ratatui::style::Stylize;
 use unicode_width::UnicodeWidthStr;
 
 use crate::tui::{Line, span};
@@ -112,7 +112,7 @@ impl Picker {
             if model.family() != family {
                 family = model.family();
                 rows.push(Line::new());
-                rows.push(vec![span(format!("  {family}")).dark_grey()]);
+                rows.push(vec![span(format!("  {family}")).dark_gray()]);
             }
             let tick = if Some((group.provider, model)) == self.current {
                 "  ✓"
@@ -120,7 +120,7 @@ impl Picker {
                 ""
             };
             rows.push(if !group.models.contains(&model) {
-                vec![span(format!("    {model}")).dark_grey()]
+                vec![span(format!("    {model}")).dark_gray()]
             } else if model == self.model {
                 cursor = rows.len();
                 vec![span(format!("  › {model}{tick}")).bold()]
@@ -133,7 +133,7 @@ impl Picker {
         for (i, group) in self.groups.iter().enumerate() {
             let name = format!(" {} ", group.name);
             providers.push(if i == self.provider {
-                span(name).bold().reverse()
+                span(name).bold().reversed()
             } else {
                 span(name)
             });
@@ -144,7 +144,7 @@ impl Picker {
         if self.more {
             rows.push(Line::new());
             rows.push(vec![
-                span("  To enable more providers, use /provider").dark_grey(),
+                span("  To enable more providers, use /provider").dark_gray(),
             ]);
         }
         (rows, cursor)
@@ -236,9 +236,9 @@ impl Providers {
                 " ".repeat(names - choice.name.width())
             );
             let status = match &choice.problem {
-                _ if choice.disabled => span("off").dark_grey(),
-                Some(problem) => span(problem).dark_yellow(),
-                None => span("ready").dark_green(),
+                _ if choice.disabled => span("off").dark_gray(),
+                Some(problem) => span(problem).yellow(),
+                None => span("ready").green(),
             };
             let used = if Some(choice.provider) == self.current {
                 " · in use"
@@ -249,7 +249,7 @@ impl Providers {
                 cursor = rows.len();
                 vec![span(format!("  › {name}")).bold(), status, span(used)]
             } else {
-                vec![span(format!("    {name}")), status, span(used).dark_grey()]
+                vec![span(format!("    {name}")), status, span(used).dark_gray()]
             });
         }
         (rows, cursor)
@@ -304,7 +304,7 @@ impl Logins {
                 cursor = rows.len();
                 vec![span(format!("  › {name}")).bold(), span(&account.note)]
             } else {
-                vec![span(format!("    {name}")), span(&account.note).dark_grey()]
+                vec![span(format!("    {name}")), span(&account.note).dark_gray()]
             });
         }
         (rows, cursor)

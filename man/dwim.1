@@ -318,10 +318,21 @@ says so.
 .B \-\-version
 Print the version and exit.
 .SH INTERACTIVE SHELL
-The shell reads one message at a time.
+The shell fills the terminal, with the conversation above an input box
+fixed at the bottom. It reads one message at a time.
 Anything you type is sent to the agent.
 While the model is busy, the line above the input box says what it is
 doing. The line under the box names the directory the agent works in.
+.PP
+Page Up, Page Down and the mouse wheel scroll the conversation.
+Scrolling up holds the reading position while new output arrives.
+Ctrl+Home goes to the start; Ctrl+End returns to the latest output and
+follows it. Sending a message also returns to the latest output.
+The mouse wheel moves the selection when a picker is open.
+Hold Shift while dragging to select text in terminals that support it.
+On exit, the original terminal screen is restored and the transcript's
+path is printed.
+.PP
 Lines starting with a slash are commands:
 .TP
 .B /model

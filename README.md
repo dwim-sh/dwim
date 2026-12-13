@@ -70,6 +70,8 @@ ahead of time.
 
 Run `dwim` in a project directory. It opens a shell: type what you want, and
 the model reads files, runs commands, and answers.
+Page Up/Down or the mouse wheel scroll through the conversation while the
+input stays at the bottom. Ctrl+End returns to the latest output.
 
 <div align="center">
   <img src="https://dwim.sh/demo.gif" width="720" alt="A dwim session: the user types Hello!, the model thinks, and replies that it is in the dwim project and asks what to work on">
