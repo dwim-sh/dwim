@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use crate::tools::{Parameter, Signature, Tool, plural, required, string};
 
-const NAME: &str = "write";
+pub const NAME: &str = "write";
 
 pub const TOOL: Tool = Tool {
     name: NAME,

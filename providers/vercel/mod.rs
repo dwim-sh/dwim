@@ -28,6 +28,8 @@ pub const HOST: Host = Host {
     ask,
     key: KEY,
     refused: "make another in the Vercel dashboard, and give it with /login",
+    continues: false,
+    settle: None,
 };
 
 /// `model` at the gateway, with the key in the environment

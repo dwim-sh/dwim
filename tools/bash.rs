@@ -2,9 +2,12 @@
 //! the call names, for at most a timeout, and gives the model what it
 //! printed as a preview, its standard output apart from its standard
 //! error, with a line of how it ended that is always there. A command
-//! that runs to its timeout is killed, with what it started, and the
-//! model is told, so that a test that hangs or a server that was never
-//! going to end does not hold the session until the user notices. A stream
+//! still running at its timeout goes on as a job, which the `job` tool
+//! waits for, shows, or stops, so that a test that hangs or a server that
+//! was never going to end does not hold the session, and a long build is
+//! not lost for having run past it. A job is stopped, with what it
+//! started, when the tool is dropped, or when this process is told to
+//! end. A stream
 //! that outgrows its preview is shown by its start and its end, and is
 //! kept whole in a file of the tool's own, which the result names along
 //! with the line to `read` it from, so the model can get the rest with
@@ -55,7 +58,7 @@ use std::{
     collections::VecDeque,
     env,
     fs::{self, File},
-    io::{self, ErrorKind, Read, Write},
+    io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
     ops::ControlFlow,
     path::{Path, PathBuf},
     process::{self, Command, ExitStatus, Stdio},
@@ -72,7 +75,7 @@ use serde_json::Value;
 
 use crate::{
     sys,
-    tools::{Parameter, Signature, Tool, Tools, optional_number, plural, required, string},
+    tools::{Parameter, Signature, Tool, Tools, cut, optional_number, plural, required, string},
 };
 
 pub const NAME: &str = "bash";
@@ -82,7 +85,7 @@ pub const NAME: &str = "bash";
 /// `git rebase` and the like take the message they are given; no pager,
 /// so that `git log` and `git diff` print and end; and no prompt for a
 /// password or a passphrase, which could only hang.
-const ENVIRONMENT: &[(&str, &str)] = &[
+pub const ENVIRONMENT: &[(&str, &str)] = &[
     ("GIT_EDITOR", "true"),
     ("EDITOR", "true"),
     ("VISUAL", "true"),
@@ -102,13 +105,13 @@ pub const TOOL: Tool = Tool {
 
 fn signature() -> Signature {
     Signature {
-        description: "Run a shell command in the working directory and return what it printed and its exit code (a pipeline's is that of its last command to fail). Long output is cut to its start and end, and kept whole in a file the result names for `read`. A command still running at its timeout is killed. What it leaves running in the background runs on, and what that prints is kept in files the result names.".to_string(),
+        description: "Run a shell command in the working directory and return what it printed and its exit code (a pipeline's is that of its last command to fail). Long output is cut to its start and end, and kept whole in a file the result names for `read`. A command still running at its timeout goes on in the background as a job, which the job tool waits for, shows, or stops. What it leaves running in the background runs on, and what that prints is kept in files the result names.".to_string(),
         parameters: vec![
             Parameter::string("command", "The command to run."),
             Parameter::integer(
                 "timeout",
                 format!(
-                    "Seconds the command may run (default {TIMEOUT}; 0 for no limit). Give a long build or test run more."
+                    "Seconds to wait for the command before it goes on as a job (default {TIMEOUT}, at most {LONGEST}; 0 for the most). Give a long build or test run more."
                 ),
             )
             .optional(),
@@ -147,6 +150,18 @@ pub fn succeeded(text: &str) -> bool {
 /// for a build or a test run, short enough that a command that hangs, or
 /// a server that was never going to end, does not hold the session long.
 pub const TIMEOUT: u64 = 300;
+
+/// Most seconds a call may give a command, or a job call may wait.
+pub const LONGEST: u64 = 1800;
+
+/// Seconds a job call waits for the job to end unless it says otherwise.
+pub const JOB_WAIT: u64 = 60;
+
+/// How long a job that was stopped is waited for to end.
+const STOPPING: Duration = Duration::from_secs(5);
+
+/// Most characters of a job's command shown on the board of jobs.
+const JOB_COMMAND: usize = 60;
 
 /// How long after the shell has exited the pipes may stay open before
 /// what the command left running in its process group is taken to have
@@ -220,6 +235,30 @@ pub struct Bash {
     stashes: Option<usize>,
     /// What commands left running in the background, and is running yet.
     left: Vec<Left>,
+    /// The commands that went on as jobs, job 1 first.
+    jobs: Vec<Job>,
+}
+
+/// A command still running at its timeout, which goes on as a job: its
+/// streams go on being read into their files, from which the job tool
+/// shows the model what it printed since it last looked.
+struct Job {
+    command: String,
+    /// The command's process, which leads its process group.
+    pid: u32,
+    started: Instant,
+    streams: [Arc<Mutex<Stream>>; 2],
+    /// Bytes of each stream the model has been shown.
+    shown: [u64; 2],
+    /// How it ended, once it has.
+    status: Arc<Mutex<Option<String>>>,
+    exited: Arc<Mutex<Option<Instant>>>,
+    /// Whether the model has been told it ended.
+    told: bool,
+    /// Whether the plan has been told how it ended.
+    recorded: bool,
+    /// Its group held to be killed if this process is told to end.
+    held: Option<sys::process::Held>,
 }
 
 /// Tells apart the output directories of the tools of one process.
@@ -257,6 +296,7 @@ impl Default for Bash {
             retain: RETAINED,
             stashes: None,
             left: Vec::new(),
+            jobs: Vec::new(),
         }
     }
 }
@@ -283,7 +323,8 @@ impl Bash {
 
     /// The same, telling `on_progress` what the command has printed so
     /// far, every [`PROGRESS`] while it runs, and killing the command, with
-    /// what it started, when `on_progress` breaks.
+    /// what it started, when `on_progress` breaks. A command still running
+    /// at its timeout goes on as a job.
     pub fn run_with(
         &mut self,
         dir: &Path,
@@ -291,14 +332,10 @@ impl Bash {
         on_progress: Option<OnProgress>,
     ) -> Result<String, String> {
         let command = required(arguments, NAME, "command")?;
-        let timeout = match optional_number(
-            arguments,
-            "timeout",
-            "a number of seconds, or 0 for no limit",
-        )? {
-            None => Some(Duration::from_secs(TIMEOUT)),
-            Some(0) => None,
-            Some(seconds) => Some(Duration::from_secs(seconds)),
+        let timeout = match optional_number(arguments, "timeout", "a number of seconds")? {
+            None => Duration::from_secs(TIMEOUT),
+            Some(0) => Duration::from_secs(LONGEST),
+            Some(seconds) => Duration::from_secs(seconds.min(LONGEST)),
         };
         let workdir = string(arguments, "workdir").map(|workdir| dir.join(workdir));
         if let Some(dir) = &workdir
@@ -318,10 +355,10 @@ impl Bash {
         // that has it. `set` is a special builtin: an option it does not
         // know ends a shell such as dash on the spot, with status 2 and the
         // command not run, so a subshell tries it first.
-        let command = format!("(set -o pipefail) 2>/dev/null && set -o pipefail\n{command}");
+        let script = format!("(set -o pipefail) 2>/dev/null && set -o pipefail\n{command}");
         let mut shell = Command::new(&self.shell);
         shell
-            .args(["-c", &command])
+            .args(["-c", &script])
             .envs(ENVIRONMENT.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -332,40 +369,68 @@ impl Bash {
         // command started along with it, and with no controlling
         // terminal, so that nothing it runs can open the user's.
         sys::process::own_session(&mut shell);
+        let started = Instant::now();
         let mut child = shell
             .spawn()
             .map_err(|e| format!("could not run {}: {e}", self.shell.display()))?;
         let pid = child.id();
+        let held = sys::process::hold(pid);
         let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
         let stdout = Arc::new(Mutex::new(Stream::new("stdout", self)));
         let stderr = Arc::new(Mutex::new(Stream::new("stderr", self)));
         // Each pipe is read on its own thread, so that neither fills up and
         // blocks the command while the other is being read, and tells this
-        // one what it has printed so far; a third waits for the shell.
-        // This one kills the command's process group at the timeout, or
-        // when told to stop, which closes the pipes too. The readers are
-        // not of the scope: they go on reading what the command left
-        // running after the call has returned.
+        // one what it has printed so far; a third waits for the shell, and
+        // says how it ended. This one kills the command's process group
+        // when told to stop, which closes the pipes too. None of them is
+        // of the call: they go on with what the command left running, or
+        // with a job, after the call has returned.
         let (event, events) = mpsc::channel::<Event>();
         read(stdout.clone(), out, event.clone());
         read(stderr.clone(), err, event.clone());
-        let (waited, (left, killed)) = thread::scope(|s| {
-            let waiter = s.spawn(move || {
-                let waited = child.wait();
+        let status = Arc::new(Mutex::new(None::<String>));
+        let exited = Arc::new(Mutex::new(None::<Instant>));
+        {
+            let (status, exited) = (status.clone(), exited.clone());
+            let shell = self.shell.display().to_string();
+            thread::spawn(move || {
+                let ended = match child.wait() {
+                    Ok(status) => ended(status),
+                    Err(e) => format!("[error: could not wait for {shell}: {e}]"),
+                };
+                *status.lock().unwrap() = Some(ended);
+                *exited.lock().unwrap() = Some(Instant::now());
                 let _ = event.send(Event::Exited);
-                waited
             });
-            let ended = relay(&events, pid, timeout, on_progress);
-            (waiter.join().unwrap(), ended)
-        });
-        let mut status = match (waited, killed) {
-            (Ok(_), Some(Killed::Timeout)) => format!(
-                "[killed after {} s, the timeout; give a longer timeout if the command needs it, or 0 for none]",
-                timeout.unwrap_or_default().as_secs()
-            ),
-            (Ok(_), Some(Killed::Interrupted)) => INTERRUPTED.to_string(),
-            (Ok(status), None) => ended(status),
-            (Err(e), _) => format!("[error: could not wait for {}: {e}]", self.shell.display()),
+        }
+        let (left, interrupted) = match relay(&events, pid, timeout, on_progress) {
+            Relayed::TimedOut => {
+                let streams = [stdout, stderr];
+                let shown = streams.each_ref().map(|stream| {
+                    let mut stream = stream.lock().unwrap();
+                    stream.follow();
+                    stream.total
+                });
+                let job = Job {
+                    command: command.to_string(),
+                    pid,
+                    started,
+                    streams,
+                    shown,
+                    status,
+                    exited,
+                    told: false,
+                    recorded: false,
+                    held: Some(held),
+                };
+                return Ok(self.detach(job, timeout));
+            }
+            Relayed::Over { left, interrupted } => (left, interrupted),
+        };
+        drop(held);
+        let mut status = match interrupted {
+            true => INTERRUPTED.to_string(),
+            false => status.lock().unwrap().take().unwrap_or_default(),
         };
         if left {
             // What has the pipes is of the command's process group, which
@@ -386,13 +451,189 @@ impl Bash {
             Some(before) if stashes(dir) > before => format!("{STASHED}\n{status}"),
             _ => status,
         };
+        let status = self.board(None, status);
         let (stdout, stderr) = (stdout.lock().unwrap(), stderr.lock().unwrap());
         Ok(report(&stdout, &stderr, &status))
+    }
+
+    /// Makes `job`, a command still running at `timeout`, a job, and says
+    /// so with what it has printed so far.
+    fn detach(&mut self, job: Job, timeout: Duration) -> String {
+        let id = self.jobs.len() + 1;
+        let status = format!(
+            "[still running after {} s, the timeout, so it goes on as job {id}: call job with id {id} to wait for it and see what it prints from now on, or to stop it. A job is stopped when you finish: to leave a server running after that, start it in the background with nohup and &]",
+            timeout.as_secs()
+        );
+        let status = self.board(None, status);
+        let text = {
+            let (stdout, stderr) = (
+                job.streams[0].lock().unwrap(),
+                job.streams[1].lock().unwrap(),
+            );
+            report(&stdout, &stderr, &status)
+        };
+        self.jobs.push(job);
+        text
+    }
+
+    /// How many commands have gone on as jobs so far.
+    pub fn job_count(&self) -> usize {
+        self.jobs.len()
+    }
+
+    /// The command of job `id`, and whether it exited with zero, the first
+    /// time this is asked after it has ended.
+    pub fn ended_job(&mut self, id: u64) -> Option<(String, bool)> {
+        let job = self.jobs.get_mut((id as usize).checked_sub(1)?)?;
+        let status = job.status.lock().unwrap().clone()?;
+        if job.recorded {
+            return None;
+        }
+        job.recorded = true;
+        Some((job.command.clone(), status == "[exit code 0]"))
+    }
+
+    /// Waits up to `wait` for job `id` to end, or stops it, and says what
+    /// it printed since the model last looked and how it ended, if it has,
+    /// with the board of the other jobs.
+    pub fn job(&mut self, id: u64, wait: Duration, stop: bool) -> Result<String, String> {
+        let count = self.jobs.len();
+        let job = (id as usize)
+            .checked_sub(1)
+            .and_then(|at| self.jobs.get_mut(at))
+            .ok_or_else(|| match count {
+                0 => format!("there is no job {id}: there are no jobs"),
+                _ => format!("there is no job {id}: the jobs are 1 to {count}"),
+            })?;
+        if stop && !job.ended() {
+            sys::process::kill_group(job.pid);
+        }
+        let until = Instant::now() + if stop { STOPPING } else { wait };
+        while !job.ended() && Instant::now() < until {
+            thread::sleep(PROGRESS);
+        }
+        let ended = job.ended();
+        if ended {
+            job.held = None;
+            thread::sleep(PROGRESS);
+        }
+        let printed = job.since();
+        job.told |= ended;
+        let seconds = job.started.elapsed().as_secs();
+        let status = match job.status.lock().unwrap().clone() {
+            Some(status) => {
+                let seconds = job
+                    .exited
+                    .lock()
+                    .unwrap()
+                    .map_or(seconds, |at| (at - job.started).as_secs());
+                format!("[job {id} ended, {seconds} s after it started]\n{status}")
+            }
+            None => format!("[job {id} is still running, {seconds} s after it started]"),
+        };
+        let status = self.board(Some(id as usize), status);
+        Ok(match printed.is_empty() {
+            true => status,
+            false => format!("{printed}\n{status}"),
+        })
+    }
+
+    /// `status` headed by a line for each job other than `except` that is
+    /// running, or has ended since the model was last told of it.
+    fn board(&mut self, except: Option<usize>, status: String) -> String {
+        let mut lines = Vec::new();
+        for (at, job) in self.jobs.iter_mut().enumerate() {
+            let id = at + 1;
+            if Some(id) == except {
+                continue;
+            }
+            if !job.ended() {
+                let mut command = job.command.replace('\n', "; ");
+                cut(&mut command, JOB_COMMAND);
+                lines.push(format!(
+                    "[job {id} is running: {command}, {} s]",
+                    job.started.elapsed().as_secs()
+                ));
+            } else if !job.told {
+                job.told = true;
+                job.held = None;
+                lines.push(format!(
+                    "[job {id} has ended: call job with id {id} for how, and what it printed]"
+                ));
+            }
+        }
+        match lines.is_empty() {
+            true => status,
+            false => format!("{}\n{status}", lines.join("\n")),
+        }
+    }
+}
+
+impl Job {
+    /// Whether the job's command has ended.
+    fn ended(&self) -> bool {
+        self.status.lock().unwrap().is_some()
+    }
+
+    /// What the job printed since the model last looked, at most the last
+    /// [`HALF`] bytes of each stream, with standard error after a
+    /// `[stderr]` line and a note of what was left out.
+    fn since(&mut self) -> String {
+        let mut parts = Vec::new();
+        for (at, stream) in self.streams.iter().enumerate() {
+            let stream = stream.lock().unwrap();
+            let end = stream.kept;
+            let from = self.shown[at].max(end.saturating_sub(HALF as u64));
+            let mut text = String::new();
+            if from > self.shown[at] {
+                text.push_str(&format!(
+                    "[… {} bytes not shown; whole in {} …]\n",
+                    from - self.shown[at],
+                    stream.path.display()
+                ));
+            }
+            let mut bytes = Vec::new();
+            if end > from
+                && let Ok(mut file) = File::open(&stream.path)
+                && file.seek(SeekFrom::Start(from)).is_ok()
+            {
+                let _ = file.take(end - from).read_to_end(&mut bytes);
+            }
+            self.shown[at] = self.shown[at].max(end);
+            let start = match from > 0 {
+                true => char_start(&bytes),
+                false => 0,
+            };
+            text.push_str(String::from_utf8_lossy(&bytes[start..]).trim_end());
+            if stream.total > stream.kept && end == stream.retain {
+                text.push_str(&format!(
+                    "\n[the {} bytes printed past the first {} were discarded]",
+                    stream.total - stream.kept,
+                    stream.retain
+                ));
+            }
+            if let Some(error) = &stream.error {
+                text.push_str(&format!("\n[{error}]"));
+            }
+            let text = text.trim().to_string();
+            if !text.is_empty() {
+                parts.push(match at {
+                    0 => text,
+                    _ => format!("[stderr]\n{text}"),
+                });
+            }
+        }
+        parts.join("\n")
     }
 }
 
 impl Drop for Bash {
     fn drop(&mut self) {
+        for job in &self.jobs {
+            if !job.ended() {
+                sys::process::kill_group(job.pid);
+            }
+        }
         // More than once, for a moment, while any of it still has a pipe
         // open: a process forked while its group was being killed is not
         // killed with it.
@@ -539,36 +780,39 @@ enum Event {
     Exited,
 }
 
-/// Why a command was killed.
-enum Killed {
-    /// It was still running at its timeout.
-    Timeout,
-    /// What was told of its progress answered to stop it.
-    Interrupted,
+/// How the relay of a command's progress ended.
+enum Relayed {
+    /// The command was still running at its timeout, and goes on.
+    TimedOut,
+    /// The command is over: whether it left something running with the
+    /// pipes open, and whether it was killed because what was told of its
+    /// progress answered to stop it.
+    Over { left: bool, interrupted: bool },
 }
 
 /// Passes what the streams of a command tell of as they are read, through
 /// `events`, to `on_progress`, as both streams together, every
 /// [`PROGRESS`], until the command is over: its shell has exited, and both
-/// streams are read to their ends. Kills the process group `group`, which
-/// is the command and what it started, when the shell is still running at
-/// `timeout` or `on_progress` breaks, and returns which. Also returns
-/// whether it ended sooner than the command did, with the pipes still
-/// open after the shell had exited: for [`GRACE`] with something of the
-/// group still running, which has them, or for [`CAUGHT_UP`] with nothing.
+/// streams are read to their ends; or until `timeout`, if the shell is
+/// still running then, when the command goes on. Kills the process group
+/// `group`, which is the command and what it started, when `on_progress`
+/// breaks. Says whether it ended sooner than the command did, with the
+/// pipes still open after the shell had exited: for [`GRACE`] with
+/// something of the group still running, which has them, or for
+/// [`CAUGHT_UP`] with nothing.
 fn relay(
     events: &mpsc::Receiver<Event>,
     group: u32,
-    timeout: Option<Duration>,
+    timeout: Duration,
     mut on_progress: Option<OnProgress>,
-) -> (bool, Option<Killed>) {
+) -> Relayed {
     // Each stream's last word, and when the sink last heard.
     let mut streams: [Option<Progress>; 2] = [None, None];
     let mut latest = 0;
     let mut told = None::<Instant>;
     let start = Instant::now();
     let mut exited = None::<Instant>;
-    let mut killed = None::<Killed>;
+    let mut interrupted = false;
     loop {
         match events.recv_timeout(PROGRESS) {
             Ok(Event::Printed(progress)) => {
@@ -586,15 +830,17 @@ fn relay(
             }
             Ok(Event::Exited) => exited = Some(Instant::now()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return (false, killed),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Relayed::Over {
+                    left: false,
+                    interrupted,
+                };
+            }
         }
-        if killed.is_none()
-            && exited.is_none()
-            && timeout.is_some_and(|timeout| start.elapsed() >= timeout)
-        {
-            killed = Some(Killed::Timeout);
+        if !interrupted && exited.is_none() && start.elapsed() >= timeout {
+            return Relayed::TimedOut;
         }
-        if killed.is_none()
+        if !interrupted
             && let Some(sink) = on_progress.as_mut()
             && told.is_none_or(|told| told.elapsed() >= PROGRESS)
         {
@@ -607,20 +853,23 @@ fn relay(
                 bytes: total(|p| p.bytes),
             });
             if flow.is_break() {
-                killed = Some(Killed::Interrupted);
+                interrupted = true;
             }
             told = Some(Instant::now());
         }
         // Killed again each time round, for as long as something is left
         // of the group: a process forked while the group was being killed
         // is not killed with it, and would go on holding the pipes.
-        if killed.is_some() && sys::process::group_alive(group) {
+        if interrupted && sys::process::group_alive(group) {
             sys::process::kill_group(group);
         }
         if let Some(exited) = exited {
             let since = exited.elapsed();
             if since >= CAUGHT_UP || since >= GRACE && sys::process::group_alive(group) {
-                return (true, killed);
+                return Relayed::Over {
+                    left: true,
+                    interrupted,
+                };
             }
         }
     }
@@ -1023,38 +1272,28 @@ mod tests {
     }
 
     #[test]
-    fn kills_a_command_at_its_timeout() {
-        // Timed loosely: on a loaded machine the shell may start late, so
-        // what matters is that the command is killed, and long before it
-        // would have ended by itself.
+    fn makes_a_command_still_running_at_its_timeout_a_job() {
         let mut bash = Bash::default();
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         let output = run(
             &mut bash,
             &serde_json::json!({
-                "command": "echo start; sleep 60; echo end",
-                "timeout": 2
+                "command": "echo start; sleep 3; echo end",
+                "timeout": 1
             }),
         );
-        assert!(start.elapsed() < Duration::from_secs(30));
+        assert!(start.elapsed() < Duration::from_secs(3), "{output}");
+        assert!(output.starts_with("start\n"), "{output}");
         assert!(!output.contains("end"), "{output}");
-        assert!(
-            output.ends_with(
-                "[killed after 2 s, the timeout; give a longer timeout if the command needs it, or 0 for none]"
-            ),
-            "{output}"
+        assert!(output.contains("goes on as job 1"), "{output}");
+        let output = bash.job(1, Duration::from_secs(30), false).unwrap();
+        assert!(output.starts_with("end\n[job 1 ended"), "{output}");
+        assert!(output.ends_with("[exit code 0]"), "{output}");
+        assert_eq!(
+            bash.job(1, Duration::ZERO, false).unwrap().lines().last(),
+            Some("[exit code 0]")
         );
-        // What the command started goes with it, so the pipes close.
-        let start = std::time::Instant::now();
-        let output = run(
-            &mut bash,
-            &serde_json::json!({
-                "command": "sleep 60 & sleep 60",
-                "timeout": "2"
-            }),
-        );
-        assert!(start.elapsed() < Duration::from_secs(30));
-        assert!(output.ends_with(", or 0 for none]"), "{output}");
+        assert!(bash.job(2, Duration::ZERO, false).is_err());
         assert_eq!(
             run(
                 &mut bash,
@@ -1069,6 +1308,66 @@ mod tests {
             )
             .starts_with("error: 'timeout' is")
         );
+    }
+
+    #[test]
+    fn stops_a_job_with_what_it_started() {
+        let mut bash = Bash::default();
+        let output = run(
+            &mut bash,
+            &serde_json::json!({ "command": "sleep 60 & echo $!; sleep 60", "timeout": 1 }),
+        );
+        assert!(output.contains("goes on as job 1"), "{output}");
+        let child: u32 = output.lines().next().unwrap().parse().unwrap();
+        let start = Instant::now();
+        let output = bash.job(1, Duration::ZERO, true).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(
+            output.ends_with("[killed by signal 9 (SIGKILL)]"),
+            "{output}"
+        );
+        let start = Instant::now();
+        while sys::process::alive(child) && start.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!sys::process::alive(child));
+    }
+
+    #[test]
+    fn says_which_jobs_run_and_once_which_ended() {
+        let mut bash = Bash::default();
+        run(
+            &mut bash,
+            &serde_json::json!({ "command": "sleep 2", "timeout": 1 }),
+        );
+        let output = sh("true", &mut bash);
+        assert!(
+            output.starts_with("[job 1 is running: sleep 2, "),
+            "{output}"
+        );
+        assert!(output.ends_with("[exit code 0]"), "{output}");
+        thread::sleep(Duration::from_secs(3));
+        assert_eq!(
+            sh("true", &mut bash),
+            "[job 1 has ended: call job with id 1 for how, and what it printed]\n[exit code 0]"
+        );
+        assert_eq!(sh("true", &mut bash), "[exit code 0]");
+    }
+
+    #[test]
+    fn kills_the_jobs_it_leaves() {
+        let mut bash = Bash::default();
+        let output = run(
+            &mut bash,
+            &serde_json::json!({ "command": "echo $$; sleep 60", "timeout": 1 }),
+        );
+        let pid: u32 = output.lines().next().unwrap().parse().unwrap();
+        drop(bash);
+        let start = Instant::now();
+        while sys::process::alive(pid) && start.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!sys::process::alive(pid));
     }
 
     /// Waits for `done` to hold, for at most half a minute.
@@ -1415,13 +1714,13 @@ mod tests {
     }
 
     #[test]
-    fn times_out_a_command_that_closes_its_output() {
+    fn makes_a_job_of_a_command_that_closes_its_output() {
         let mut bash = Bash::default();
         let output = run(
             &mut bash,
             &serde_json::json!({ "command": "exec >&- 2>&-; sleep 30", "timeout": 1 }),
         );
-        assert!(output.contains("[killed after 1 s"), "{output}");
+        assert!(output.contains("goes on as job 1"), "{output}");
     }
 
     #[test]

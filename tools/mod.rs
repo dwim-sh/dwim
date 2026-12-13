@@ -1,9 +1,13 @@
 //! The tools the model can call: `bash`, which runs a shell command,
-//! `read`, which gives it a file a page at a time, `edit`, which replaces
-//! a string in a file with another, `write`, which writes a file whole,
+//! `job`, which waits for one that went on past its timeout, `read`,
+//! which gives it a file a page at a time, `edit`, which replaces a
+//! string in a file with another, `write`, which writes a file whole,
 //! `grep`, which searches files for a pattern, `glob`, which lists the
 //! files whose paths match one, and `plan` and `done`, which lay out the
-//! plan of the work and finish a step of it. Each is a [`Tool`]: the signature the
+//! plan of the work and finish a step of it. With [`Toolset::Python`] the
+//! model has `python` in place of the first seven: its code runs in a
+//! Python process kept for the session, with helpers for the same work.
+//! Each is a [`Tool`]: the signature the
 //! system prompt declares it with, whether it can change files, how a call
 //! reads on screen, and what it does. The tools work in the directory the
 //! agent does: a path a call gives is taken from there.
@@ -14,7 +18,9 @@ mod done;
 mod edit;
 mod glob;
 mod grep;
+mod job;
 pub mod plan;
+pub mod python;
 pub mod read;
 mod write;
 
@@ -26,7 +32,7 @@ use std::{
 use serde_json::Value;
 
 pub use crate::tools::call::ToolCall;
-use crate::tools::{bash::Bash, plan::Plan};
+use crate::tools::{bash::Bash, plan::Plan, python::Python};
 
 /// A tool: what the model is told of it, and what it does.
 pub struct Tool {
@@ -43,8 +49,9 @@ pub struct Tool {
 }
 
 /// The tools, in the order the system prompt lists them.
-static TOOLS: [Tool; 8] = [
+static TOOLS: [Tool; 9] = [
     bash::TOOL,
+    job::TOOL,
     read::TOOL,
     edit::TOOL,
     write::TOOL,
@@ -54,14 +61,57 @@ static TOOLS: [Tool; 8] = [
     done::TOOL,
 ];
 
-/// The tool called `name`.
-fn tool(name: &str) -> Option<&'static Tool> {
-    TOOLS.iter().find(|tool| tool.name == name)
+/// The tools with [`Toolset::Python`], in the order the system prompt
+/// lists them.
+static PYTHON_TOOLS: [Tool; 3] = [python::TOOL, plan::TOOL, done::TOOL];
+
+/// Which tools the model is given.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Toolset {
+    /// A tool for each kind of work: bash, read, edit and the rest.
+    #[default]
+    Separate,
+    /// `python`, whose code does the work through helpers, with `plan` and
+    /// `done`.
+    Python,
 }
 
-/// The tools' signatures, one per line, as the system prompt lists them.
-pub fn signatures() -> String {
+impl Toolset {
+    fn tools(self) -> &'static [Tool] {
+        match self {
+            Toolset::Separate => &TOOLS,
+            Toolset::Python => &PYTHON_TOOLS,
+        }
+    }
+}
+
+impl std::str::FromStr for Toolset {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "separate" => Ok(Toolset::Separate),
+            "python" => Ok(Toolset::Python),
+            _ => Err(format!(
+                "no set of tools is called '{text}': there are separate and python"
+            )),
+        }
+    }
+}
+
+/// The tool called `name`, of either set: to describe a call, and to tell
+/// what it can do, whichever set the model was given.
+fn tool(name: &str) -> Option<&'static Tool> {
     TOOLS
+        .iter()
+        .chain(PYTHON_TOOLS.iter())
+        .find(|tool| tool.name == name)
+}
+
+/// The signatures of the tools of `set`, one per line, as the system
+/// prompt lists them.
+pub fn signatures(set: Toolset) -> String {
+    set.tools()
         .iter()
         .map(|tool| (tool.signature)().json(tool.name))
         .collect::<Vec<_>>()
@@ -121,6 +171,14 @@ impl Parameter {
         }
     }
 
+    /// A parameter that is true or false.
+    fn boolean(name: &'static str, description: impl Into<String>) -> Self {
+        Self {
+            kind: "boolean",
+            ..Self::string(name, description)
+        }
+    }
+
     /// An integer parameter.
     fn integer(name: &'static str, description: impl Into<String>) -> Self {
         Self {
@@ -176,7 +234,11 @@ impl Signature {
 /// The tools, working in a directory, with what they keep between calls.
 pub struct Tools {
     dir: PathBuf,
+    /// The tools the model was given, the only ones a call of its may run.
+    set: Toolset,
     bash: Bash,
+    /// The Python process of `python`, once a call has started it.
+    python: Option<Python>,
     /// The plan of the work, as the model has laid it out.
     plan: Plan,
 }
@@ -187,7 +249,9 @@ impl Tools {
     pub fn new(dir: &Path) -> Self {
         Self {
             dir: dir.to_path_buf(),
+            set: Toolset::Separate,
             bash: Bash::default(),
+            python: None,
             plan: Plan::default(),
         }
     }
@@ -208,6 +272,19 @@ impl Tools {
         self.bash.set_shell(shell);
     }
 
+    /// Gives the model the tools of `set`, and no others.
+    pub fn set_toolset(&mut self, set: Toolset) {
+        self.set = set;
+    }
+
+    /// Whether calling `call` again can give another result than it just
+    /// did, though nothing else changed: a `python` call, whose process
+    /// keeps what earlier code left, or a `job` call, which waits for more
+    /// of a command still running. Such a call is not refused as a repeat.
+    pub fn may_differ(&self, call: &ToolCall) -> bool {
+        call.name == python::NAME || call.name == job::NAME
+    }
+
     /// Whether a call can change files, as one of `bash`, `edit` or
     /// `write` can: what it did change, the files tell.
     pub fn changes(&self, call: &ToolCall) -> bool {
@@ -225,20 +302,58 @@ impl Tools {
     /// runs has printed, as it runs, and killing the command when
     /// `on_progress` breaks; a call of another tool tells it nothing.
     pub fn run_with(&mut self, call: &ToolCall, on_progress: Option<bash::OnProgress>) -> String {
-        let Some(tool) = tool(&call.name) else {
+        let Some(tool) = self.set.tools().iter().find(|tool| tool.name == call.name) else {
             return shown(Err(format!("unknown tool '{}'", call.name)));
         };
+        if empty(&call.arguments) {
+            return shown(Err(unsent(tool)));
+        }
+        shown(self.execute(tool, &call.arguments, on_progress))
+    }
+
+    /// Runs `tool` with `arguments`, and notes for the plan a command that
+    /// ran to its end, or a job seen to end. A command that goes on as a
+    /// job is noted once the job tells it has ended.
+    fn execute(
+        &mut self,
+        tool: &Tool,
+        arguments: &Value,
+        on_progress: Option<bash::OnProgress>,
+    ) -> Result<String, String> {
+        let jobs = self.bash.job_count();
         let result = if tool.name == bash::NAME {
-            self.bash.run_with(&self.dir, &call.arguments, on_progress)
+            self.bash.run_with(&self.dir, arguments, on_progress)
         } else {
-            (tool.run)(self, &call.arguments)
+            (tool.run)(self, arguments)
         };
         if let Ok(text) = &result
-            && let Some(command) = bash::command(tool, &call.arguments)
+            && let Some(command) = bash::command(tool, arguments)
+            && self.bash.job_count() == jobs
         {
             self.plan.ran(command, bash::succeeded(text));
         }
-        shown(result)
+        if result.is_ok()
+            && tool.name == job::NAME
+            && let Some(id) = number(arguments, "id")
+            && let Some((command, passed)) = self.bash.ended_job(id)
+        {
+            self.plan.ran(&command, passed);
+        }
+        result
+    }
+
+    /// Runs `name`, one of `bash`, `job`, `edit` and `write`, for the code
+    /// of a `python` call: the same tools as the separate set has, so that
+    /// both sets run commands and change files the same way.
+    fn for_python(&mut self, name: &str, arguments: &Value) -> Result<String, String> {
+        let tool = TOOLS
+            .iter()
+            .find(|tool| {
+                tool.name == name
+                    && [bash::NAME, job::NAME, edit::NAME, write::NAME].contains(&name)
+            })
+            .ok_or_else(|| format!("the python helpers have no tool '{name}'"))?;
+        self.execute(tool, arguments, None)
     }
 
     /// Notes for the step of the plan under way that the file at `path`
@@ -264,6 +379,29 @@ pub fn describe(call: &ToolCall) -> String {
     tool(&call.name)
         .and_then(|tool| (tool.describe)(&call.arguments))
         .unwrap_or_else(|| call.arguments.to_string())
+}
+
+/// Whether a call came with no arguments at all.
+pub fn empty(arguments: &Value) -> bool {
+    arguments.is_null()
+        || arguments
+            .as_object()
+            .is_some_and(|fields| fields.is_empty())
+}
+
+fn unsent(tool: &Tool) -> String {
+    let needed: Vec<String> = (tool.signature)()
+        .parameters
+        .iter()
+        .filter(|p| p.required)
+        .map(|p| format!("'{}'", p.name))
+        .collect();
+    format!(
+        "this call to {} reached the tools with no arguments, so it was not run. If you wrote them, they were lost on the way: call {} again with {}, each as a parameter of the call.",
+        tool.name,
+        tool.name,
+        needed.join(" and ")
+    )
 }
 
 /// The string argument `key`, which `tool` needs.
@@ -387,25 +525,65 @@ mod tests {
         );
         assert!(
             tools
-                .run(&call(r#"{"name": "bash", "arguments": {}}"#))
+                .run(&call(r#"{"name": "bash", "arguments": {"cmd": "ls"}}"#))
                 .starts_with("error: bash needs")
         );
         assert!(
             tools
-                .run(&call(r#"{"name": "read", "arguments": {}}"#))
+                .run(&call(r#"{"name": "read", "arguments": {"file": "a"}}"#))
                 .starts_with("error: read needs")
         );
     }
 
     #[test]
+    fn notes_a_check_that_went_on_as_a_job_once_the_job_ends() {
+        let mut tools = Tools::new(Path::new("."));
+        tools.plan.lay(vec!["change".to_string()], None);
+        tools.changed("a.rs");
+        let slow =
+            call(r#"{"name": "bash", "arguments": {"command": "sleep 2; true", "timeout": 1}}"#);
+        let detached = tools.run(&slow);
+        assert!(detached.contains("job 1"), "{detached}");
+        assert_eq!(tools.plan().steps()[0].check, None);
+        let wait = call(r#"{"name": "job", "arguments": {"id": 1, "wait": 30}}"#);
+        let ended = tools.run(&wait);
+        assert!(ended.contains("ended"), "{ended}");
+        assert!(tools.plan().steps()[0].check.as_ref().unwrap().passed);
+    }
+
+    #[test]
+    fn runs_only_the_tools_of_the_set_the_model_was_given() {
+        let mut tools = Tools::new(Path::new("."));
+        let python = call(r#"{"name": "python", "arguments": {"code": "print(1)"}}"#);
+        assert!(tools.run(&python).starts_with("error: unknown tool"));
+        tools.set_toolset(Toolset::Python);
+        let read = call(r#"{"name": "read", "arguments": {"path": "Cargo.toml"}}"#);
+        assert!(tools.run(&read).starts_with("error: unknown tool"));
+    }
+
+    #[test]
+    fn tells_of_a_call_whose_arguments_were_lost() {
+        let dir = std::env::temp_dir();
+        let mut tools = Tools::new(&dir);
+        let output = tools.run(&call(r#"{"name": "edit", "arguments": {}}"#));
+        assert!(output.contains("no arguments"), "{output}");
+        assert!(
+            output.contains("'path'") && output.contains("'old_string'"),
+            "{output}"
+        );
+    }
+
+    #[test]
     fn lists_the_tools() {
-        let signatures = signatures();
-        assert_eq!(signatures.lines().count(), TOOLS.len());
-        for (line, tool) in signatures.lines().zip(&TOOLS) {
-            let signature: Value = serde_json::from_str(line).unwrap();
-            assert_eq!(signature["type"], "function");
-            assert_eq!(signature["function"]["name"], tool.name);
-            assert!(signature["function"]["parameters"]["required"].is_array());
+        for set in [Toolset::Separate, Toolset::Python] {
+            let signatures = signatures(set);
+            assert_eq!(signatures.lines().count(), set.tools().len());
+            for (line, tool) in signatures.lines().zip(set.tools()) {
+                let signature: Value = serde_json::from_str(line).unwrap();
+                assert_eq!(signature["type"], "function");
+                assert_eq!(signature["function"]["name"], tool.name);
+                assert!(signature["function"]["parameters"]["required"].is_array());
+            }
         }
         // As Python's json.dumps writes it, which the template's tojson
         // does, with the constants the tools work by in the prose.

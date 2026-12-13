@@ -77,6 +77,14 @@ pub struct Host {
     pub key: &'static str,
     /// What to do about a key the host refuses.
     pub refused: &'static str,
+    /// Whether the host goes on with a reply from what it is given of
+    /// it, so that a thought cut at its budget is continued with its
+    /// closing, and the prompt it has cached is kept, rather than asked
+    /// for again whole.
+    pub continues: bool,
+    /// What to wait for, at the host at `url` asked with `key`, before a
+    /// thought cut at its budget is continued, if anything.
+    pub settle: Option<fn(agent: &Agent, url: &str, key: &str)>,
 }
 
 /// Tokens of conversation a session has room for unless told: half of
@@ -127,6 +135,9 @@ pub struct Hosted {
     effort: Effort,
     /// Whether the host has refused to have the model not reason.
     reasons: bool,
+    /// Whether a thought cut at its budget is continued from where it
+    /// was: where the host continues, until it refuses a continuation.
+    continues: bool,
     capacity: usize,
     sampling: Sampling,
     stats: Stats,
@@ -162,6 +173,7 @@ impl Hosted {
             tagged: false,
             effort: model.effort(effort),
             reasons: false,
+            continues: host.continues,
             capacity: context.unwrap_or(CONTEXT),
             sampling: Sampling {
                 temperature: temperature.unwrap_or(model.sampling().temperature),
@@ -216,11 +228,15 @@ impl Hosted {
     /// most `limit` tokens, reasoned at `effort`, streaming it to
     /// `on_chunk`, and counts what it took. A thought that runs to the
     /// tokens of `ending`, if it has an ending, is ended with the closing
-    /// there, as the model's own: the reply is asked for again, without
-    /// a thought, or with the least of one where the host refuses that,
-    /// to go on from the thought so far and the closing. A thought of
-    /// that reply, if it has one, is ended the same way, [`ENDINGS`]
-    /// times in all.
+    /// there, as the model's own, and the reply is asked for again, of
+    /// as many fewer tokens as the thought so far takes. Where the host
+    /// continues a reply, it is asked to go on from the thought and the
+    /// closing, as the reply's own, so that it keeps the prompt it has
+    /// cached; a host that refuses that is asked the other way from then
+    /// on. Otherwise the thought and the closing follow the message, and
+    /// the reply is asked for without a thought, or with the least of one
+    /// where the host refuses that. A thought of that reply, if it has
+    /// one, is ended the same way, [`ENDINGS`] times in all.
     fn complete(
         &mut self,
         messages: (Vec<Value>, Vec<Value>),
@@ -254,10 +270,22 @@ impl Hosted {
             // A reply has to come of the thought, so the one after the
             // last ending is let run.
             let most = most.filter(|_| endings < ENDINGS);
-            let (outcome, over) = if endings == 0 {
-                self.ask_within(&body, self.thinking(true), most, &mut on_chunk)?
+            let continuing = endings > 0 && self.continuing();
+            let asked_for = if endings == 0 || continuing {
+                self.ask_within(&body, self.thinking(endings == 0), most, &mut on_chunk)
             } else {
-                self.ask_unthinking(&mut body, most, &mut on_chunk)?
+                self.ask_unthinking(&mut body, most, &mut on_chunk)
+            };
+            let (outcome, over) = match asked_for {
+                Err(failure) if continuing && failure.refused => {
+                    self.continues = false;
+                    if let Some(messages) = body["messages"].as_array_mut() {
+                        messages.pop();
+                    }
+                    self.follow_message(&mut body, &asked, &thought);
+                    continue;
+                }
+                asked_for => asked_for?,
             };
             if endings > 0 && !outcome.thought.trim().is_empty() {
                 thought.push_str("\n\n");
@@ -282,12 +310,45 @@ impl Hosted {
                     ..outcome
                 });
             }
-            if let Some(last) = body["messages"]
-                .as_array_mut()
-                .and_then(|messages| messages.last_mut())
-            {
-                last["content"] = Value::String(format!("{asked}\n\n{}", ended(&thought)));
+            body["max_tokens"] = json!(
+                limit
+                    .saturating_sub(thought.len().div_ceil(THOUGHT_BYTES))
+                    .clamp(1, MAX_REPLY)
+            );
+            if !self.continuing() {
+                self.follow_message(&mut body, &asked, &thought);
+                continue;
             }
+            if let Some(settle) = self.host.settle {
+                settle(&self.agent, &self.url, &self.key);
+            }
+            let start = self.model.thought_to_continue(&thought);
+            if let Some(messages) = body["messages"].as_array_mut() {
+                if endings > 1 {
+                    messages.pop();
+                }
+                messages.push(json!({ "role": "assistant", "content": "", "reasoning": start }));
+            }
+            (self.host.ask)(&mut body, &self.sampling, Some(effort));
+        }
+    }
+
+    /// Whether a thought cut at its budget is continued from where it was:
+    /// where the host continues a reply, has not refused to, and the
+    /// model's thought opens in the prompt.
+    fn continuing(&self) -> bool {
+        self.continues && self.model.opens_thought()
+    }
+
+    /// Puts the thought so far, ended, after `asked`, the message the
+    /// reply is to, in the last message of `body`, to be asked for the
+    /// reply again without a thought.
+    fn follow_message(&self, body: &mut Value, asked: &str, thought: &str) {
+        if let Some(last) = body["messages"]
+            .as_array_mut()
+            .and_then(|messages| messages.last_mut())
+        {
+            last["content"] = Value::String(format!("{asked}\n\n{}", ended(thought)));
         }
     }
 
@@ -555,13 +616,16 @@ impl Provider for Hosted {
             thought: outcome.thought.clone(),
         };
         let state = self.after(chat, reply, outcome.usage);
+        let capped = outcome.cut && room > MAX_REPLY;
         Ok(Completion {
             reply: Reply {
                 calls: outcome.calls,
-                cut: outcome.cut,
+                cut: outcome.cut && !capped,
                 thought_ended: outcome.thought_ended,
                 provider: outcome.provider,
                 retried: outcome.retried,
+                capped,
+                unfinished: outcome.unfinished.filter(|_| capped),
             },
             text: outcome.text,
             thought: outcome.thought,
@@ -770,15 +834,50 @@ mod tests {
     }
 
     fn provider_at(model: Model, replies: Vec<String>) -> (Hosted, thread::JoinHandle<Vec<Value>>) {
+        hosted_at(&openrouter::HOST, model, replies)
+    }
+
+    /// The user's own server, as it is asked, but not waited on: the
+    /// server of these tests answers requests for replies alone.
+    static ENDPOINT: Host = Host {
+        settle: None,
+        ..endpoint::HOST
+    };
+
+    /// A thought that runs past a limit of two tokens, and an answer that
+    /// never comes of it.
+    fn thinking_long() -> String {
+        let thinking: Vec<Value> = (0..50)
+            .map(|_| json!({ "reasoning": "Let me reconsider. " }))
+            .chain([json!({ "content": "Never said." })])
+            .collect();
+        events(&thinking)
+    }
+
+    /// Asks `provider` for a reply to "Fix it." with a thought of two
+    /// tokens at most.
+    fn reply_thinking_briefly(provider: &mut Hosted) -> Completion {
+        let chat = Chat {
+            system: "Be brief.".to_string(),
+            turns: vec![Turn::User("Fix it.".to_string())],
+        };
+        let generation = Generation {
+            reserve: 0,
+            thought_limit: Some(2),
+            closing: Some("I will decide now.".to_string()),
+        };
+        provider
+            .reply(&chat, &generation, |_| ControlFlow::Continue(()))
+            .unwrap()
+    }
+
+    fn hosted_at(
+        host: &'static Host,
+        model: Model,
+        replies: Vec<String>,
+    ) -> (Hosted, thread::JoinHandle<Vec<Value>>) {
         let (url, serving) = server(replies);
-        let mut provider = Hosted::new(
-            &openrouter::HOST,
-            "key".to_string(),
-            model,
-            Effort::Xhigh,
-            None,
-            None,
-        );
+        let mut provider = Hosted::new(host, "key".to_string(), model, Effort::Xhigh, None, None);
         provider.url = url;
         (provider, serving)
     }
@@ -1042,6 +1141,85 @@ mod tests {
     }
 
     #[test]
+    fn a_thought_that_runs_to_its_limit_is_continued_from_where_it_was_at_a_server_that_continues()
+    {
+        // The chat template of each model writes the thought sent back
+        // into the prompt closed once: Qwen3.8's closes it itself, and
+        // Qwen4's leaves it open where the reply is empty.
+        for (model, closed) in [(Model::Qwen35b, true), (Model::Qwen27b, false)] {
+            let (mut provider, serving) = hosted_at(
+                &ENDPOINT,
+                model,
+                vec![thinking_long(), events(&[json!({ "content": "Done." })])],
+            );
+            provider.capacity = 4_000;
+            let completion = reply_thinking_briefly(&mut provider);
+            let asked = serving.join().unwrap();
+
+            assert_eq!(completion.text, "Done.");
+            assert!(completion.reply.thought_ended);
+            assert_eq!(asked.len(), 2);
+            let first = asked[0]["messages"].as_array().unwrap();
+            let second = asked[1]["messages"].as_array().unwrap();
+            assert_eq!(second[..first.len()], first[..]);
+            assert_eq!(second.len(), first.len() + 1);
+            let last = second.last().unwrap();
+            assert_eq!(last["role"], "assistant");
+            let thought = "Let me reconsider.\n\nI will decide now.";
+            let sent = match closed {
+                true => format!("{thought}\n</think>\n\n"),
+                false => thought.to_string(),
+            };
+            assert_eq!(last["reasoning_content"], sent.as_str(), "{model}");
+            assert_eq!(asked[1]["continue_final_message"], true);
+            assert_eq!(asked[1]["add_generation_prompt"], false);
+            assert_eq!(
+                asked[1]["chat_template_kwargs"],
+                asked[0]["chat_template_kwargs"]
+            );
+            assert!(
+                asked[1]["max_tokens"].as_u64() < asked[0]["max_tokens"].as_u64(),
+                "{asked:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_server_that_refuses_to_continue_a_reply_is_asked_the_other_way_from_then_on() {
+        let (mut provider, serving) = hosted_at(
+            &ENDPOINT,
+            Model::Qwen35b,
+            vec![
+                thinking_long(),
+                refusal("continue_final_message is not supported"),
+                events(&[json!({ "content": "Done." })]),
+                thinking_long(),
+                events(&[json!({ "content": "Done again." })]),
+            ],
+        );
+        let completion = reply_thinking_briefly(&mut provider);
+        assert_eq!(completion.text, "Done.");
+        let again = reply_thinking_briefly(&mut provider);
+        assert_eq!(again.text, "Done again.");
+        let asked = serving.join().unwrap();
+
+        assert_eq!(asked.len(), 5);
+        for at in [2, 4] {
+            let last = asked[at]["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(last["role"], "user", "{at}");
+            assert!(
+                last["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Let me reconsider."),
+                "{at}"
+            );
+            assert_eq!(asked[at].get("continue_final_message"), None, "{at}");
+            assert_eq!(asked[at].get("add_generation_prompt"), None, "{at}");
+        }
+    }
+
+    #[test]
     fn a_thought_of_the_reply_asked_again_is_held_to_the_limit_too() {
         // The provider has the model think past the limit however it
         // is asked: its thought is ended each time, and the last reply
@@ -1087,6 +1265,93 @@ mod tests {
         let content = last["content"].as_str().unwrap();
         assert_eq!(content.matches("Fix it.").count(), 1, "{content}");
         assert_eq!(content.matches("I will decide now.").count(), 3);
+    }
+
+    fn capped_at_the_limit() -> String {
+        let call = json!({ "choices": [{ "delta": { "tool_calls": [{ "index": 0, "function": {
+            "name": "write",
+            "arguments": "{\"path\": \"big.txt\", \"content\": \"aaaa"
+        } }] } }] });
+        let end = json!({ "choices": [{ "delta": {}, "finish_reason": "length" }] });
+        format!("data: {call}\n\ndata: {end}\n\ndata: [DONE]\n\n")
+    }
+
+    #[test]
+    fn a_reply_cut_at_the_most_one_reply_may_have_is_not_taken_for_a_full_context() {
+        let (mut provider, serving) = provider(vec![capped_at_the_limit()]);
+        let chat = Chat {
+            system: "Be brief.".to_string(),
+            turns: vec![Turn::User("Write it.".to_string())],
+        };
+        let generation = Generation {
+            reserve: 0,
+            thought_limit: None,
+            closing: None,
+        };
+        let completion = provider
+            .reply(&chat, &generation, |_| ControlFlow::Continue(()))
+            .unwrap();
+        serving.join().unwrap();
+
+        assert!(completion.reply.capped);
+        assert!(!completion.reply.cut);
+        assert_eq!(completion.reply.unfinished.as_deref(), Some("write"));
+    }
+
+    #[test]
+    fn a_reply_cut_for_room_in_a_small_context_is_cut() {
+        let (mut provider, serving) = provider(vec![capped_at_the_limit()]);
+        provider.capacity = 4096;
+        let chat = Chat {
+            system: "Be brief.".to_string(),
+            turns: vec![Turn::User("Write it.".to_string())],
+        };
+        let generation = Generation {
+            reserve: 0,
+            thought_limit: None,
+            closing: None,
+        };
+        let completion = provider
+            .reply(&chat, &generation, |_| ControlFlow::Continue(()))
+            .unwrap();
+        serving.join().unwrap();
+
+        assert!(completion.reply.cut);
+        assert!(!completion.reply.capped);
+    }
+
+    #[test]
+    fn the_model_is_told_its_call_was_too_long_and_the_conversation_is_kept() {
+        let (provider, serving) = provider(vec![
+            capped_at_the_limit(),
+            events(&[json!({ "content": "I will write it in parts." })]),
+        ]);
+        let dir = std::env::temp_dir();
+        let mut harness = crate::harness::Harness::new(
+            crate::providers::conversation::Conversation::new(provider),
+            &dir,
+            |_| Ok(()),
+        )
+        .unwrap();
+        let mut events = Vec::new();
+        harness
+            .send("Write big.txt.", |event| {
+                events.push(format!("{event:?}"));
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        let asked = serving.join().unwrap();
+
+        assert_eq!(asked.len(), 2);
+        let last = asked[1]["messages"].as_array().unwrap().last().unwrap();
+        let told = last["content"].as_str().unwrap();
+        assert!(told.contains("a call to write"), "{told}");
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.contains("Compact") || event == "Cut"),
+            "{events:?}"
+        );
     }
 
     #[test]

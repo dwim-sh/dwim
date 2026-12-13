@@ -37,6 +37,7 @@
 //! session's tokens went.
 
 pub mod compaction;
+mod monitor;
 mod snapshot;
 mod steering;
 mod transcript;
@@ -48,13 +49,17 @@ use std::{
     ops::ControlFlow,
     path::{Path, PathBuf},
     process::Command,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
-    harness::{snapshot::Snapshot, steering::Feature},
+    harness::{
+        monitor::{Monitor, Step},
+        snapshot::Snapshot,
+        steering::Feature,
+    },
     model::{Chunk, Effort, Model, Session, Turn},
-    tools::{ToolCall, Tools, bash, plan::Plan, read},
+    tools::{ToolCall, Tools, Toolset, bash, plan::Plan, python, read},
 };
 
 pub use crate::harness::{steering::Steering, transcript::Transcript};
@@ -101,7 +106,11 @@ pub const THINKING_BUDGET: Option<usize> = Some(2048);
 /// by another call. A hundred is far past what a task's worth of calls
 /// takes. Under a plan they are counted from the start of the step under
 /// way: a turn of five steps took 94 calls to its fifth, and was stopped
-/// in the middle of it.
+/// in the middle of it. A turn no one is there to read, in auto mode, is
+/// not stopped by its count: asked for an account there, a model told to
+/// end with DONE ended one with it, under the work it said remained, and
+/// the run ended there (dwim-evals, December 2026). The monitor still
+/// stops a turn going round in circles.
 pub const MAX_CALLS: usize = 100;
 
 /// Tool calls in a row without one that changed a file, after
@@ -116,12 +125,18 @@ pub const NUDGE_AFTER: usize = 20;
 /// [`NUDGE_AFTER`] calls without a change: a reminder, which it may follow
 /// with a change or with what it still needs to find out, and which takes
 /// nothing from it, neither its thought nor its tools.
-const NUDGE: &str = "<system-reminder>You have made many tool calls since you last changed a file. If you know what to change, make the change now with edit, then run the reproduction or the tests to check it. If you don't, say in a sentence what you still need to find out, and find that out next.</system-reminder>";
+const NUDGE: &str = "<system-reminder>You have made many tool calls since you last changed a file. If you know what to change, make the change now with edit, then run the reproduction or the tests to check it. If the work changes no file, go on with it. If you don't know yet, say in a sentence what you still need to find out, and find that out next.</system-reminder>";
 
 /// Most times in a turn the model is told to go on in auto mode: enough
 /// for the status reports of a long task, few enough that one that never
 /// ends does.
 pub const AUTO_ROUNDS: usize = 10;
+
+/// How many times [`MAX_CALLS`] calls end a turn in auto mode, where that
+/// many do not: far past what a task takes, so that a model that never
+/// stops making new calls, which the monitor does not take for going
+/// round in circles, is stopped in the end.
+const AUTO_CALLS: usize = 10;
 
 /// What the model is told when, in auto mode, it replies without calling
 /// a tool and without saying it is done, in a turn in which it has called
@@ -226,13 +241,68 @@ const FRESH: usize = 2;
 /// context with room for it. A small context allows a sixteenth of itself.
 const ACCOUNT_TOKENS: usize = 1024;
 
-/// How the agent should behave, as `model` is told it: each family of
-/// models has its own words.
-fn instructions(model: Model) -> String {
-    match model {
-        Model::InklingMini | Model::InklingSmall => INKLING.to_string(),
-        Model::Qwen27b | Model::Qwen35b | Model::QwenMax | Model::Qwen4Max => qwen(),
+/// How the agent should behave, as `model` is told it with the tools of
+/// `set`: each family of models has its own words for the separate tools,
+/// and all are told the same of `python`.
+fn instructions(model: Model, set: Toolset) -> String {
+    match (set, model) {
+        (Toolset::Python, _) => python(),
+        (Toolset::Separate, Model::InklingMini | Model::InklingSmall) => INKLING.to_string(),
+        (Toolset::Separate, Model::Qwen27b | Model::Qwen35b | Model::QwenMax | Model::Qwen4Max) => {
+            qwen()
+        }
     }
+}
+
+/// How the agent should behave with `python`: a whole step in a call,
+/// edits made with `attempt` so that one that breaks the check is undone,
+/// and an experiment in place of recalling. On ten repository tasks with
+/// Qwen 4 the prototype of this passed every task, where the separate
+/// tools passed 21 trials of 28 (dwim-evals, December 2026).
+fn python() -> String {
+    format!(
+        r#"You are `dwim`, a coding agent working in the user's project directory. You have a python tool: your code runs in a Python process that stays alive for the whole session, in the project directory, so variables, imports and functions you define stay there for later calls. You also have plan and done tools that lay out the plan of the work for the user and finish a step of it. Use them at any time without asking.
+
+Already defined in the Python process:
+
+- sh(command, timeout={timeout}): run a shell command as the bash tool does, a pipeline failing if any command in it fails; returns its output ending with its exit code, and the code as .code. A command still running at its timeout goes on as a job, with .code None and the job's number as .job.
+- job(id, wait=60, stop=False): wait up to wait seconds for a job to end, and return what it printed since you last looked and, once it has ended, its exit code; stop=True stops it and what it started.
+- outline(path): every class, function, struct, impl and trait in a Python or Rust file, with its line range. Start here for a file you have not seen.
+- show(path, name): one whole item by name, such as "Sampler.truncate" or "parse", with the item around it, its siblings and the struct's fields.
+- refs(name, path="."): every line that names it, grouped by the function or item each is in.
+- read(path, start=1, end=None): the file's lines with numbers, 300 at most when end is not given, headed by the item they are in.
+- grep(pattern, path=".", context=0): matching lines, from ripgrep.
+- edit(path, old, new, start=None): replace old with new in a file, as the edit tool does, and return the lines as they now stand; give start, the line old begins at, when it is in the file more than once. It raises ToolError if old is not found.
+- write(path, text): write a whole file.
+- attempt(edits, check, timeout={timeout}): apply edits, a list of (path, old, new), then run check, a shell command or a function returning True. The edits are kept only if the check passes, and undone otherwise; if one of them cannot be made, none is; a check still running at its timeout is stopped, and the edits undone. Returns the verdict and the check's output.
+- original(check, timeout={timeout}): run check, a shell command, on the code as last committed, in a copy of the repository, and say whether it passed. Your changes in the files are not touched.
+- _out: the list of every earlier call's whole output, by number.
+
+These helpers print nothing: you see what you print, and the value of the last line when it is an expression, as in a Python shell.
+
+- Work in few calls. One call should do a whole step: look at several places, make every edit the step needs, and run the check, using Python's loops and conditions. For example:
+
+```python
+for path in ["src/pkg/a.py", "src/pkg/b.py"]:
+    print(grep("def parse", path, context=3))
+print(attempt([("src/pkg/a.py", "return x or default", "return x if x is not None else default")],
+              ".venv/bin/python -m pytest tests/test_a.py -q 2>&1 | tail -15"))
+```
+
+- Make code changes with attempt, so a change that breaks the check is undone at once.
+- A call's code may run at most {longest} seconds, and you wait for it. Run anything that may take long, or may hang, through sh with a timeout, not subprocess: a command still running at its timeout goes on as a job, and you keep working; see how it ends with job.
+- To see how the code behaved before your change, such as whether a new test fails without your fix, use original(check). Never undo, stash or check out your changes in the files to find out: if the time runs out before they are back, the work is lost.
+- This Python may not have the project's dependencies: run the project's code and tests through sh, with the project's own interpreter.
+- Print only what you need to see; keep big values in variables and look at slices of them. When a helper you write would be useful again, define it as a function: it stays, and the functions you have defined are listed after each result.
+- For anything about the project, its files, its git history, or the system, find out with code before you answer. When you are not sure how something behaves, a library, the language or the system, do not recall it from memory: run a small experiment, or read the source that is installed, then decide. An experiment costs one call; recalling costs far more and can be wrong.
+- When a request could be a question or a task, treat it as a task and do it.
+- Check a change by running the project's own tests. Where what you see differs from what the request describes, the request says what the code should do.
+- Don't stop to ask the user to choose. Where the request leaves a choice open, make the choice a careful engineer would, give it in the plan's `assumes`, and go on.
+- A `<system-reminder>` block at the end of a tool's result is from the harness, not the tool: read it and follow it.
+- Keep going until the request is done, then reply in a few sentences with what you found or did."#,
+        timeout = python::TIMEOUT,
+        longest = python::LONGEST,
+    )
 }
 
 /// How the agent should behave, as the Inkling 2 models are told it: a
@@ -242,7 +312,7 @@ fn instructions(model: Model) -> String {
 /// A bug reported as a question it explained and left in 10 trials of 12,
 /// where the longer words said both to treat a question as a task and
 /// that a question needs no plan; told to fix it even so, it left none.
-const INKLING: &str = r#"You are `dwim`, a coding agent working in the user's project directory at a Unix command line. Your tools are bash, read, edit, write, grep, glob, plan and done. Use them without asking.
+const INKLING: &str = r#"You are `dwim`, a coding agent working in the user's project directory at a Unix command line. Your tools are bash, job, read, edit, write, grep, glob, plan and done. Use them without asking.
 
 - Before you change anything, call plan with the steps you see. Call done as each step is finished.
 - Read files with read, not cat.
@@ -271,7 +341,7 @@ fn qwen() -> String {
 - To find where something is, use grep for text and glob for file names, not find, grep or ls through bash: they leave out what git ignores and show line numbers to read from.
 - To read a file, use read, not cat: a page of up to {page} numbered lines from the line you give, or from the first, that says where the next page starts. Prefer one larger read over many small slices: read the whole function or class you are working on, and the code around it, rather than a few lines at a time, and use grep to find specific content in a large file.
 - To create a file, or replace one wholly, use write, not a heredoc. To change lines in a file, use edit, not sed or a script: give the lines that change as read shows them, with a line or two around them to find the place, and the lines to put in their place; a change in several places is several edits. Its result shows the lines as they now stand, so don't read the file back to check.
-- If a command fails, read the error and try another way. A command's result ends with its exit code, and what it printed to standard error comes after a `[stderr]` line. A command is killed after {timeout} seconds unless you give it a longer timeout; give a long build or test run one.
+- If a command fails, read the error and try another way. A command's result ends with its exit code, and what it printed to standard error comes after a `[stderr]` line. A command still running after {timeout} seconds, or the timeout you give it, goes on in the background as a job: the result gives its number, and the job tool waits for it, shows what it printed since, or stops it. Wait for a long build or test run with job rather than starting it again.
 - When a command prints more than fits, the result shows the start and the end of its output and names a file that holds all of it, with the line to read it from: use read on that file instead of running the command again.
 - Once a command or a read has given you what you needed, use it and take the next step: don't run the same command again, and don't read the same lines again.
 - To fix a problem, find the code responsible, make the smallest change that fixes it, then run the code or its tests to check the change, and iterate: if the check fails, read the error, change the code again, and check again.
@@ -321,15 +391,15 @@ Reminder:
 /// it, and the project's own instructions
 /// from its `AGENTS.md` if it has one. Where the agent is goes in [`environment`]
 /// instead, so that the prompt is the same from one run to the next.
-pub fn system_prompt(dir: &Path, model: Model, effort: Option<Effort>) -> String {
+pub fn system_prompt(dir: &Path, model: Model, effort: Option<Effort>, set: Toolset) -> String {
     let mut prompt = String::new();
     if let Some(line) = effort.and_then(|effort| model.effort_line(effort)) {
         prompt.push_str(line);
         prompt.push_str("\n\n");
     }
-    prompt.push_str(&tools());
+    prompt.push_str(&tools(set));
     prompt.push_str("\n\n");
-    prompt.push_str(&instructions(model));
+    prompt.push_str(&instructions(model, set));
     if let Ok(instructions) = fs::read_to_string(dir.join("AGENTS.md")) {
         let instructions = truncate(instructions.trim(), MAX_INSTRUCTIONS);
         prompt.push_str("\n\n# Project instructions\n\nFrom AGENTS.md:\n\n");
@@ -340,10 +410,10 @@ pub fn system_prompt(dir: &Path, model: Model, effort: Option<Effort>) -> String
 
 /// The tools, declared as the model's chat template puts them: the start of
 /// the system prompt, before what the user's system prompt says.
-fn tools() -> String {
+fn tools(set: Toolset) -> String {
     format!(
         "# Tools\n\nYou have access to the following functions:\n\n<tools>\n{}\n</tools>\n\n{CALLING}",
-        crate::tools::signatures()
+        crate::tools::signatures(set)
     )
 }
 
@@ -586,7 +656,25 @@ pub struct Harness<S: Session> {
     /// The transcript of the whole session.
     transcript: Transcript,
     steering: Steering,
+    monitor: Monitor,
+    stuck: Option<String>,
+    /// The time the work has, if it is limited, and when it started.
+    deadline: Option<Deadline>,
 }
+
+/// The time a session's work has: when it started, how long it may take,
+/// whether the model has been told of it, and how many of [`TIME_TOLD`]
+/// it has been told of.
+struct Deadline {
+    started: Instant,
+    limit: Duration,
+    announced: bool,
+    told: usize,
+}
+
+/// The shares of the time limit at which the model is told how much time
+/// is left.
+const TIME_TOLD: [f64; 3] = [0.5, 0.75, 0.9];
 
 /// Where a conversation's time has gone: the model's, by what it was
 /// doing, and the tools'.
@@ -634,6 +722,9 @@ impl<S: Session> Harness<S> {
             said: Vec::new(),
             transcript: Transcript::none(),
             steering: Steering::default(),
+            monitor: Monitor::default(),
+            stuck: None,
+            deadline: None,
         };
         harness.limit_thoughts(THINKING_BUDGET);
         Ok(harness)
@@ -676,6 +767,12 @@ impl<S: Session> Harness<S> {
         self.tools.set_shell(shell);
     }
 
+    /// Gives the model the tools of `set`: the system prompt the session
+    /// was opened with must declare the same set.
+    pub fn set_toolset(&mut self, set: Toolset) {
+        self.tools.set_toolset(set);
+    }
+
     /// Sets how many tool calls in a row without one that changed a file
     /// the model may make before it is reminded to make its change,
     /// [`NUDGE_AFTER`] unless set.
@@ -694,6 +791,19 @@ impl<S: Session> Harness<S> {
     /// the answer to a question does. It is off unless set.
     pub fn set_auto(&mut self, auto: bool) {
         self.auto = auto;
+    }
+
+    /// Limits the time the work has to `limit` from now: the model is told
+    /// of it with a message, and told how much is left as half, three
+    /// quarters and nine tenths of it go by, since when the time is up it
+    /// is stopped and what the files hold then is the result.
+    pub fn set_time_limit(&mut self, limit: Duration) {
+        self.deadline = Some(Deadline {
+            started: Instant::now(),
+            limit,
+            announced: false,
+            told: 0,
+        });
     }
 
     /// Sets the plan of the work aside, as the user does who has moved on
@@ -908,11 +1018,18 @@ impl<S: Session> Harness<S> {
         self.called = false;
         self.planned = false;
         self.asked = false;
+        self.monitor.clear();
+        self.stuck = None;
         let after = self.plan_so_far(on_event);
         let after = match (after, self.auto) {
             (Some(plan), true) => Some(format!("{plan}\n\n{UNATTENDED}")),
             (None, true) => Some(UNATTENDED.to_string()),
             (after, false) => after,
+        };
+        let after = match (after, self.time_limit()) {
+            (Some(after), Some(limit)) => Some(format!("{after}\n\n{limit}")),
+            (None, Some(limit)) => Some(limit),
+            (after, None) => after,
         };
         let mut outcome = self.run(
             Turn::User(message.to_string()),
@@ -1011,7 +1128,9 @@ impl<S: Session> Harness<S> {
             };
             // The results that reach the cap need room for the account
             // they get too.
-            let capped = self.steps >= self.max_calls;
+            let ceiling = self.auto && self.steps >= self.max_calls * AUTO_CALLS;
+            let capped =
+                (self.steps >= self.max_calls && !self.auto) || ceiling || self.stuck.is_some();
             let more = if capped { self.account_tokens()? } else { 0 };
             if !compaction::make_room(self, &fed, more, on_event)? {
                 // Results that a compaction was to make room for still
@@ -1048,8 +1167,11 @@ impl<S: Session> Harness<S> {
                 };
                 self.session.feed_results(outputs)?;
                 self.record(input, prompt)?;
-                let outcome = self.account(on_event)?;
-                if outcome == Outcome::Cut || !self.go_on() {
+                let prompt_for = self.stuck.take();
+                let outcome =
+                    self.account(prompt_for.as_deref().unwrap_or(STEPS_PROMPT), on_event)?;
+                self.monitor.clear();
+                if outcome == Outcome::Cut || ceiling || !self.go_on() {
                     return Ok(outcome);
                 }
                 self.steps = 0;
@@ -1087,6 +1209,10 @@ impl<S: Session> Harness<S> {
                 &before,
                 &self.session.stats(),
             );
+            if reply.calls.is_empty() && reply.thought_ended && self.steers(Feature::Monitor) {
+                let fired = self.monitor.idle();
+                self.transcript.signal(fired);
+            }
             self.record(input, prompt)?;
             self.record(
                 Turn::Reply {
@@ -1096,6 +1222,12 @@ impl<S: Session> Harness<S> {
                 },
                 false,
             )?;
+            if reply.capped && self.went_on < AUTO_ROUNDS {
+                self.went_on += 1;
+                input = Turn::User(too_long(reply.unfinished.as_deref()));
+                prompt = true;
+                continue;
+            }
             if reply.cut {
                 return Ok(Outcome::Cut);
             }
@@ -1126,6 +1258,7 @@ impl<S: Session> Harness<S> {
                 let mut seconds = None;
                 let mut changed = false;
                 let mut reminder = None;
+                let mut observed = None;
                 self.steps += 1;
                 self.called = true;
                 let output = match ToolCall::parse(call) {
@@ -1138,10 +1271,15 @@ impl<S: Session> Harness<S> {
                                 detail: detail.clone(),
                             })
                             .is_break();
-                        let this = Some((call.name.clone(), call.arguments.to_string()));
+                        let this = (!crate::tools::empty(&call.arguments)
+                            && !self.tools.may_differ(&call))
+                        .then(|| (call.name.clone(), call.arguments.to_string()));
+                        if !interrupted {
+                            observed = Some((call.name.clone(), call.arguments.clone()));
+                        }
                         if interrupted {
                             NOT_RUN.to_string()
-                        } else if self.steers(Feature::Repeated) && this == last {
+                        } else if self.steers(Feature::Repeated) && this.is_some() && this == last {
                             REPEATED.to_string()
                         } else {
                             last = this;
@@ -1186,8 +1324,27 @@ impl<S: Session> Harness<S> {
                     Err(e) => format!("error: malformed tool call: {e}"),
                 };
                 self.transcript.output(&output, seconds);
+                let mut steer = None;
+                if let Some((name, arguments)) = observed
+                    && self.steers(Feature::Monitor)
+                    && let Some(fired) =
+                        self.monitor
+                            .call(&name, &arguments, watched(&name, &output), changed)
+                {
+                    self.transcript.signal(fired);
+                    match fired.step(self.auto) {
+                        Some(Step::Note(note)) => steer = Some(note),
+                        Some(Step::Stop(prompt)) => self.stuck = Some(prompt),
+                        None => {}
+                    }
+                }
                 interrupted = interrupted || on_event(Event::Output(output.clone())).is_break();
                 let mut output = output;
+                if let Some(steer) = steer {
+                    output.push_str("\n\n");
+                    output.push_str(&steer);
+                    self.transcript.nudge(&steer);
+                }
                 if let Some(reminder) = reminder {
                     output.push_str("\n\n");
                     output.push_str(&reminder);
@@ -1230,9 +1387,51 @@ impl<S: Session> Harness<S> {
                 self.transcript.nudge(NUDGE);
                 self.unchanged = 0;
             }
+            if let Some(note) = self.time_left()
+                && let Some(last) = outputs.last_mut()
+            {
+                last.push_str("\n\n");
+                last.push_str(&note);
+                self.transcript.nudge(&note);
+            }
             input = Turn::Results(outputs);
             prompt = false;
         }
+    }
+
+    /// Word of the time the work has, if it is limited, for the first
+    /// message.
+    fn time_limit(&mut self) -> Option<String> {
+        let deadline = self
+            .deadline
+            .as_mut()
+            .filter(|deadline| !deadline.announced)?;
+        deadline.announced = true;
+        let left = deadline.limit.saturating_sub(deadline.started.elapsed());
+        Some(format!(
+            "<system-reminder>The work has {}. When the time is up you are stopped, and the files as they are then are the result: put a result that works where the message asks for it as soon as you have one, then go on improving it.</system-reminder>",
+            minutes(left)
+        ))
+    }
+
+    /// Word of how much time is left, once a share of it in [`TIME_TOLD`]
+    /// has gone by that the model has not been told of.
+    fn time_left(&mut self) -> Option<String> {
+        let deadline = self.deadline.as_mut()?;
+        let elapsed = deadline.started.elapsed();
+        let gone = elapsed.as_secs_f64() / deadline.limit.as_secs_f64().max(f64::MIN_POSITIVE);
+        let passed = TIME_TOLD.iter().filter(|share| gone >= **share).count();
+        if passed <= deadline.told {
+            return None;
+        }
+        deadline.told = passed;
+        let left = deadline.limit.saturating_sub(elapsed);
+        Some(format!(
+            "<system-reminder>Time gone: {} of the {} the work has, and {} left. When the time is up you are stopped, and the files as they are then are the result. If a result that works is not yet where the message asks for it, put the best you have there now, then go on improving it.</system-reminder>",
+            minutes(elapsed.min(deadline.limit)),
+            minutes(deadline.limit),
+            minutes(left)
+        ))
     }
 
     /// Feeds `outputs` as the results of the calls the last reply made,
@@ -1314,13 +1513,12 @@ impl<S: Session> Harness<S> {
     /// Asks the model, once it has made [`MAX_CALLS`] calls in a turn, for
     /// an account of the turn, which it gives without tools, reported as
     /// `Text` pieces, and records the exchange. The turn ends with it.
-    fn account(&mut self, on_event: OnEvent) -> Result<Outcome, Box<dyn Error>> {
-        self.transcript
-            .user(STEPS_PROMPT, None, self.session.tokens());
+    fn account(&mut self, prompt: &str, on_event: OnEvent) -> Result<Outcome, Box<dyn Error>> {
+        self.transcript.user(prompt, None, self.session.tokens());
         let before = self.session.stats();
         let answer = self
             .session
-            .answer(STEPS_PROMPT, &[], self.account_limit(), |text| {
+            .answer(prompt, &[], self.account_limit(), |text| {
                 self.transcript.stream("text", text);
                 on_event(Event::Text(text.to_string()))
             })?;
@@ -1333,7 +1531,7 @@ impl<S: Session> Harness<S> {
             &before,
             &self.session.stats(),
         );
-        self.record(Turn::User(STEPS_PROMPT.to_string()), true)?;
+        self.record(Turn::User(prompt.to_string()), true)?;
         self.record(
             Turn::Reply {
                 text: answer.text,
@@ -1430,6 +1628,32 @@ fn event(chunk: Chunk) -> Event {
         Chunk::Thought(text) => Event::Thought(text.to_string()),
         Chunk::Text(text) => Event::Text(text.to_string()),
         Chunk::Token => Event::Token,
+    }
+}
+
+fn too_long(unfinished: Option<&str>) -> String {
+    match unfinished.filter(|name| !name.is_empty()) {
+        Some(name) => format!(
+            "Your last reply ran to the most tokens one reply may have while it was writing a call to {name}, and was cut off there: the call was not made, and nothing changed. Make it in smaller parts: write a large file a part at a time, or write a short script that generates it and run that."
+        ),
+        None => "Your last reply ran to the most tokens one reply may have and was cut off there. Go on from where it stopped, in smaller parts.".to_string(),
+    }
+}
+
+/// What the monitor is shown of a call's output: a `python` call's
+/// without the parts that change from call to call whatever the code did.
+fn watched<'a>(name: &str, output: &'a str) -> &'a str {
+    match name {
+        python::NAME => python::printed(output),
+        _ => output,
+    }
+}
+
+/// `time` in whole minutes, rounded up, as "1 minute" or "5 minutes".
+fn minutes(time: Duration) -> String {
+    match time.as_secs().div_ceil(60) {
+        1 => "1 minute".to_string(),
+        minutes => format!("{minutes} minutes"),
     }
 }
 
@@ -2023,7 +2247,7 @@ mod tests {
     #[test]
     fn runs_the_same_call_twice_with_the_repeat_guard_off() {
         let scripts = [reply(10, true), reply(10, true), reply(10, false)];
-        let mut harness = harness_steered(&scripts, 100_000, "", "repeated");
+        let mut harness = harness_steered(&scripts, 100_000, "", "repeated,monitor");
         send(&mut harness, "go");
         assert_eq!(harness.stats().calls, 2);
         let results: Vec<_> = harness
@@ -2034,6 +2258,115 @@ mod tests {
             })
             .collect();
         assert_eq!(results, ["ok\n[exit code 0]", "ok\n[exit code 0]"]);
+    }
+
+    #[test]
+    fn a_call_whose_arguments_were_lost_is_not_taken_for_a_repeat() {
+        let dir = scratch();
+        let path = dir.join("log.jsonl");
+        let lost = calling("bash", &[]);
+        let scripts = [
+            lost.clone(),
+            lost,
+            calling("bash", &[("command", "echo hi")]),
+            calling("bash", &[("command", "echo hi")]),
+            reply(10, false),
+        ];
+        let mut harness = harness_in(&dir, &scripts, &path);
+        send(&mut harness, "go");
+        let results: Vec<&String> = harness
+            .conversation()
+            .filter_map(|turn| match turn {
+                Turn::Results(outputs) => outputs.last(),
+                _ => None,
+            })
+            .collect();
+        assert!(results[0].contains("no arguments"), "{results:?}");
+        assert!(results[1].contains("no arguments"), "{results:?}");
+        assert_eq!(results[3], REPEATED, "{results:?}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn runs_the_same_python_code_twice_since_its_process_keeps_state() {
+        if Command::new(python::interpreter())
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = scratch();
+        let path = dir.join("log.jsonl");
+        let count = calling(
+            "python",
+            &[("code", "n = globals().get('n', 0) + 1\nprint(n)")],
+        );
+        let scripts = [count.clone(), count, reply(10, false)];
+        let mut harness = harness_in(&dir, &scripts, &path);
+        harness.set_toolset(Toolset::Python);
+        send(&mut harness, "go");
+        let results: Vec<&String> = harness
+            .conversation()
+            .filter_map(|turn| match turn {
+                Turn::Results(outputs) => outputs.last(),
+                _ => None,
+            })
+            .collect();
+        assert!(results[0].starts_with("1\n"), "{results:?}");
+        assert!(results[1].starts_with("2\n"), "{results:?}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sees_a_python_call_that_returns_what_it_returned_before() {
+        if Command::new(python::interpreter())
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = scratch();
+        let path = dir.join("log.jsonl");
+        let same = calling("python", &[("code", "print('same')")]);
+        let scripts = [same.clone(), same, reply(10, false)];
+        let mut harness = harness_in(&dir, &scripts, &path);
+        harness.set_toolset(Toolset::Python);
+        send(&mut harness, "go");
+        let log = fs::read_to_string(&path).unwrap();
+        assert!(log.contains(r#""signal":"repeat""#), "{log}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn steers_a_model_going_round_in_circles_and_then_stops_the_turn() {
+        let dir = scratch();
+        let path = dir.join("log.jsonl");
+        let ls = calling("bash", &[("command", "echo same")]);
+        let pwd = calling("bash", &[("command", "echo other")]);
+        let scripts: Vec<String> = iter::repeat_n([ls, pwd], 6)
+            .flatten()
+            .chain([reply_saying(10, 20, false)])
+            .collect();
+        let mut harness = harness_in(&dir, &scripts, &path);
+        send(&mut harness, "go");
+        let results: Vec<&String> = harness
+            .conversation()
+            .filter_map(|turn| match turn {
+                Turn::Results(outputs) => outputs.last(),
+                _ => None,
+            })
+            .collect();
+        assert!(!results[1].contains("<system-reminder>"), "{results:?}");
+        assert!(results[2].contains("Use what you have"), "{results:?}");
+        assert!(results[3].contains("not working"), "{results:?}");
+        assert_eq!(results.len(), 5, "{results:?}");
+        let asked = harness.conversation().any(|turn| {
+            matches!(turn, Turn::User(message) if message.contains("what you need from the user"))
+        });
+        assert!(asked);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// A reply after a short thought that calls `tool` with `parameters`.
@@ -2539,10 +2872,9 @@ mod tests {
     }
 
     #[test]
-    fn goes_on_after_the_account_at_the_call_cap() {
-        // In auto mode, the account at a cap of two is answered with word
-        // to go on, the count starts over with the tools on, and the turn
-        // ends when a reply says it is done.
+    fn asks_for_no_account_at_the_call_cap_in_auto_mode() {
+        // In auto mode, a cap of two stops nothing: the third call runs,
+        // and the turn ends when a reply says it is done.
         let scripts = [
             reply_calling(10, "bash", "command", "echo 0"),
             reply_calling(10, "bash", "command", "echo 1"),
@@ -2554,16 +2886,67 @@ mod tests {
         harness.set_auto(true);
         send(&mut harness, "go");
         let turns: Vec<&Turn> = harness.conversation().collect();
-        let at = turns
-            .iter()
-            .position(|turn| matches!(turn, Turn::User(m) if m == STEPS_PROMPT))
-            .expect("asked for an account");
         assert!(
-            matches!(turns[at + 2], Turn::User(m) if m == GO_ON),
+            !turns
+                .iter()
+                .any(|turn| matches!(turn, Turn::User(m) if m == STEPS_PROMPT)),
             "{turns:?}"
         );
-        assert!(matches!(turns[at + 3], Turn::Reply { calls, .. } if calls.len() == 1));
+        assert_eq!(harness.stats().calls, 3);
         assert!(matches!(turns.last(), Some(Turn::Reply { text, .. }) if said_done(text)));
+    }
+
+    #[test]
+    fn ends_a_turn_in_auto_mode_at_ten_times_the_call_cap() {
+        let scripts: Vec<String> = (0..12)
+            .map(|n| reply_calling(10, "bash", "command", &format!("echo {n}")))
+            .chain([format!("{}\n</think>\n\nAll checked.\nDONE", filler(10))])
+            .collect();
+        let mut harness = harness(&scripts, 100_000, "I made ten calls.");
+        harness.set_call_limit(1);
+        harness.set_auto(true);
+        send(&mut harness, "go");
+        assert_eq!(harness.stats().calls, AUTO_CALLS);
+        let turns: Vec<&Turn> = harness.conversation().collect();
+        assert!(
+            turns
+                .iter()
+                .any(|turn| matches!(turn, Turn::User(m) if m == STEPS_PROMPT)),
+            "{turns:?}"
+        );
+        assert!(
+            !turns
+                .iter()
+                .any(|turn| matches!(turn, Turn::User(m) if m == GO_ON)),
+            "{turns:?}"
+        );
+    }
+
+    #[test]
+    fn tells_the_model_the_time_it_has_and_once_how_much_is_left() {
+        // A limit already gone by the first result: the message says how
+        // long the work has, the first result how much is left, and the
+        // second says nothing more of it.
+        let scripts = [
+            reply_calling(10, "bash", "command", "echo 0"),
+            reply_calling(10, "bash", "command", "echo 1"),
+            format!("{}\n</think>\n\nAll checked.\nDONE", filler(10)),
+        ];
+        let mut harness = harness(&scripts, 100_000, "");
+        harness.set_auto(true);
+        harness.set_time_limit(Duration::from_nanos(1));
+        send(&mut harness, "go");
+        assert!(fed(&harness).contains("The work has"), "{}", fed(&harness));
+        let results: Vec<&String> = harness
+            .conversation()
+            .filter_map(|turn| match turn {
+                Turn::Results(outputs) => outputs.last(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 2, "{results:?}");
+        assert!(results[0].contains("left"), "{results:?}");
+        assert!(!results[1].contains("left"), "{results:?}");
     }
 
     #[test]
@@ -2762,15 +3145,20 @@ mod tests {
         // As the model's template does: a line for xhigh and for low, and
         // one for high, ahead of the tools, and none for medium.
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        assert!(system_prompt(dir, Model::Qwen27b, Some(Effort::Medium)).starts_with("# Tools\n"));
+        assert!(
+            system_prompt(dir, Model::Qwen27b, Some(Effort::Medium), Toolset::Separate)
+                .starts_with("# Tools\n")
+        );
         // A host writes the line itself, so its prompt is given none.
-        assert!(system_prompt(dir, Model::Qwen27b, None).starts_with("# Tools\n"));
+        assert!(
+            system_prompt(dir, Model::Qwen27b, None, Toolset::Separate).starts_with("# Tools\n")
+        );
         for (effort, word) in [
             (Effort::Xhigh, "xhigh"),
             (Effort::High, "high"),
             (Effort::Low, "low"),
         ] {
-            let prompt = system_prompt(dir, Model::Qwen27b, Some(effort));
+            let prompt = system_prompt(dir, Model::Qwen27b, Some(effort), Toolset::Separate);
             let line = format!("Reasoning effort is set to {word}.");
             assert!(prompt.starts_with(&line), "{prompt}");
             assert!(prompt.contains(".\n\n# Tools\n"));
@@ -2785,7 +3173,7 @@ mod tests {
             (Effort::Medium, "high"),
             (Effort::Low, "low"),
         ] {
-            let prompt = system_prompt(dir, Model::Qwen35b, Some(effort));
+            let prompt = system_prompt(dir, Model::Qwen35b, Some(effort), Toolset::Separate);
             let line = format!("Reasoning effort is set to {word}.\n\n# Tools\n");
             assert!(prompt.starts_with(&line), "{prompt}");
         }
@@ -2794,17 +3182,17 @@ mod tests {
     #[test]
     fn describes_the_project() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let prompt = system_prompt(dir, Model::Qwen27b, Some(Effort::Medium));
+        let prompt = system_prompt(dir, Model::Qwen27b, Some(Effort::Medium), Toolset::Separate);
         assert!(prompt.starts_with("# Tools\n"));
         assert!(
             prompt.contains("<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\"")
         );
         assert!(prompt.contains("\n{\"type\": \"function\", \"function\": {\"name\": \"read\""));
         assert!(prompt.contains(CALLING));
-        assert!(prompt.contains(&instructions(Model::Qwen27b)));
+        assert!(prompt.contains(&instructions(Model::Qwen27b, Toolset::Separate)));
         // The tools' limits as the tools have them.
         assert!(prompt.contains(&format!("a page of up to {} numbered lines", read::PAGE)));
-        assert!(prompt.contains(&format!("killed after {} seconds", bash::TIMEOUT)));
+        assert!(prompt.contains(&format!("running after {} seconds", bash::TIMEOUT)));
         let agents = fs::read_to_string(dir.join("AGENTS.md")).unwrap();
         assert!(prompt.contains(&format!("From AGENTS.md:\n\n{}", agents.trim())));
         // What changes between runs is not in the prompt, so that the state

@@ -208,6 +208,7 @@ fn restart<S: Session>(
     harness
         .transcript
         .compacted(before, after, &briefing, harness.conversation.len() - 1);
+    harness.monitor.clear();
     let _ = on_event(Event::Compacted { before, after });
     Ok(())
 }

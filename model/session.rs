@@ -106,6 +106,15 @@ pub struct Reply {
     pub provider: Option<String>,
     #[serde(default)]
     pub retried: Vec<String>,
+    /// Whether the reply was cut at the most tokens one reply may have,
+    /// with room left in the context: it is asked to go on, not taken
+    /// for a full context.
+    #[serde(default)]
+    pub capped: bool,
+    /// The tool whose call a capped reply was making when it was cut, if
+    /// it was making one.
+    #[serde(default)]
+    pub unfinished: Option<String>,
 }
 
 /// A plain answer, and whether it was stopped short for room.

@@ -38,6 +38,9 @@ pub struct Outcome {
     pub retried: Vec<String>,
     /// Whether the server sent the thought apart from the text.
     pub apart: bool,
+    /// The tool whose call the reply was making when it was cut, if it
+    /// was making one.
+    pub unfinished: Option<String>,
 }
 
 /// Where a reply's thought comes.
@@ -208,6 +211,9 @@ pub fn read(
     }
     // What a call was about to be is not run once the reply is ended
     // early, since the results would have nothing to follow.
+    if outcome.cut && !outcome.interrupted {
+        outcome.unfinished = outcome.calls.last().map(|call| called(call));
+    }
     if outcome.interrupted || outcome.cut {
         outcome.calls.clear();
     }
@@ -231,6 +237,28 @@ pub fn read(
         usage.reasoning = (outcome.thought.len() / super::THOUGHT_BYTES).min(usage.completion);
     }
     Ok(outcome)
+}
+
+fn called(call: &str) -> String {
+    if let Ok(call) = serde_json::from_str::<Value>(call)
+        && let Some(name) = call["name"].as_str()
+    {
+        return name.to_string();
+    }
+    if let Some((_, rest)) = call.split_once("<function=") {
+        return rest
+            .split(['>', '\n'])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+    }
+    call.split_once("\"name\"")
+        .and_then(|(_, rest)| rest.trim_start().strip_prefix(':'))
+        .and_then(|rest| rest.trim_start().strip_prefix('"'))
+        .and_then(|rest| rest.split_once('"'))
+        .map(|(name, _)| name.to_string())
+        .unwrap_or_default()
 }
 
 fn think(
@@ -654,6 +682,38 @@ mod tests {
         assert_eq!(outcome.text, "Listing. ");
         assert_eq!(outcome.calls.len(), 1);
         assert!(outcome.calls[0].contains("ls"), "{:?}", outcome.calls);
+    }
+
+    fn cut(deltas: &[Value]) -> Outcome {
+        let mut body = events(deltas).into_inner().replace("data: [DONE]", "");
+        let end = json!({ "choices": [{ "delta": {}, "finish_reason": "length" }] });
+        body.push_str(&format!("data: {end}\n\ndata: [DONE]\n\n"));
+        read(Cursor::new(body), "Endpoint", Thinking::Tagged, |_| {
+            ControlFlow::Continue(())
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_reply_cut_at_its_limit_names_the_call_it_was_writing() {
+        let outcome = cut(&[json!({ "tool_calls": [{ "index": 0, "function": {
+            "name": "write",
+            "arguments": "{\"path\": \"big.txt\", \"content\": \"aaaa"
+        } }] })]);
+        assert!(outcome.cut);
+        assert!(outcome.calls.is_empty());
+        assert_eq!(outcome.unfinished.as_deref(), Some("write"));
+    }
+
+    #[test]
+    fn a_call_in_the_text_cut_at_its_limit_is_named_too() {
+        let outcome = cut(&[json!({
+            "content": "<tool_call>\n<function=write>\n<parameter=path>\nbig.txt\n</parameter>\n<parameter=content>\naaaa"
+        })]);
+        assert!(outcome.calls.is_empty());
+        assert_eq!(outcome.unfinished.as_deref(), Some("write"));
+        let outcome = cut(&[json!({ "content": "Writing it out: aaaa" })]);
+        assert_eq!(outcome.unfinished, None);
     }
 
     #[test]

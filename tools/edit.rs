@@ -46,7 +46,7 @@ use crate::tools::{
     without_ending,
 };
 
-const NAME: &str = "edit";
+pub const NAME: &str = "edit";
 
 pub const TOOL: Tool = Tool {
     name: NAME,

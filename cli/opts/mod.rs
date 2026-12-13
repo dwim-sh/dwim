@@ -1,12 +1,13 @@
 mod help;
 
-use std::{env, path::PathBuf};
+use std::{env, path::PathBuf, time::Duration};
 
 use argh::{EarlyExit, FromArgs};
 use dwim::{
     harness::Steering,
     model::{Device, Model},
     providers::Kind,
+    tools::Toolset,
 };
 
 use crate::{config::Config, session::Settings};
@@ -112,6 +113,18 @@ pub struct Opts {
     #[argh(option, arg_name = "program")]
     pub shell: Option<PathBuf>,
 
+    /// the tools the model works with: separate, a tool for each kind of
+    /// work, or python, one tool whose code runs in a Python process kept
+    /// for the session (default: separate)
+    #[argh(option, arg_name = "set", default = "Toolset::Separate")]
+    pub tools: Toolset,
+
+    /// seconds the work has, which the model is told of and reminded of as
+    /// they go by; whoever runs dwim stops it when they are up (default:
+    /// no limit)
+    #[argh(option, arg_name = "seconds", from_str_fn(seconds))]
+    pub time_limit: Option<u64>,
+
     /// file to write the session's transcript to, as JSON Lines (default:
     /// a new file under ~/.local/state/dwim/projects/)
     #[argh(option, arg_name = "file")]
@@ -158,6 +171,8 @@ impl Opts {
             temperature: self.temperature,
             speculate: self.speculate,
             shell: self.shell.clone(),
+            tools: self.tools,
+            time_limit: self.time_limit.map(Duration::from_secs),
             served: None,
         }
     }
@@ -237,6 +252,14 @@ fn temperature(value: &str) -> Result<f32, String> {
     }
 }
 
+/// A time limit as `--time-limit` takes it: 1 second or more.
+fn seconds(value: &str) -> Result<u64, String> {
+    match value.parse::<u64>() {
+        Ok(seconds) if seconds > 0 => Ok(seconds),
+        _ => Err("expected a number of seconds, 1 or more".to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,5 +278,12 @@ mod tests {
             settings(&["--steering-off", ""]).steering,
             Steering::default()
         );
+    }
+
+    #[test]
+    fn refuses_a_time_limit_of_nothing() {
+        assert!(Opts::from_args(&["dwim"], &["--time-limit", "0"]).is_err());
+        let opts = Opts::from_args(&["dwim"], &["--time-limit", "90"]).unwrap();
+        assert_eq!(opts.time_limit, Some(90));
     }
 }
