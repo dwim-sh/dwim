@@ -14,6 +14,7 @@
 PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
 MANDIR ?= $(PREFIX)/share/man
+CHECK_JOBS ?= $(shell getconf _NPROCESSORS_ONLN)
 
 BINARY = target/release/dwim
 SOURCES = Cargo.toml Cargo.lock rust-toolchain.toml build.rs lib.rs \
@@ -39,7 +40,7 @@ help:
 	@echo '  all       - Build the binary (release)'
 	@echo '  install   - Install the binary and the man page under PREFIX'
 	@echo '  uninstall - Remove what `make install` installed'
-	@echo '  test      - Run the test suite'
+	@echo '  test      - Run the test suite with nextest, then the doc tests'
 	@echo '  check     - Check the format, lints, tests, Lean specs, and the code'
 	@echo '              against the specs with difftest'
 	@echo '  specs     - Check the Lean specs: examples and proofs'
@@ -68,14 +69,22 @@ uninstall:
 
 test:
 	$(call msg,TEST,dwim)
-	$(Q)cargo test
+	$(Q)cargo nextest run
+	$(Q)cargo test --doc
 
+# Cargo coordinates its builds through its own lock. Tests can run while
+# the other Cargo commands build, and Lean builds alongside Rust. Honor an
+# explicit make -j; otherwise use the machine's CPUs for a plain make check.
 check:
+	$(Q)$(MAKE) --no-print-directory $(if $(filter -j%,$(MAKEFLAGS)),,-j$(CHECK_JOBS)) fmt clippy test difftest-compaction
+
+fmt:
 	$(call msg,FMT,dwim)
 	$(Q)cargo fmt --check
+
+clippy:
 	$(call msg,CLIPPY,dwim)
 	$(Q)cargo clippy --all-targets -- -D warnings
-	$(Q)$(MAKE) --no-print-directory test specs difftest-compaction
 
 specs:
 	$(call msg,LAKE,specs)
@@ -84,6 +93,8 @@ specs:
 # `make difftest-SUBJECT` checks one subject against its reference, as
 # `difftest SUBJECT` does: `make difftest-compaction` checks the code of
 # compaction against its Lean spec.
+difftest-compaction: specs
+
 difftest-%:
 	$(call msg,DIFFTEST,$*)
 	$(Q)cargo run --quiet --bin difftest $*
@@ -104,4 +115,4 @@ clean:
 	$(call msg,CLEAN,target)
 	$(Q)cargo clean
 
-.PHONY: help all install uninstall test check specs site clean
+.PHONY: help all install uninstall test check fmt clippy specs site clean
