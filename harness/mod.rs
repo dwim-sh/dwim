@@ -49,7 +49,7 @@ use std::{
     ops::ControlFlow,
     path::{Path, PathBuf},
     process::Command,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
@@ -59,7 +59,7 @@ use crate::{
         steering::Feature,
     },
     model::{Chunk, Effort, Model, Session, Turn},
-    tools::{ToolCall, Tools, Toolset, bash, plan::Plan, read},
+    tools::{ToolCall, Tools, Toolset, bash, plan::Plan, python, read},
 };
 
 pub use crate::harness::{steering::Steering, transcript::Transcript};
@@ -131,6 +131,12 @@ const NUDGE: &str = "<system-reminder>You have made many tool calls since you la
 /// for the status reports of a long task, few enough that one that never
 /// ends does.
 pub const AUTO_ROUNDS: usize = 10;
+
+/// How many times [`MAX_CALLS`] calls end a turn in auto mode, where that
+/// many do not: far past what a task takes, so that a model that never
+/// stops making new calls, which the monitor does not take for going
+/// round in circles, is stopped in the end.
+const AUTO_CALLS: usize = 10;
 
 /// What the model is told when, in auto mode, it replies without calling
 /// a tool and without saying it is done, in a turn in which it has called
@@ -259,7 +265,8 @@ fn python() -> String {
 
 Already defined in the Python process:
 
-- sh(command, timeout={timeout}): run a shell command as the bash tool does, a pipeline failing if any command in it fails; returns its output ending with its exit code, and the code as .code. A command still running at its timeout goes on as a job, with .code None.
+- sh(command, timeout={timeout}): run a shell command as the bash tool does, a pipeline failing if any command in it fails; returns its output ending with its exit code, and the code as .code. A command still running at its timeout goes on as a job, with .code None and the job's number as .job.
+- job(id, wait=60, stop=False): wait up to wait seconds for a job to end, and return what it printed since you last looked and, once it has ended, its exit code; stop=True stops it and what it started.
 - outline(path): every class, function, struct, impl and trait in a Python or Rust file, with its line range. Start here for a file you have not seen.
 - show(path, name): one whole item by name, such as "Sampler.truncate" or "parse", with the item around it, its siblings and the struct's fields.
 - refs(name, path="."): every line that names it, grouped by the function or item each is in.
@@ -267,7 +274,7 @@ Already defined in the Python process:
 - grep(pattern, path=".", context=0): matching lines, from ripgrep.
 - edit(path, old, new, start=None): replace old with new in a file, as the edit tool does, and return the lines as they now stand; give start, the line old begins at, when it is in the file more than once. It raises ToolError if old is not found.
 - write(path, text): write a whole file.
-- attempt(edits, check, timeout={timeout}): apply edits, a list of (path, old, new), then run check, a shell command or a function returning True. The edits are kept only if the check passes, and undone otherwise; if one of them cannot be made, none is. Returns the verdict and the check's output.
+- attempt(edits, check, timeout={timeout}): apply edits, a list of (path, old, new), then run check, a shell command or a function returning True. The edits are kept only if the check passes, and undone otherwise; if one of them cannot be made, none is; a check still running at its timeout is stopped, and the edits undone. Returns the verdict and the check's output.
 - original(check, timeout={timeout}): run check, a shell command, on the code as last committed, in a copy of the repository, and say whether it passed. Your changes in the files are not touched.
 - _out: the list of every earlier call's whole output, by number.
 
@@ -283,8 +290,9 @@ print(attempt([("src/pkg/a.py", "return x or default", "return x if x is not Non
 ```
 
 - Make code changes with attempt, so a change that breaks the check is undone at once.
-- A call's code may run at most {longest} seconds, and you wait for it. Run anything that may take long, or may hang, through sh with a timeout, not subprocess: a command still running at its timeout goes on as a job, and you keep working.
+- A call's code may run at most {longest} seconds, and you wait for it. Run anything that may take long, or may hang, through sh with a timeout, not subprocess: a command still running at its timeout goes on as a job, and you keep working; see how it ends with job.
 - To see how the code behaved before your change, such as whether a new test fails without your fix, use original(check). Never undo, stash or check out your changes in the files to find out: if the time runs out before they are back, the work is lost.
+- This Python may not have the project's dependencies: run the project's code and tests through sh, with the project's own interpreter.
 - Print only what you need to see; keep big values in variables and look at slices of them. When a helper you write would be useful again, define it as a function: it stays, and the functions you have defined are listed after each result.
 - For anything about the project, its files, its git history, or the system, find out with code before you answer. When you are not sure how something behaves, a library, the language or the system, do not recall it from memory: run a small experiment, or read the source that is installed, then decide. An experiment costs one call; recalling costs far more and can be wrong.
 - When a request could be a question or a task, treat it as a task and do it.
@@ -292,8 +300,8 @@ print(attempt([("src/pkg/a.py", "return x or default", "return x if x is not Non
 - Don't stop to ask the user to choose. Where the request leaves a choice open, make the choice a careful engineer would, give it in the plan's `assumes`, and go on.
 - A `<system-reminder>` block at the end of a tool's result is from the harness, not the tool: read it and follow it.
 - Keep going until the request is done, then reply in a few sentences with what you found or did."#,
-        timeout = crate::tools::python::TIMEOUT,
-        longest = crate::tools::python::LONGEST,
+        timeout = python::TIMEOUT,
+        longest = python::LONGEST,
     )
 }
 
@@ -650,7 +658,23 @@ pub struct Harness<S: Session> {
     steering: Steering,
     monitor: Monitor,
     stuck: Option<String>,
+    /// The time the work has, if it is limited, and when it started.
+    deadline: Option<Deadline>,
 }
+
+/// The time a session's work has: when it started, how long it may take,
+/// whether the model has been told of it, and how many of [`TIME_TOLD`]
+/// it has been told of.
+struct Deadline {
+    started: Instant,
+    limit: Duration,
+    announced: bool,
+    told: usize,
+}
+
+/// The shares of the time limit at which the model is told how much time
+/// is left.
+const TIME_TOLD: [f64; 3] = [0.5, 0.75, 0.9];
 
 /// Where a conversation's time has gone: the model's, by what it was
 /// doing, and the tools'.
@@ -700,6 +724,7 @@ impl<S: Session> Harness<S> {
             steering: Steering::default(),
             monitor: Monitor::default(),
             stuck: None,
+            deadline: None,
         };
         harness.limit_thoughts(THINKING_BUDGET);
         Ok(harness)
@@ -766,6 +791,19 @@ impl<S: Session> Harness<S> {
     /// the answer to a question does. It is off unless set.
     pub fn set_auto(&mut self, auto: bool) {
         self.auto = auto;
+    }
+
+    /// Limits the time the work has to `limit` from now: the model is told
+    /// of it with a message, and told how much is left as half, three
+    /// quarters and nine tenths of it go by, since when the time is up it
+    /// is stopped and what the files hold then is the result.
+    pub fn set_time_limit(&mut self, limit: Duration) {
+        self.deadline = Some(Deadline {
+            started: Instant::now(),
+            limit,
+            announced: false,
+            told: 0,
+        });
     }
 
     /// Sets the plan of the work aside, as the user does who has moved on
@@ -988,6 +1026,11 @@ impl<S: Session> Harness<S> {
             (None, true) => Some(UNATTENDED.to_string()),
             (after, false) => after,
         };
+        let after = match (after, self.time_limit()) {
+            (Some(after), Some(limit)) => Some(format!("{after}\n\n{limit}")),
+            (None, Some(limit)) => Some(limit),
+            (after, None) => after,
+        };
         let mut outcome = self.run(
             Turn::User(message.to_string()),
             false,
@@ -1085,7 +1128,9 @@ impl<S: Session> Harness<S> {
             };
             // The results that reach the cap need room for the account
             // they get too.
-            let capped = (self.steps >= self.max_calls && !self.auto) || self.stuck.is_some();
+            let ceiling = self.auto && self.steps >= self.max_calls * AUTO_CALLS;
+            let capped =
+                (self.steps >= self.max_calls && !self.auto) || ceiling || self.stuck.is_some();
             let more = if capped { self.account_tokens()? } else { 0 };
             if !compaction::make_room(self, &fed, more, on_event)? {
                 // Results that a compaction was to make room for still
@@ -1126,7 +1171,7 @@ impl<S: Session> Harness<S> {
                 let outcome =
                     self.account(prompt_for.as_deref().unwrap_or(STEPS_PROMPT), on_event)?;
                 self.monitor.clear();
-                if outcome == Outcome::Cut || !self.go_on() {
+                if outcome == Outcome::Cut || ceiling || !self.go_on() {
                     return Ok(outcome);
                 }
                 self.steps = 0;
@@ -1282,7 +1327,9 @@ impl<S: Session> Harness<S> {
                 let mut steer = None;
                 if let Some((name, arguments)) = observed
                     && self.steers(Feature::Monitor)
-                    && let Some(fired) = self.monitor.call(&name, &arguments, &output, changed)
+                    && let Some(fired) =
+                        self.monitor
+                            .call(&name, &arguments, watched(&name, &output), changed)
                 {
                     self.transcript.signal(fired);
                     match fired.step(self.auto) {
@@ -1340,9 +1387,51 @@ impl<S: Session> Harness<S> {
                 self.transcript.nudge(NUDGE);
                 self.unchanged = 0;
             }
+            if let Some(note) = self.time_left()
+                && let Some(last) = outputs.last_mut()
+            {
+                last.push_str("\n\n");
+                last.push_str(&note);
+                self.transcript.nudge(&note);
+            }
             input = Turn::Results(outputs);
             prompt = false;
         }
+    }
+
+    /// Word of the time the work has, if it is limited, for the first
+    /// message.
+    fn time_limit(&mut self) -> Option<String> {
+        let deadline = self
+            .deadline
+            .as_mut()
+            .filter(|deadline| !deadline.announced)?;
+        deadline.announced = true;
+        let left = deadline.limit.saturating_sub(deadline.started.elapsed());
+        Some(format!(
+            "<system-reminder>The work has {}. When the time is up you are stopped, and the files as they are then are the result: put a result that works where the message asks for it as soon as you have one, then go on improving it.</system-reminder>",
+            minutes(left)
+        ))
+    }
+
+    /// Word of how much time is left, once a share of it in [`TIME_TOLD`]
+    /// has gone by that the model has not been told of.
+    fn time_left(&mut self) -> Option<String> {
+        let deadline = self.deadline.as_mut()?;
+        let elapsed = deadline.started.elapsed();
+        let gone = elapsed.as_secs_f64() / deadline.limit.as_secs_f64().max(f64::MIN_POSITIVE);
+        let passed = TIME_TOLD.iter().filter(|share| gone >= **share).count();
+        if passed <= deadline.told {
+            return None;
+        }
+        deadline.told = passed;
+        let left = deadline.limit.saturating_sub(elapsed);
+        Some(format!(
+            "<system-reminder>Time gone: {} of the {} the work has, and {} left. When the time is up you are stopped, and the files as they are then are the result. If a result that works is not yet where the message asks for it, put the best you have there now, then go on improving it.</system-reminder>",
+            minutes(elapsed.min(deadline.limit)),
+            minutes(deadline.limit),
+            minutes(left)
+        ))
     }
 
     /// Feeds `outputs` as the results of the calls the last reply made,
@@ -1548,6 +1637,23 @@ fn too_long(unfinished: Option<&str>) -> String {
             "Your last reply ran to the most tokens one reply may have while it was writing a call to {name}, and was cut off there: the call was not made, and nothing changed. Make it in smaller parts: write a large file a part at a time, or write a short script that generates it and run that."
         ),
         None => "Your last reply ran to the most tokens one reply may have and was cut off there. Go on from where it stopped, in smaller parts.".to_string(),
+    }
+}
+
+/// What the monitor is shown of a call's output: a `python` call's
+/// without the parts that change from call to call whatever the code did.
+fn watched<'a>(name: &str, output: &'a str) -> &'a str {
+    match name {
+        python::NAME => python::printed(output),
+        _ => output,
+    }
+}
+
+/// `time` in whole minutes, rounded up, as "1 minute" or "5 minutes".
+fn minutes(time: Duration) -> String {
+    match time.as_secs().div_ceil(60) {
+        1 => "1 minute".to_string(),
+        minutes => format!("{minutes} minutes"),
     }
 }
 
@@ -2183,7 +2289,11 @@ mod tests {
 
     #[test]
     fn runs_the_same_python_code_twice_since_its_process_keeps_state() {
-        if Command::new("python3").arg("--version").output().is_err() {
+        if Command::new(python::interpreter())
+            .arg("--version")
+            .output()
+            .is_err()
+        {
             return;
         }
         let dir = scratch();
@@ -2205,6 +2315,27 @@ mod tests {
             .collect();
         assert!(results[0].starts_with("1\n"), "{results:?}");
         assert!(results[1].starts_with("2\n"), "{results:?}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sees_a_python_call_that_returns_what_it_returned_before() {
+        if Command::new(python::interpreter())
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = scratch();
+        let path = dir.join("log.jsonl");
+        let same = calling("python", &[("code", "print('same')")]);
+        let scripts = [same.clone(), same, reply(10, false)];
+        let mut harness = harness_in(&dir, &scripts, &path);
+        harness.set_toolset(Toolset::Python);
+        send(&mut harness, "go");
+        let log = fs::read_to_string(&path).unwrap();
+        assert!(log.contains(r#""signal":"repeat""#), "{log}");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2763,6 +2894,59 @@ mod tests {
         );
         assert_eq!(harness.stats().calls, 3);
         assert!(matches!(turns.last(), Some(Turn::Reply { text, .. }) if said_done(text)));
+    }
+
+    #[test]
+    fn ends_a_turn_in_auto_mode_at_ten_times_the_call_cap() {
+        let scripts: Vec<String> = (0..12)
+            .map(|n| reply_calling(10, "bash", "command", &format!("echo {n}")))
+            .chain([format!("{}\n</think>\n\nAll checked.\nDONE", filler(10))])
+            .collect();
+        let mut harness = harness(&scripts, 100_000, "I made ten calls.");
+        harness.set_call_limit(1);
+        harness.set_auto(true);
+        send(&mut harness, "go");
+        assert_eq!(harness.stats().calls, AUTO_CALLS);
+        let turns: Vec<&Turn> = harness.conversation().collect();
+        assert!(
+            turns
+                .iter()
+                .any(|turn| matches!(turn, Turn::User(m) if m == STEPS_PROMPT)),
+            "{turns:?}"
+        );
+        assert!(
+            !turns
+                .iter()
+                .any(|turn| matches!(turn, Turn::User(m) if m == GO_ON)),
+            "{turns:?}"
+        );
+    }
+
+    #[test]
+    fn tells_the_model_the_time_it_has_and_once_how_much_is_left() {
+        // A limit already gone by the first result: the message says how
+        // long the work has, the first result how much is left, and the
+        // second says nothing more of it.
+        let scripts = [
+            reply_calling(10, "bash", "command", "echo 0"),
+            reply_calling(10, "bash", "command", "echo 1"),
+            format!("{}\n</think>\n\nAll checked.\nDONE", filler(10)),
+        ];
+        let mut harness = harness(&scripts, 100_000, "");
+        harness.set_auto(true);
+        harness.set_time_limit(Duration::from_nanos(1));
+        send(&mut harness, "go");
+        assert!(fed(&harness).contains("The work has"), "{}", fed(&harness));
+        let results: Vec<&String> = harness
+            .conversation()
+            .filter_map(|turn| match turn {
+                Turn::Results(outputs) => outputs.last(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 2, "{results:?}");
+        assert!(results[0].contains("left"), "{results:?}");
+        assert!(!results[1].contains("left"), "{results:?}");
     }
 
     #[test]

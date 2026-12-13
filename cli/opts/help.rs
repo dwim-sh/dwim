@@ -39,6 +39,7 @@ const GROUPS: &[(&str, &[&str])] = &[
             "--shell",
             "--stats",
             "--thinking",
+            "--time-limit",
             "--tools",
             "--transcript",
         ],

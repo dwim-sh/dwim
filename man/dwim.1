@@ -24,9 +24,11 @@ and their output go to standard error.
 As no one is there to answer the model, it runs in auto mode: a reply
 with no command that does not end with
 .B DONE
-on a line of its own, and the account the model gives after a hundred
-tool calls, are answered with word to go on, with the tools on, up to ten
-times in a turn.
+on a line of its own is answered with word to go on, with the tools on, up
+to ten times in a turn.
+Its calls are not stopped at a hundred, as they are when someone is
+there, but at a thousand, when it is asked for an account that ends the
+turn.
 The model is told with the prompt to end its last reply so.
 A reply to a prompt for which the model has run no command, as the answer
 to a question is, ends the run as it is.
@@ -247,6 +249,24 @@ Show the model's thinking, and the files it reads, in the shell from the
 start, as
 .B Ctrl\-O
 does.
+.TP
+.BI \-\-time\-limit " seconds"
+The time the work has. The model is told of it with the first message,
+and told how much is left once half, three quarters and nine tenths of
+it have gone by, so that it puts a result that works in place before
+the time is up.
+.B dwim
+does not stop itself when it is: whoever runs it stops it, as a
+benchmark's harness does.
+.TP
+.BI \-\-tools " set"
+The tools the model is given:
+.B separate
+(the default), a tool each for the shell, reading, editing and the rest;
+or
+.BR python ,
+one tool that runs the model's code in a Python process kept for the
+session, with helpers that call the shell and the edits.
 .TP
 .BI \-\-transcript " file"
 Write the session's transcript to
@@ -606,6 +626,13 @@ that says so.
 The server to download from, instead of
 .IR https://huggingface.co ,
 such as a mirror.
+.TP
+.B DWIM_PYTHON
+The Python that
+.B \-\-tools python
+runs, instead of
+.B python3
+on the path.
 .SH EXIT STATUS
 .TP
 .B 0

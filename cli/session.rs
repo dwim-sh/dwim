@@ -53,6 +53,8 @@ pub struct Settings {
     pub shell: Option<PathBuf>,
     /// Which tools the model is given.
     pub tools: Toolset,
+    /// The time the work has, if it is limited.
+    pub time_limit: Option<Duration>,
     /// What the user's own server said it serves when last asked.
     pub served: Option<endpoint::Served>,
 }
@@ -292,6 +294,9 @@ pub fn harness(
     harness.set_thinking_budget(settings.thinking_budget);
     harness.set_model(settings.model);
     harness.set_toolset(settings.tools);
+    if let Some(limit) = settings.time_limit {
+        harness.set_time_limit(limit);
+    }
     if let Some(shell) = settings.shell.clone() {
         harness.set_shell(shell);
     }
@@ -689,6 +694,7 @@ mod tests {
             speculate: 0,
             shell: None,
             tools: Toolset::Separate,
+            time_limit: None,
             served: None,
         }
     }

@@ -1,3 +1,9 @@
+//! The monitor: it watches the calls of a turn for the signs of an agent
+//! going round in circles, a call that returns what it returned before,
+//! the same error again and again, a reply with only a thought, or a call
+//! with no arguments, and says how firmly the model should be steered off
+//! it, more firmly each time a sign comes back before the work moves on.
+
 use std::{
     collections::{HashSet, VecDeque, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
@@ -5,12 +11,20 @@ use std::{
 
 use serde_json::Value;
 
+use crate::tools::python;
+
+/// How many of the latest calls a call is compared with.
 const WINDOW: usize = 12;
 
+/// How many earlier calls among the latest must have run into an error
+/// for the same one again to be a sign.
 const ERRORS: usize = 2;
 
+/// Most characters of the line that names an error, by which errors are
+/// told apart.
 const ERROR_LINE: usize = 160;
 
+/// A sign of an agent going round in circles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signal {
     Repeat,
@@ -20,6 +34,7 @@ pub enum Signal {
 }
 
 impl Signal {
+    /// The sign's name, as the transcript records it.
     pub fn name(self) -> &'static str {
         match self {
             Signal::Repeat => "repeat",
@@ -30,18 +45,24 @@ impl Signal {
     }
 }
 
+/// A sign seen, and how many signs have been seen since the work last
+/// moved on, the sign's level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fired {
     pub signal: Signal,
     pub level: usize,
 }
 
+/// What is done about a sign: a note added to the call's result, or the
+/// turn's tools taken away and the model asked for an account.
 pub enum Step {
     Note(String),
     Stop(String),
 }
 
 impl Fired {
+    /// What is done about the sign at its level, `alone` when no one is
+    /// there to answer, so that the tools are taken away only later.
     pub fn step(self, alone: bool) -> Option<Step> {
         let what = match self.signal {
             Signal::Repeat => "This call returned the same as one you made a few calls ago",
@@ -74,6 +95,8 @@ impl Fired {
     }
 }
 
+/// The latest calls of a turn, every output seen in it, and the level
+/// the signs have reached.
 #[derive(Default)]
 pub struct Monitor {
     recent: VecDeque<Seen>,
@@ -81,6 +104,8 @@ pub struct Monitor {
     level: usize,
 }
 
+/// What is kept of a call: its name and arguments, its output, and the
+/// line that names its error, if it failed.
 struct Seen {
     call: u64,
     output: u64,
@@ -88,6 +113,10 @@ struct Seen {
 }
 
 impl Monitor {
+    /// Watches a call that returned `output`, `changed` if it changed a
+    /// file, and says the sign it shows, if it shows one. A call that
+    /// changed a file, or returned something new without failing, puts
+    /// the level back to nothing.
     pub fn call(
         &mut self,
         name: &str,
@@ -123,15 +152,19 @@ impl Monitor {
         }
     }
 
+    /// Notes a reply with only a thought in it.
     pub fn idle(&mut self) -> Fired {
         self.raise(Signal::IdleThought)
     }
 
+    /// Forgets the calls seen, for a new turn.
     pub fn clear(&mut self) {
         self.recent.clear();
         self.level = 0;
     }
 
+    /// The sign a call shows against the latest ones: the same call with
+    /// the same output, or an error the latest ones ran into enough.
     fn signal(&self, seen: &Seen) -> Option<Signal> {
         if self
             .recent
@@ -149,6 +182,7 @@ impl Monitor {
         (times >= ERRORS).then_some(Signal::SameError)
     }
 
+    /// Raises the level for a sign seen.
     fn raise(&mut self, signal: Signal) -> Fired {
         self.level += 1;
         Fired {
@@ -158,6 +192,9 @@ impl Monitor {
     }
 }
 
+/// Whether a call's output says it failed: its command exited with
+/// another code than zero, it was killed, the tool said it could not run
+/// it, or a python call's code raised an error.
 fn failed(output: &str) -> bool {
     let end = output.trim_end();
     match end
@@ -165,10 +202,16 @@ fn failed(output: &str) -> bool {
         .and_then(|rest| rest.rsplit_once("[exit code "))
     {
         Some((_, code)) => code != "0",
-        None => output.starts_with("error") || output.contains("[killed after"),
+        None => {
+            output.starts_with("error")
+                || output.contains("[killed after")
+                || output.contains(python::TRACEBACK)
+        }
     }
 }
 
+/// The last line of `output` that names an error, with its numbers
+/// taken out, so that the same error at another line or time is the same.
 fn error_line(output: &str) -> Option<String> {
     const MARKS: [&str; 7] = [
         "error",
@@ -191,6 +234,7 @@ fn error_line(output: &str) -> Option<String> {
     )
 }
 
+/// A hash of `value`, to compare what is seen without keeping it.
 fn hash(value: &impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
     value.hash(&mut hasher);

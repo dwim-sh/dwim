@@ -294,6 +294,7 @@ impl Transcript {
         self.write("nudge", json!({ "text": text }));
     }
 
+    /// Records a sign the monitor saw, with its level.
     pub fn signal(&mut self, fired: Fired) {
         self.write(
             "signal",
