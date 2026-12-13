@@ -3,13 +3,13 @@
 
 use std::{fmt::Write, path::Path, time::Duration};
 
-use crossterm::style::Stylize;
 use dwim::{
     model::{Device, Model, OnDisk, Size},
     providers::{Kind, hosted::Host},
     sys,
     tools::plan::{Plan, Step},
 };
+use ratatui::style::Stylize;
 
 use crate::{
     cmd::shell::slash::COMMANDS,
@@ -31,6 +31,8 @@ pub fn help(columns: usize) -> Vec<Line> {
         .collect();
     lines.push("enter while it works changes its course · esc interrupts".to_string());
     lines.push("ctrl+o shows or hides the thought · ctrl+d quits".to_string());
+    lines.push("pgup/pgdn or mouse wheel scroll · ctrl+home goes to the start".to_string());
+    lines.push("ctrl+end follows new output · shift+drag selects terminal text".to_string());
     report(vec![span("● "), span("Commands").bold()], lines, columns)
 }
 
@@ -252,13 +254,13 @@ pub fn plan(
     let steps = plan.steps();
     let under_way = plan.under_way();
     let doing = doing.filter(|_| !stale);
-    let mut heading = vec![span("● ").cyan(), span("Plan ").bold()];
+    let mut heading = vec![span("● ").light_cyan(), span("Plan ").bold()];
     heading.extend(bar(plan));
-    heading.push(span(format!(" {} of {}", plan.done(), steps.len())).dark_grey());
+    heading.push(span(format!(" {} of {}", plan.done(), steps.len())).dark_gray());
     if stale {
-        heading.push(span(" · from before your message").yellow());
+        heading.push(span(" · from before your message").light_yellow());
     } else if !working {
-        heading.push(span(" · paused · esc sets it aside").dark_grey());
+        heading.push(span(" · paused · esc sets it aside").dark_gray());
     }
     let mut lines = vec![tui::truncate(&heading, columns)];
     // Of a long plan, the steps done but the last are counted, and the
@@ -275,7 +277,7 @@ pub fn plan(
         steps.len()
     };
     if first > 0 {
-        lines.push(vec![span(format!("  ✓ {first} earlier steps")).dark_grey()]);
+        lines.push(vec![span(format!("  ✓ {first} earlier steps")).dark_gray()]);
     }
     for (i, step) in steps.iter().enumerate().take(end).skip(first) {
         let current = under_way == Some(i);
@@ -290,11 +292,11 @@ pub fn plan(
         let mut line = match (step.done, current) {
             _ if stale => {
                 let mark = if step.done { "  ✓ " } else { "  ○ " };
-                vec![span(mark).dark_grey(), span(text).dark_grey()]
+                vec![span(mark).dark_gray(), span(text).dark_gray()]
             }
-            (true, _) => vec![span("  ✓ ").green(), span(text).dark_grey()],
-            (false, true) => vec![span("  ◆ ").cyan(), span(text).bold()],
-            (false, false) => vec![span("  ○ ").dark_grey(), span(text)],
+            (true, _) => vec![span("  ✓ ").light_green(), span(text).dark_gray()],
+            (false, true) => vec![span("  ◆ ").light_cyan(), span(text).bold()],
+            (false, false) => vec![span("  ○ ").dark_gray(), span(text)],
         };
         if !rests.is_empty() {
             line.push(span(" ".repeat(pad)));
@@ -303,25 +305,25 @@ pub fn plan(
         lines.push(tui::truncate(&line, columns));
         if current && let Some(doing) = doing {
             let doing = tui::fit(doing, columns.saturating_sub(6));
-            lines.push(vec![span(format!("    ⎿ {doing}")).dark_grey()]);
+            lines.push(vec![span(format!("    ⎿ {doing}")).dark_gray()]);
         }
     }
     if end < steps.len() {
         lines.push(vec![
-            span(format!("  ○ {} more", steps.len() - end)).dark_grey(),
+            span(format!("  ○ {} more", steps.len() - end)).dark_gray(),
         ]);
     }
     let assumes = plan.assumes();
     if !assumes.is_empty() {
         lines.push(Line::new());
-        lines.push(vec![span("  Assumptions").dark_grey().bold()]);
+        lines.push(vec![span("  Assumptions").dark_gray().bold()]);
         for assume in assumes.iter().take(PLAN_ASSUMES) {
             let assume = tui::fit(&plain(assume), columns.saturating_sub(4));
-            lines.push(vec![span(format!("  · {assume}")).dark_grey()]);
+            lines.push(vec![span(format!("  · {assume}")).dark_gray()]);
         }
         if assumes.len() > PLAN_ASSUMES {
             lines.push(vec![
-                span(format!("  · {} more", assumes.len() - PLAN_ASSUMES)).dark_grey(),
+                span(format!("  · {} more", assumes.len() - PLAN_ASSUMES)).dark_gray(),
             ]);
         }
     }
@@ -332,13 +334,13 @@ pub fn plan(
 /// laid out yet: word that none is, and `doing`, what the model is at.
 pub fn no_plan(doing: Option<&str>, columns: usize) -> Vec<Line> {
     let mut lines = vec![vec![
-        span("● ").cyan(),
+        span("● ").light_cyan(),
         span("Plan").bold(),
-        span(" · working out the steps").dark_grey(),
+        span(" · working out the steps").dark_gray(),
     ]];
     if let Some(doing) = doing {
         let doing = tui::fit(doing, columns.saturating_sub(6));
-        lines.push(vec![span(format!("    ⎿ {doing}")).dark_grey()]);
+        lines.push(vec![span(format!("    ⎿ {doing}")).dark_gray()]);
     }
     lines
 }
@@ -364,12 +366,12 @@ pub fn plan_news(old: &Plan, new: &Plan, columns: usize) -> Vec<Line> {
             .enumerate()
         {
             let prefix = if i == 0 { first } else { &indent };
-            lines.push(vec![span(format!("{prefix}{text}")).dark_grey()]);
+            lines.push(vec![span(format!("{prefix}{text}")).dark_gray()]);
         }
     };
     if texts(old) != texts(new) {
         lines.push(vec![
-            span("● ").cyan(),
+            span("● ").light_cyan(),
             span(if old.is_empty() {
                 "Plan"
             } else {
@@ -388,7 +390,7 @@ pub fn plan_news(old: &Plan, new: &Plan, columns: usize) -> Vec<Line> {
         lines.push(Line::new());
     }
     if old.assumes() != new.assumes() && !new.assumes().is_empty() {
-        lines.push(vec![span("● ").cyan(), span("Assumptions").bold()]);
+        lines.push(vec![span("● ").light_cyan(), span("Assumptions").bold()]);
         for assume in new.assumes() {
             under(&mut lines, "  · ", &plain(assume));
         }
@@ -400,7 +402,7 @@ pub fn plan_news(old: &Plan, new: &Plan, columns: usize) -> Vec<Line> {
             .enumerate()
         {
             let mark = if i == 0 {
-                span("✓ ").green()
+                span("✓ ").light_green()
             } else {
                 span("  ")
             };
@@ -414,17 +416,17 @@ pub fn plan_news(old: &Plan, new: &Plan, columns: usize) -> Vec<Line> {
                 1..=3 => step.changed.join(", "),
                 n => format!("{n} files"),
             };
-            let mut line = vec![span(format!("  ⎿ {files} · ")).dark_grey()];
+            let mut line = vec![span(format!("  ⎿ {files} · ")).dark_gray()];
             match &step.check {
                 Some(check) => {
-                    line.push(span(tui::fit(&check.command, 60)).dark_grey());
+                    line.push(span(tui::fit(&check.command, 60)).dark_gray());
                     line.push(if check.passed {
-                        span(" ✓").green()
+                        span(" ✓").light_green()
                     } else {
-                        span(" ✗ failed").red()
+                        span(" ✗ failed").light_red()
                     });
                 }
-                None => line.push(span("unchecked").yellow()),
+                None => line.push(span("unchecked").light_yellow()),
             }
             lines.push(tui::truncate(&line, columns));
         }
@@ -440,8 +442,8 @@ fn bar(plan: &Plan) -> Line {
     let cells = steps.min(PLAN_BAR);
     let filled = (plan.done() * cells).checked_div(steps).unwrap_or(0);
     vec![
-        span("▰".repeat(filled)).cyan(),
-        span("▱".repeat(cells - filled)).dark_grey(),
+        span("▰".repeat(filled)).light_cyan(),
+        span("▱".repeat(cells - filled)).dark_gray(),
     ]
 }
 
@@ -456,12 +458,12 @@ fn rests_on(step: &Step, current: bool) -> Line {
         [one] => one.rsplit('/').next().unwrap_or(one).to_string(),
         many => format!("{} files", many.len()),
     };
-    let mut line = vec![span(files).dark_grey()];
+    let mut line = vec![span(files).dark_gray()];
     match &step.check {
-        Some(check) if check.passed => line.push(span(" ✓").green()),
-        Some(_) => line.push(span(" ✗").red()),
+        Some(check) if check.passed => line.push(span(" ✓").light_green()),
+        Some(_) => line.push(span(" ✗").light_red()),
         None if current => {}
-        None => line.push(span(" unchecked").yellow()),
+        None => line.push(span(" unchecked").light_yellow()),
     }
     line
 }
@@ -493,7 +495,7 @@ pub fn report(
         for text in tui::wrap(&detail, columns.saturating_sub(4)) {
             let prefix = if first { "  ⎿ " } else { "    " };
             first = false;
-            lines.push(vec![span(format!("{prefix}{text}")).dark_grey()]);
+            lines.push(vec![span(format!("{prefix}{text}")).dark_gray()]);
         }
     }
     lines
@@ -525,7 +527,7 @@ pub fn reply_line(segment: Segment, (i, text): (usize, &str)) -> Line {
     match segment {
         Segment::Thought | Segment::Note => {
             let bullet = if i == 0 { span("✻ ") } else { span("  ") };
-            vec![bullet.dark_grey(), span(text).dark_grey().italic()]
+            vec![bullet.dark_gray(), span(text).dark_gray().italic()]
         }
         Segment::Text => {
             let bullet = if i == 0 { span("● ") } else { span("  ") };

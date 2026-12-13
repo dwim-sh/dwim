@@ -21,9 +21,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossterm::{
-    event::{self, Event as Key, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
-    style::Stylize,
+use crossterm::event::{
+    self, Event as Key, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use dwim::{
     harness::{self, Event, Transcript},
@@ -36,6 +35,7 @@ use dwim::{
     sys::browser,
     tools::{bash::Progress, plan::Plan},
 };
+use ratatui::style::Stylize;
 
 use crate::{
     config::{self, Config},
@@ -129,21 +129,15 @@ pub fn run(
         app.say(&lines);
     }
     let result = app.run();
-    // Leave the conversation on screen, but not the input box, with where
-    // the transcript is as the last word and a blank line between it and
-    // whatever the shell prints next.
-    if let Some(path) = &app.transcript {
-        app.lines.push(vec![
-            span(format!("  Transcript in {}", view::tilde(path))).dark_grey(),
-        ]);
-    }
-    app.lines.push(Line::new());
-    app.screen.draw(&app.lines, &[], (0, 0))?;
+    let transcript = app.transcript.clone();
     // With no more messages to answer, and the turn in progress stopped,
     // the model's thread ends the transcript; while the model is still
     // loading, there is no transcript to end.
     let ready = app.ready;
     app.into_worker().finish(ready);
+    if let Some(path) = transcript {
+        println!("Transcript in {}", view::tilde(&path));
+    }
     result
 }
 
@@ -189,14 +183,14 @@ impl KeyEntry {
                 Line::new(),
                 vec![
                     span("  Where it answers the chat completions API, as http://localhost:8080")
-                        .dark_grey(),
+                        .dark_gray(),
                 ],
                 Line::new(),
                 vec![span(format!("  › {}", self.key))],
             ];
             if let Some(refused) = &self.refused {
                 rows.push(Line::new());
-                rows.push(vec![span(format!("  {refused}")).dark_yellow()]);
+                rows.push(vec![span(format!("  {refused}")).yellow()]);
             }
             return (rows, 4);
         }
@@ -214,7 +208,7 @@ impl KeyEntry {
         let last: String = self.key.chars().skip(start + hidden).collect();
         let mut key = vec![span(format!("  › {first}{}{last}", "•".repeat(hidden)))];
         if length > 0 {
-            key.push(span(format!("  {length} characters")).dark_grey());
+            key.push(span(format!("  {length} characters")).dark_gray());
         }
         let hint = match self.host.kind {
             Kind::Endpoint => {
@@ -225,13 +219,13 @@ impl KeyEntry {
         let mut rows = vec![
             vec![span(format!("  Key to {}", self.host.name)).bold()],
             Line::new(),
-            vec![span(hint).dark_grey()],
+            vec![span(hint).dark_gray()],
             Line::new(),
             key,
         ];
         if let Some(refused) = &self.refused {
             rows.push(Line::new());
-            rows.push(vec![span(format!("  {refused}")).dark_yellow()]);
+            rows.push(vec![span(format!("  {refused}")).yellow()]);
         }
         (rows, 4)
     }
@@ -269,16 +263,16 @@ impl Signin {
                 span(format!(
                     "  {frame} Waiting for you to agree in the browser…"
                 )),
-                span(format!(" {}s", self.since.elapsed().as_secs())).dark_grey(),
+                span(format!(" {}s", self.since.elapsed().as_secs())).dark_gray(),
             ],
             vec![
-                span(format!("    {go}")).dark_grey(),
+                span(format!("    {go}")).dark_gray(),
                 span(&self.url).underlined(),
             ],
             Line::new(),
             vec![
                 span("    OpenRouter makes a key for dwim, which is kept on this machine")
-                    .dark_grey(),
+                    .dark_gray(),
             ],
         ];
         (rows, 2)
@@ -379,7 +373,7 @@ struct App {
     loading: Duration,
     stats: harness::Stats,
     /// The part of the reply being generated, which part it is, the width
-    /// it is wrapped at, and how many of its lines have been printed.
+    /// it is wrapped at, and how many of its lines are in the history.
     reply: String,
     segment: Segment,
     reply_width: usize,
@@ -417,8 +411,8 @@ struct App {
     /// whether the message was taken in: the model may go on with the step
     /// it was at as if there were none.
     unheeded: bool,
-    /// Lines waiting to be printed above the live region, and whether the
-    /// last line printed there was blank.
+    /// Lines waiting to join the conversation, and whether the last line
+    /// added to it was blank.
     lines: Vec<Line>,
     blank: bool,
     worker: Worker,
@@ -448,6 +442,11 @@ impl App {
                         Some(entry) => entry.paste(&tui::sanitize(&text)),
                         None => self.input.insert(&tui::sanitize(&text)),
                     },
+                    Key::Mouse(mouse) => match mouse.kind {
+                        MouseEventKind::ScrollUp => self.scroll(false),
+                        MouseEventKind::ScrollDown => self.scroll(true),
+                        _ => {}
+                    },
                     _ => {}
                 }
                 dirty = true;
@@ -466,10 +465,34 @@ impl App {
         }
     }
 
+    /// Scrolls the conversation, or moves through the open picker.
+    fn scroll(&mut self, down: bool) {
+        if let Some(picker) = &mut self.picker {
+            picker.step(down);
+        } else if let Some(providers) = &mut self.providers {
+            providers.step(down);
+        } else if let Some(logins) = &mut self.logins {
+            logins.step(down);
+        } else {
+            self.screen.scroll(if down { 3 } else { -3 });
+        }
+    }
+
     /// Handles a key press, returning whether to quit.
     fn key(&mut self, key: KeyEvent) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let busy = !matches!(self.status, Status::Idle);
+        match key.code {
+            KeyCode::PageUp => self.screen.page(false),
+            KeyCode::PageDown => self.screen.page(true),
+            KeyCode::Home if ctrl => self.screen.oldest(),
+            KeyCode::End if ctrl => self.screen.follow(),
+            _ => return self.input_key(key, ctrl, busy),
+        }
+        false
+    }
+
+    fn input_key(&mut self, key: KeyEvent, ctrl: bool, busy: bool) -> bool {
         if self.picker.is_some() {
             self.pick(key);
             return false;
@@ -513,7 +536,7 @@ impl App {
             // With no turn to stop, esc sets a plan with steps left aside.
             KeyCode::Esc if !busy && self.ready && self.waiting() => {
                 self.plan = Plan::default();
-                self.say(&[vec![span("● The plan is set aside").dark_grey()]]);
+                self.say(&[vec![span("● The plan is set aside").dark_gray()]]);
                 self.worker.send(Request::SetPlanAside);
             }
             KeyCode::Esc => self.interrupt(),
@@ -978,7 +1001,7 @@ impl App {
             Ok(None) => {}
             Err(e) => {
                 self.lines.push(vec![
-                    span("● ").red(),
+                    span("● ").light_red(),
                     span(format!("error: signing in to OpenRouter: {e}")),
                 ]);
             }
@@ -1021,6 +1044,7 @@ impl App {
         if message.is_empty() {
             return;
         }
+        self.screen.follow();
         self.input.take();
         self.recalled = None;
         if self.history.last() != Some(&message) {
@@ -1058,6 +1082,7 @@ impl App {
         if message.is_empty() {
             return;
         }
+        self.screen.follow();
         self.input.take();
         self.recalled = None;
         if self.history.last() != Some(&message) {
@@ -1178,27 +1203,27 @@ impl App {
                         self.start(Request::Message(message));
                     }
                     _ if self.interrupted => {
-                        self.lines.push(vec![span("  ⎿ Interrupted").dark_grey()]);
+                        self.lines.push(vec![span("  ⎿ Interrupted").dark_gray()]);
                     }
                     _ => {}
                 }
             }
             Reply::Notice(text) => {
                 self.finish();
-                self.lines.push(vec![span(format!("● {text}")).dark_grey()]);
+                self.lines.push(vec![span(format!("● {text}")).dark_gray()]);
             }
             Reply::ThinkingBudget(tokens) => {
                 self.thinking_budget = tokens;
                 self.finish();
                 self.lines.push(vec![
-                    span(format!("● {}", view::budget_set(tokens))).dark_grey(),
+                    span(format!("● {}", view::budget_set(tokens))).dark_gray(),
                 ]);
             }
             Reply::Auto(auto) => {
                 self.auto = auto;
                 self.finish();
                 self.lines.push(vec![
-                    span(format!("● {}", view::auto_notice(auto))).dark_grey(),
+                    span(format!("● {}", view::auto_notice(auto))).dark_gray(),
                 ]);
             }
             Reply::Model {
@@ -1219,17 +1244,17 @@ impl App {
                 }
                 self.finish();
                 self.lines
-                    .push(vec![span(format!("● {notice}")).dark_grey()]);
+                    .push(vec![span(format!("● {notice}")).dark_gray()]);
             }
             Reply::Error(e) => {
                 self.finish();
                 self.lines
-                    .push(vec![span("● ").red(), span(format!("error: {e}"))]);
+                    .push(vec![span("● ").light_red(), span(format!("error: {e}"))]);
             }
             Reply::Unopened(e) => {
                 self.finish();
                 self.lines
-                    .push(vec![span("● ").red(), span(format!("error: {e}"))]);
+                    .push(vec![span("● ").light_red(), span(format!("error: {e}"))]);
                 self.provider = None;
                 self.device_name = None;
                 self.size = None;
@@ -1316,11 +1341,11 @@ impl App {
             self.finish();
             if event == Event::Compacting {
                 self.lines
-                    .push(vec![span("● ").dark_grey(), span(notice).dark_grey()]);
+                    .push(vec![span("● ").dark_gray(), span(notice).dark_gray()]);
                 self.status = Status::Reading(Instant::now());
             } else {
                 self.lines
-                    .push(vec![span(format!("  ⎿ {notice}")).dark_grey()]);
+                    .push(vec![span(format!("  ⎿ {notice}")).dark_gray()]);
                 self.lines.push(Line::new());
                 if let Event::Compacted { .. } = event {
                     self.status = Status::Reading(Instant::now());
@@ -1372,7 +1397,7 @@ impl App {
                 self.lines.push(vec![
                     span("● "),
                     span(&name).bold(),
-                    span(format!("({detail})")).dark_grey(),
+                    span(format!("({detail})")).dark_gray(),
                 ]);
                 self.doing = Some(format!("{name}({detail})"));
                 self.running = if name == "bash" {
@@ -1407,7 +1432,7 @@ impl App {
                         let prefix = if first { "  ⎿ " } else { "    " };
                         first = false;
                         self.lines
-                            .push(vec![span(format!("{prefix}{text}")).dark_grey()]);
+                            .push(vec![span(format!("{prefix}{text}")).dark_gray()]);
                     }
                 }
                 self.lines.push(Line::new());
@@ -1535,16 +1560,14 @@ impl App {
         }
     }
 
-    /// Prints `lines` above the live region, cut to the terminal's width.
+    /// Adds finished lines to the conversation.
     fn say(&mut self, lines: &[Line]) {
-        let (columns, _) = self.screen.size();
-        self.lines
-            .extend(lines.iter().map(|line| tui::truncate(line, columns)));
+        self.lines.extend_from_slice(lines);
     }
 
     fn draw(&mut self) -> Result<(), Box<dyn Error>> {
         let (columns, rows) = self.screen.size();
-        let mut live = Vec::new();
+        let mut streaming = Vec::new();
 
         // The line of the reply still being generated. An empty reply has no
         // line yet: after its thought, the model writes blank lines, or a
@@ -1556,7 +1579,7 @@ impl App {
         {
             let lines = tui::wrap(&self.reply, self.reply_width);
             let segment = self.segment;
-            live.extend(
+            streaming.extend(
                 lines
                     .into_iter()
                     .enumerate()
@@ -1564,11 +1587,12 @@ impl App {
                     .map(|line| view::reply_line(segment, line)),
             );
         }
+        let mut live = Vec::new();
         // A blank line between the conversation and the input box, unless
         // the conversation already ends in one: the message a reply is to,
         // and a tool's output, do.
         let blank = self.lines.last().map_or(self.blank, Line::is_empty);
-        if !live.is_empty() || !blank {
+        if !streaming.is_empty() || !blank {
             live.push(Line::new());
         }
         // The plan as it stands, while it has steps left or the model is
@@ -1595,10 +1619,10 @@ impl App {
                 .enumerate()
             {
                 let prefix = if i == 0 { "› " } else { "  " };
-                live.push(vec![span(format!("{prefix}{text}")).dark_grey()]);
+                live.push(vec![span(format!("{prefix}{text}")).dark_gray()]);
             }
             live.push(vec![
-                span("  ⎿ stopping the model to take this in").dark_grey(),
+                span("  ⎿ stopping the model to take this in").dark_gray(),
             ]);
             live.push(Line::new());
         }
@@ -1609,11 +1633,11 @@ impl App {
             && !progress.line.is_empty()
         {
             let line = vec![
-                span("  ⎿ ").dark_grey(),
+                span("  ⎿ ").dark_gray(),
                 if progress.stderr {
-                    span(&progress.line).dark_yellow()
+                    span(&progress.line).yellow()
                 } else {
-                    span(&progress.line).dark_grey()
+                    span(&progress.line).dark_gray()
                 },
             ];
             live.push(tui::truncate(&line, columns));
@@ -1628,7 +1652,7 @@ impl App {
                     "{left}{}{right}",
                     "─".repeat(columns.saturating_sub(2))
                 ))
-                .dark_grey(),
+                .dark_gray(),
             ]
         };
         // A picker, or the sign-in, in place of the input box while it is
@@ -1661,40 +1685,43 @@ impl App {
                 .map(|signin| (signin.rows(), "  esc to cancel"))
         };
         if let Some(((rows, row), keys)) = panel {
-            live.push(vec![span("─".repeat(columns)).dark_grey()]);
+            live.push(vec![span("─".repeat(columns)).dark_gray()]);
             let cursor = (live.len() + row, 2);
             live.extend(rows);
             live.push(Line::new());
-            live.push(vec![span(keys).dark_grey()]);
+            live.push(vec![span(keys).dark_gray()]);
             let lines = std::mem::take(&mut self.lines);
             if let Some(last) = lines.last() {
                 self.blank = last.is_empty();
             }
-            self.screen.draw(&lines, &live, cursor)?;
+            self.screen.draw(&lines, &streaming, &live, cursor)?;
             return Ok(());
         }
 
-        // The input box, as tall as its text but no taller than the screen,
-        // scrolled to show the cursor.
+        // Keep room for the conversation by limiting the draft to a third
+        // of the screen, scrolled to show the cursor.
         let (text, (row, column)) = self.input.layout(columns.saturating_sub(6).max(1));
-        let height = rows.saturating_sub(live.len() + 3).max(1);
+        let height = rows
+            .saturating_sub(live.len() + 3)
+            .max(1)
+            .min((rows / 3).max(1));
         let first = (row + 1).saturating_sub(height);
         live.push(border("╭", "╮"));
         let cursor = (live.len() + row - first, 4 + column);
         for (i, line) in text.into_iter().enumerate().skip(first).take(height) {
             let prompt = match (i, &self.status) {
                 (0, Status::Idle) => span("› ").bold(),
-                (0, _) => span("› ").dark_grey(),
+                (0, _) => span("› ").dark_gray(),
                 _ => span("  "),
             };
             let content = if self.input.is_empty() && self.provider.is_none() {
-                span("Type /login to connect a model").dark_grey()
+                span("Type /login to connect a model").dark_gray()
             } else if self.input.is_empty() && working {
-                span("Say what to change, and it changes course · esc stops it").dark_grey()
+                span("Say what to change, and it changes course · esc stops it").dark_gray()
             } else if self.input.is_empty() && self.waiting() {
-                span("Say go on, or what to change in the plan").dark_grey()
+                span("Say go on, or what to change in the plan").dark_gray()
             } else if self.input.is_empty() {
-                span("Ask anything, or describe what to build").dark_grey()
+                span("Ask anything, or describe what to build").dark_gray()
             } else {
                 span(line)
             };
@@ -1707,7 +1734,7 @@ impl App {
         if let Some(last) = lines.last() {
             self.blank = last.is_empty();
         }
-        self.screen.draw(&lines, &live, cursor)?;
+        self.screen.draw(&lines, &streaming, &live, cursor)?;
         Ok(())
     }
 
@@ -1727,11 +1754,11 @@ impl App {
                         " · {}",
                         view::connect_hint(openrouter::key().is_some())
                     ))
-                    .dark_grey(),
+                    .dark_gray(),
                 ]),
                 Some(Kind::Local) => Some(vec![
                     span(format!("● Local model is {doing}")),
-                    span(" · /model picks another model or provider").dark_grey(),
+                    span(" · /model picks another model or provider").dark_gray(),
                 ]),
                 Some(Kind::OpenRouter | Kind::Vercel | Kind::Cerebras | Kind::Endpoint) => None,
             };
@@ -1739,7 +1766,7 @@ impl App {
         let (frame, verb, details) = self.doing()?;
         Some(vec![
             span(format!("{frame} {verb}")).bold(),
-            span(format!(" {details}")).dark_grey(),
+            span(format!(" {details}")).dark_gray(),
         ])
     }
 
@@ -1748,6 +1775,12 @@ impl App {
     /// loads, how far along that is, at the right.
     fn footer(&self) -> Line {
         let (columns, _) = self.screen.size();
+        if self.screen.scrolling() {
+            return tui::truncate(
+                &vec![span("  Scrolled up · Ctrl+End: bottom").light_cyan()],
+                columns,
+            );
+        }
         let cwd = view::tilde(&self.cwd);
         let left = match self.provider {
             Some(provider) => format!("  {provider} · {cwd}"),
@@ -1766,7 +1799,7 @@ impl App {
             Some(pad) if pad >= 2 => format!("{left}{}{right}", " ".repeat(pad)),
             _ => format!("  {right}"),
         };
-        tui::truncate(&vec![span(line).dark_grey()], columns)
+        tui::truncate(&vec![span(line).dark_gray()], columns)
     }
 
     /// What the model is doing while it's busy: a frame of the spinner,

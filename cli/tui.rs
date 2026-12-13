@@ -1,33 +1,48 @@
-//! The terminal, driven like an inline chat UI, after Titania's: finished
-//! output scrolls up into the terminal's own scrollback like any other
-//! program's, while a live region at the bottom is redrawn in place.
+//! A fullscreen conversation with scrollable history and an input area
+//! anchored to the bottom of the terminal.
 
 use std::{
+    cell::RefCell,
     fs::File,
     io::{self, Write},
     mem,
     ops::Range,
+    panic,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use crossterm::{
-    cursor::{MoveDown, MoveToColumn, MoveUp},
+    cursor::Show,
     event::{
-        DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
-        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute, queue,
-    style::{Print, PrintStyledContent, StyledContent, Stylize},
-    terminal::{self, BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate},
+    terminal::{
+        self, BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen,
+        LeaveAlternateScreen,
+    },
 };
 use dwim::sys;
+use ratatui::{
+    Terminal,
+    backend::{Backend, CrosstermBackend},
+    layout::{Position, Rect},
+    style::{Style, Stylize},
+    text::{Line as TextLine, Span},
+};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// A line of styled text.
-pub type Line = Vec<StyledContent<String>>;
+pub type Line = Vec<Span<'static>>;
 
 /// Display width of a line.
 pub fn width(line: &Line) -> usize {
-    line.iter().map(|span| span.content().width()).sum()
+    line.iter().map(Span::width).sum()
 }
 
 /// Cuts a line down to at most `columns` wide.
@@ -36,7 +51,7 @@ pub fn truncate(line: &Line, columns: usize) -> Line {
     let mut truncated = Line::new();
     for span in line {
         let mut text = String::new();
-        for c in span.content().chars() {
+        for c in span.content.chars() {
             let char_width = c.width().unwrap_or(0);
             if char_width > left {
                 left = 0;
@@ -45,7 +60,7 @@ pub fn truncate(line: &Line, columns: usize) -> Line {
             text.push(c);
             left -= char_width;
         }
-        truncated.push(StyledContent::new(*span.style(), text));
+        truncated.push(Span::styled(text, span.style));
         if left == 0 {
             break;
         }
@@ -80,57 +95,37 @@ pub fn boxed(content: Line, columns: usize) -> Line {
     let inner = columns.saturating_sub(4);
     let content = truncate(&content, inner);
     let pad = inner - width(&content);
-    let mut line = vec![span("│ ").dark_grey()];
+    let mut line = vec![span("│ ").dark_gray()];
     line.extend(content);
     line.push(span(" ".repeat(pad)));
-    line.push(span(" │").dark_grey());
+    line.push(span(" │").dark_gray());
     line
 }
 
 /// A styled piece of text.
-pub fn span(text: impl Into<String>) -> StyledContent<String> {
-    StyledContent::new(Default::default(), text.into())
+pub fn span(text: impl Into<String>) -> Span<'static> {
+    Span::raw(text.into())
 }
 
-/// The terminal: finished lines are printed into the scrollback, and a live
-/// region below them (the line being generated, a status line, and the input
-/// box) is redrawn in place.
-///
-/// A draw never blanks the live region first: it writes over only the rows
-/// that changed, and sends the whole frame at once, so the terminal never
-/// shows a frame half drawn, whether or not it supports synchronized updates.
+/// A fullscreen conversation and a fixed input area.
 pub struct Screen {
-    /// Standard output, unbuffered, so that a frame is written whole.
-    out: File,
-    /// The live region as last drawn, a row each.
-    drawn: Vec<Line>,
-    /// Row and column the cursor was left at within the live region.
-    cursor: (usize, usize),
-    /// Terminal width at the last draw, or 0 before the first.
-    columns: usize,
-    /// Whether keyboard enhancement was pushed, and must be popped on exit.
-    enhanced: bool,
+    renderer: Renderer<CrosstermBackend<Output>>,
+    output: File,
+    bytes: Rc<RefCell<Vec<u8>>>,
+    _modes: Modes,
 }
 
 impl Screen {
     pub fn new() -> io::Result<Self> {
-        terminal::enable_raw_mode()?;
-        let mut out = sys::terminal::unbuffered(&io::stdout())?;
-        execute!(out, EnableBracketedPaste)?;
-        // Lets Shift+Enter be told apart from Enter, where supported.
-        let enhanced = terminal::supports_keyboard_enhancement().unwrap_or(false);
-        if enhanced {
-            execute!(
-                out,
-                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-            )?;
-        }
+        let mut output = sys::terminal::unbuffered(&io::stdout())?;
+        let modes = Modes::new(&mut output)?;
+        let bytes = Rc::new(RefCell::new(Vec::new()));
+        let renderer = Renderer::new(CrosstermBackend::new(Output(bytes.clone())))?;
         Ok(Self {
-            out,
-            drawn: Vec::new(),
-            cursor: (0, 0),
-            columns: 0,
-            enhanced,
+            renderer,
+            output,
+            bytes,
+            _modes: modes,
         })
     }
 
@@ -140,104 +135,279 @@ impl Screen {
         (columns.max(1) as usize, rows.max(1) as usize)
     }
 
-    /// Prints `lines` into the scrollback, then redraws the live region below
-    /// them, leaving the cursor at `cursor` (row, column) within it.
+    /// Scrolls the conversation by rows, with negative values moving up.
+    pub fn scroll(&mut self, rows: isize) {
+        self.renderer.history.scroll(rows);
+    }
+
+    pub fn page(&mut self, down: bool) {
+        let rows = self.renderer.history.height.saturating_sub(1).max(1) as isize;
+        self.scroll(if down { rows } else { -rows });
+    }
+
+    pub fn oldest(&mut self) {
+        self.renderer.history.top = Some(0);
+    }
+
+    pub fn follow(&mut self) {
+        self.renderer.history.top = None;
+    }
+
+    pub fn scrolling(&self) -> bool {
+        self.renderer.history.top.is_some()
+    }
+
+    /// Adds finished lines to history, shows the streaming reply after them,
+    /// and draws the input area with its cursor at the given (row, column).
     pub fn draw(
         &mut self,
         lines: &[Line],
+        streaming: &[Line],
         live: &[Line],
         cursor: (usize, usize),
     ) -> io::Result<()> {
-        let (columns, rows) = self.size();
-        // A line of the live region that wrapped would push it out of place
-        // for the next draw, so they are cut to the terminal's width. A
-        // region taller than the screen could not be moved back to its top,
-        // so it loses rows from the top, where the cursor is not.
-        let mut live: Vec<Line> = live.iter().map(|line| truncate(line, columns)).collect();
-        if live.is_empty() {
-            live.push(Line::new());
-        }
-        let cut = live.len().saturating_sub(rows);
-        live.drain(..cut);
-        let cursor = (
-            cursor.0.saturating_sub(cut).min(live.len() - 1),
-            cursor.1.min(columns - 1),
-        );
+        queue!(
+            self.renderer.terminal.backend_mut(),
+            BeginSynchronizedUpdate
+        )?;
+        let drawn = self.renderer.draw(lines, streaming, live, cursor);
+        let ended = queue!(self.renderer.terminal.backend_mut(), EndSynchronizedUpdate);
+        let mut bytes = self.bytes.borrow_mut();
+        let flushed = self.output.write_all(&bytes);
+        bytes.clear();
+        drawn.and(ended).and(flushed)
+    }
+}
 
-        // If the terminal was resized, it may have rewrapped what was drawn
-        // onto more rows, so the region is cleared and drawn whole, as it is
-        // the first time.
-        let resized = columns != self.columns;
-        let row_count = |width: usize| width.div_ceil(columns).max(1);
-        let up = self.drawn[..self.cursor.0]
-            .iter()
-            .map(|line| row_count(width(line)))
-            .sum::<usize>()
-            + self.cursor.1 / columns;
+struct Renderer<B: Backend> {
+    terminal: Terminal<B>,
+    history: History,
+}
 
-        let mut frame = Vec::new();
-        queue!(frame, BeginSynchronizedUpdate, MoveToColumn(0))?;
-        if up > 0 {
-            queue!(frame, MoveUp(up as u16))?;
-        }
-        if resized {
-            queue!(frame, Clear(ClearType::FromCursorDown))?;
-        }
-        let before: &[Line] = if resized { &[] } else { &self.drawn };
-        // The row of the screen being written, counted from the region's top.
-        let mut row = 0;
-        for (i, line) in lines.iter().chain(&live).enumerate() {
-            if i > 0 {
-                queue!(frame, Print("\r\n"))?;
-            }
-            if before.get(row) == Some(line) {
-                row += 1;
-                continue;
-            }
-            let line_width = width(line);
-            for span in line {
-                queue!(frame, PrintStyledContent(span.clone()))?;
-            }
-            // A line as wide as the screen leaves the cursor on its last
-            // column, where clearing would erase that column.
-            if !line_width.is_multiple_of(columns) || line_width == 0 {
-                queue!(frame, Clear(ClearType::UntilNewLine))?;
-            }
-            row += row_count(line_width);
-        }
-        // Rows of a region taller than this one are left below it.
-        if before.len() > row {
-            queue!(
-                frame,
-                MoveDown(1),
-                MoveToColumn(0),
-                Clear(ClearType::FromCursorDown),
-                MoveUp(1)
-            )?;
-        }
-        let below = live.len() - 1 - cursor.0;
-        if below > 0 {
-            queue!(frame, MoveUp(below as u16))?;
-        }
-        queue!(frame, MoveToColumn(cursor.1 as u16), EndSynchronizedUpdate)?;
-        self.out.write_all(&frame)?;
-        self.out.flush()?;
+impl<B: Backend> Renderer<B> {
+    fn new(backend: B) -> Result<Self, B::Error> {
+        Ok(Self {
+            terminal: Terminal::new(backend)?,
+            history: History::default(),
+        })
+    }
 
-        self.drawn = live;
-        self.cursor = cursor;
-        self.columns = columns;
+    fn draw(
+        &mut self,
+        lines: &[Line],
+        streaming: &[Line],
+        live: &[Line],
+        cursor: (usize, usize),
+    ) -> Result<(), B::Error> {
+        let history = &mut self.history;
+        self.terminal.draw(|frame| {
+            let area = frame.area();
+            let columns = area.width.max(1) as usize;
+            history.append(lines, columns);
+            let streaming: Vec<Line> = streaming
+                .iter()
+                .flat_map(|line| wrap_line(line, columns))
+                .collect();
+            let height = live.len().min(area.height as usize);
+            history.height = area.height as usize - height;
+            history.total = history.rows.len() + streaming.len();
+            let bottom = history.total.saturating_sub(history.height);
+            let top = history.top.unwrap_or(bottom).min(bottom);
+            if history.top.is_some() {
+                history.top = Some(top);
+            }
+            for (row, line) in history
+                .rows
+                .iter()
+                .chain(&streaming)
+                .skip(top)
+                .take(history.height)
+                .enumerate()
+            {
+                frame.render_widget(
+                    TextLine::from(line.clone()),
+                    Rect::new(area.x, area.y + row as u16, area.width, 1),
+                );
+            }
+            // A picker or pasted draft can be taller than the terminal.
+            let cut = live.len().saturating_sub(height).min(cursor.0);
+            let y = area.y + history.height as u16;
+            for (row, line) in live.iter().skip(cut).take(height).enumerate() {
+                frame.render_widget(
+                    TextLine::from(line.clone()),
+                    Rect::new(area.x, y + row as u16, area.width, 1),
+                );
+            }
+            if height > 0 && area.width > 0 {
+                frame.set_cursor_position(Position::new(
+                    area.x + cursor.1.min(columns - 1) as u16,
+                    y + cursor.0.saturating_sub(cut).min(height - 1) as u16,
+                ));
+            }
+        })?;
         Ok(())
     }
 }
 
-impl Drop for Screen {
-    fn drop(&mut self) {
-        if self.enhanced {
-            let _ = execute!(self.out, PopKeyboardEnhancementFlags);
-        }
-        let _ = execute!(self.out, DisableBracketedPaste);
-        let _ = terminal::disable_raw_mode();
+/// Finished output and its wrapped rows. Appending does not rewrap older
+/// output, and scrolling back keeps the same position as new output arrives.
+#[derive(Default)]
+struct History {
+    lines: Vec<Line>,
+    rows: Vec<Line>,
+    starts: Vec<usize>,
+    columns: usize,
+    /// The first visible row, or None to follow the latest output.
+    top: Option<usize>,
+    height: usize,
+    total: usize,
+}
+
+impl History {
+    fn scroll(&mut self, rows: isize) {
+        let bottom = self.total.saturating_sub(self.height);
+        let top = self
+            .top
+            .unwrap_or(bottom)
+            .saturating_add_signed(rows)
+            .min(bottom);
+        self.top = (top < bottom).then_some(top);
     }
+
+    fn append(&mut self, lines: &[Line], columns: usize) {
+        if columns != self.columns {
+            // Keep the same part of the same logical line in view on resize.
+            let anchor = self.top.and_then(|top| {
+                let line = self
+                    .starts
+                    .partition_point(|&start| start <= top)
+                    .checked_sub(1)?;
+                Some((line, (top - self.starts[line]) * self.columns))
+            });
+            self.rows.clear();
+            self.starts.clear();
+            for line in &self.lines {
+                self.starts.push(self.rows.len());
+                self.rows.extend(wrap_line(line, columns));
+            }
+            if let Some((line, column)) = anchor {
+                let end = self
+                    .starts
+                    .get(line + 1)
+                    .copied()
+                    .unwrap_or(self.rows.len());
+                self.top = Some((self.starts[line] + column / columns).min(end.saturating_sub(1)));
+            }
+            self.columns = columns;
+        }
+        for line in lines {
+            self.starts.push(self.rows.len());
+            self.rows.extend(wrap_line(line, columns));
+        }
+        self.lines.extend_from_slice(lines);
+    }
+}
+
+/// Wraps finished output without losing its styles or splitting graphemes.
+fn wrap_line(line: &Line, columns: usize) -> Vec<Line> {
+    let mut rows = Vec::new();
+    let mut row = Line::new();
+    let mut used = 0;
+    for span in line {
+        let mut text = String::new();
+        for grapheme in span.styled_graphemes(Style::default()) {
+            let width = grapheme.symbol.width();
+            if used + width > columns && used > 0 {
+                row.push(Span::styled(mem::take(&mut text), span.style));
+                rows.push(mem::take(&mut row));
+                used = 0;
+            }
+            text.push_str(grapheme.symbol);
+            used += width;
+        }
+        row.push(Span::styled(text, span.style));
+    }
+    rows.push(row);
+    rows
+}
+
+/// Buffers a complete Ratatui frame, including backend flushes. The screen
+/// writes it once, so partial frames do not flicker on terminals without
+/// synchronized updates.
+struct Output(Rc<RefCell<Vec<u8>>>);
+
+impl Write for Output {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Restores the original screen and input modes on exit or panic.
+struct Modes {
+    enhanced: bool,
+    active: Arc<AtomicBool>,
+}
+
+impl Modes {
+    fn new(output: &mut File) -> io::Result<Self> {
+        terminal::enable_raw_mode()?;
+        let mut modes = Self {
+            enhanced: false,
+            active: Arc::new(AtomicBool::new(true)),
+        };
+        execute!(
+            output,
+            EnterAlternateScreen,
+            EnableBracketedPaste,
+            EnableMouseCapture
+        )?;
+        // Lets Shift+Enter be told apart from Enter, where supported.
+        if terminal::supports_keyboard_enhancement().unwrap_or(false) {
+            execute!(
+                output,
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )?;
+            modes.enhanced = true;
+        }
+        let active = modes.active.clone();
+        let enhanced = modes.enhanced;
+        let previous = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            restore(&active, enhanced);
+            previous(info);
+        }));
+        Ok(modes)
+    }
+}
+
+impl Drop for Modes {
+    fn drop(&mut self) {
+        restore(&self.active, self.enhanced);
+    }
+}
+
+fn restore(active: &AtomicBool, enhanced: bool) {
+    if !active.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let mut output = io::stdout();
+    if enhanced {
+        let _ = execute!(output, PopKeyboardEnhancementFlags);
+    }
+    let _ = execute!(
+        output,
+        EndSynchronizedUpdate,
+        DisableMouseCapture,
+        DisableBracketedPaste,
+        Show,
+        LeaveAlternateScreen
+    );
+    let _ = terminal::disable_raw_mode();
 }
 
 /// Wraps text into lines at most `width` columns wide, breaking between words
@@ -452,7 +622,155 @@ impl Input {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::{backend::TestBackend, buffer::Buffer};
+
     use super::*;
+
+    #[test]
+    fn scrolling_stays_put_while_output_arrives_and_can_resume_following() {
+        let mut renderer = Renderer::new(TestBackend::new(20, 6)).unwrap();
+        let lines: Vec<_> = (0..30)
+            .map(|i| vec![span(format!("entry-{i:02}"))])
+            .collect();
+        let live = vec![vec![span("draft")], vec![span("footer")]];
+        renderer.draw(&lines, &[], &live, (0, 3)).unwrap();
+        assert!(buffer_text(renderer.terminal.backend().buffer()).contains("entry-29"));
+
+        renderer.history.scroll(-2);
+        renderer.draw(&[], &[], &live, (0, 3)).unwrap();
+        let before = buffer_text(renderer.terminal.backend().buffer());
+        let added = vec![vec![span("entry-30")]];
+        renderer
+            .draw(&added, &[vec![span("streaming")]], &live, (0, 3))
+            .unwrap();
+        assert_eq!(buffer_text(renderer.terminal.backend().buffer()), before);
+        assert_eq!(
+            renderer.terminal.backend().cursor_position(),
+            Position::new(3, 4)
+        );
+
+        renderer.history.scroll(isize::MAX);
+        renderer
+            .draw(&[], &[vec![span("streaming")]], &live, (0, 3))
+            .unwrap();
+        assert!(renderer.history.top.is_none());
+        let after = buffer_text(renderer.terminal.backend().buffer());
+        assert!(after.contains("entry-30"));
+        assert!(after.contains("streaming"));
+        renderer.terminal.backend().assert_scrollback_empty();
+    }
+
+    #[test]
+    fn resize_keeps_the_reading_position_and_rewraps_finished_output() {
+        let mut renderer = Renderer::new(TestBackend::new(8, 5)).unwrap();
+        let lines = vec![
+            vec![span("one")],
+            vec![span("abcdefghijklmnop")],
+            vec![span("tail-1")],
+            vec![span("tail-2")],
+            vec![span("tail-3")],
+        ];
+        renderer
+            .draw(&lines, &[], &[vec![span("draft")]], (0, 2))
+            .unwrap();
+        renderer.history.top = Some(2);
+        renderer.terminal.backend_mut().resize(4, 5);
+        renderer
+            .draw(&[], &[], &[vec![span("edit")]], (0, 2))
+            .unwrap();
+        assert!(buffer_text(renderer.terminal.backend().buffer()).starts_with("ijkl\n"));
+        renderer.terminal.backend_mut().resize(8, 5);
+        renderer
+            .draw(&[], &[], &[vec![span("draft")]], (0, 2))
+            .unwrap();
+        assert!(buffer_text(renderer.terminal.backend().buffer()).starts_with("ijklmnop\n"));
+    }
+
+    #[test]
+    fn resizing_the_input_keeps_history_and_removes_old_draft_rows() {
+        let mut renderer = Renderer::new(TestBackend::new(20, 8)).unwrap();
+        renderer
+            .draw(&[vec![span("saved")]], &[], &[], (0, 0))
+            .unwrap();
+        for height in [2, 6, 3, 8, 1] {
+            let live = vec![vec![span("draft")]; height];
+            renderer.draw(&[], &[], &live, (height - 1, 3)).unwrap();
+            let backend = renderer.terminal.backend();
+            assert_eq!(
+                buffer_text(backend.buffer()).matches("draft").count(),
+                height
+            );
+            assert_eq!(backend.cursor_position(), Position::new(3, 7));
+            backend.assert_scrollback_empty();
+        }
+        assert_eq!(renderer.history.lines.len(), 1);
+        assert!(buffer_text(renderer.terminal.backend().buffer()).contains("saved"));
+    }
+
+    #[test]
+    fn streaming_lines_are_replaced_and_committed_once() {
+        let mut renderer = Renderer::new(TestBackend::new(20, 6)).unwrap();
+        renderer
+            .draw(&[], &[vec![span("partial")]], &[], (0, 0))
+            .unwrap();
+        renderer
+            .draw(&[], &[vec![span("complete")]], &[], (0, 0))
+            .unwrap();
+        renderer
+            .draw(
+                &[vec![span("complete")]],
+                &[vec![span("next")]],
+                &[],
+                (0, 0),
+            )
+            .unwrap();
+        let text = buffer_text(renderer.terminal.backend().buffer());
+        assert!(!text.contains("partial"));
+        assert_eq!(text.matches("complete").count(), 1);
+        assert_eq!(text.matches("next").count(), 1);
+    }
+
+    #[test]
+    fn history_beyond_65535_rows_can_be_scrolled_to_the_start() {
+        let mut renderer = Renderer::new(TestBackend::new(12, 4)).unwrap();
+        let lines: Vec<_> = (0..70_000)
+            .map(|i| vec![span(format!("entry-{i}"))])
+            .collect();
+        renderer.draw(&lines, &[], &[], (0, 0)).unwrap();
+        assert!(buffer_text(renderer.terminal.backend().buffer()).contains("entry-69999"));
+        renderer.history.scroll(isize::MIN);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        assert!(buffer_text(renderer.terminal.backend().buffer()).starts_with("entry-0\n"));
+    }
+
+    #[test]
+    fn wrapping_keeps_graphemes_and_styles() {
+        let mut renderer = Renderer::new(TestBackend::new(4, 4)).unwrap();
+        let line = vec![span("ab界").light_red(), span("e\u{301}xyz").bold()];
+        renderer.draw(&[line], &[], &[], (0, 0)).unwrap();
+        let buffer = renderer.terminal.backend().buffer();
+        assert_eq!(buffer[(2, 0)].symbol(), "界");
+        assert_eq!(buffer[(0, 1)].symbol(), "e\u{301}");
+        assert_eq!(buffer[(2, 0)].fg, ratatui::style::Color::LightRed);
+        assert!(
+            buffer[(0, 1)]
+                .modifier
+                .contains(ratatui::style::Modifier::BOLD)
+        );
+    }
+
+    #[test]
+    fn a_tall_picker_keeps_its_selection_visible() {
+        let mut renderer = Renderer::new(TestBackend::new(12, 3)).unwrap();
+        let live: Vec<_> = (0..10).map(|i| vec![span(format!("row-{i}"))]).collect();
+        for row in 0..10 {
+            renderer.draw(&[], &[], &live, (row, 2)).unwrap();
+            let backend = renderer.terminal.backend();
+            let cursor = backend.cursor_position();
+            assert!(cursor.y < 3);
+            assert_eq!(backend.buffer()[(4, cursor.y)].symbol(), row.to_string());
+        }
+    }
 
     #[test]
     fn wrap_breaks_between_words() {
@@ -496,5 +814,16 @@ mod tests {
         input.set("ab\ncd".to_string());
         input.home();
         assert_eq!(input.layout(10).1, (1, 0));
+    }
+
+    fn buffer_text(buffer: &Buffer) -> String {
+        buffer
+            .content
+            .chunks(buffer.area.width as usize)
+            .map(|cells| {
+                let row: String = cells.iter().map(|cell| cell.symbol()).collect();
+                format!("{}\n", row.trim_end())
+            })
+            .collect()
     }
 }
