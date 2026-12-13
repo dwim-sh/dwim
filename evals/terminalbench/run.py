@@ -51,10 +51,11 @@ DATASET = "terminal-bench/terminal-bench@4.1.0"
 # are newer, and the tasks' images are of those or later.
 GLIBC = "2.28"
 
-# Where the program and the server's socket's directory are mounted in a
-# task's container, as agent.py has them.
+# Where the program, the server's socket's directory, and a Python for
+# `--tools python` are mounted in a task's container, as agent.py has them.
 PROGRAM = "/opt/dwim/dwim"
 SOCKETS = "/run/dwim"
+PYTHON = "/opt/dwim/python"
 
 # How long the server has to start listening, which it does before it
 # loads the model.
@@ -99,16 +100,22 @@ def arguments():
     parser.add_argument("--provider", choices=PROVIDERS, default="local", help="where the model runs: on this machine, or at a host with the key in the environment (default: %(default)s)")
     parser.add_argument("--endpoint", help="the server's address as the containers reach it, as http://host:port, for --provider endpoint")
     parser.add_argument("--agent-timeout-multiplier", type=float, default=1.0, help="times each task's time limit for the agent (default: %(default)s)")
+    parser.add_argument("--environment-build-timeout-multiplier", type=float, default=1.0, help="times each task's time limit for pulling or building its image and starting its container (default: %(default)s)")
     parser.add_argument("--workers", type=int, default=2, help="tasks run at once, and sessions the server has room for (default: %(default)s)")
     parser.add_argument("--run-id", help="name of the run, to start or to take up (default: the dataset and dwim's commit)")
     parser.add_argument("--runs", default=str(ROOT / "evals" / "runs"), help="where runs are kept (default: %(default)s)")
     parser.add_argument("--binary", help="the program to run, built for Linux and glibc 2.28 (default: built with cargo-zigbuild)")
+    parser.add_argument("--python", help="a directory with a Python of its own, as python-build-standalone's install_only builds are, for `--tools python` in images that have none")
     args = parser.parse_args(argv)
     args.dwim_args = dwim_args
     if (args.provider == "endpoint") != bool(args.endpoint):
         parser.error("--provider endpoint and --endpoint go together")
     if args.provider == "local" and platform.system() != "Linux":
         parser.error("the model runs here for the containers only on Linux: run with --provider and a host")
+    if args.python:
+        args.python = pathlib.Path(args.python).resolve()
+        if not (args.python / "bin" / "python3").is_file():
+            parser.error(f"--python: no bin/python3 in {args.python}")
     return args
 
 
@@ -256,11 +263,15 @@ def harbor(args, binary, run, server):
             kwargs["socket"] = server.socket
         if args.endpoint:
             kwargs["endpoint"] = args.endpoint
+        if args.python:
+            mounts.append({"type": "bind", "source": str(args.python), "target": PYTHON, "read_only": True})
+            kwargs["python"] = True
         command = [
             executable, "run", "--dataset", args.dataset, "--agent", "agent:Dwim",
             "--jobs-dir", run, "--job-name", "job", "--n-concurrent", str(args.workers),
             "--mounts", json.dumps(mounts), "--yes",
             "--agent-timeout-multiplier", str(args.agent_timeout_multiplier),
+            "--environment-build-timeout-multiplier", str(args.environment_build_timeout_multiplier),
             *[option for key, value in kwargs.items() for option in ("--ak", f"{key}={json.dumps(value)}")],
         ]
         for task in args.task or []:
