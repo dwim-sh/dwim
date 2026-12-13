@@ -329,7 +329,16 @@ Scrolling up holds the reading position while new output arrives.
 Ctrl+Home goes to the start; Ctrl+End returns to the latest output and
 follows it. Sending a message also returns to the latest output.
 The mouse wheel moves the selection when a picker is open.
-Hold Shift while dragging to select text in terminals that support it.
+Dragging with the mouse selects conversation text and copies it to the
+clipboard, through the terminal (OSC 52) and through
+.BR wl-copy ,
+.BR xclip ,
+.B xsel
+or
+.BR pbcopy ,
+whichever is there. The selection stays highlighted until the next key
+or click; Ctrl+C then only clears it. Hold Shift while dragging to use
+the terminal's own selection instead, in terminals that support it.
 On exit, the original terminal screen is restored and the transcript's
 path is printed.
 .PP

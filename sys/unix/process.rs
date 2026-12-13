@@ -1,9 +1,9 @@
 //! Child processes: sessions, process groups, and signals.
 
 use std::{
-    io,
+    io::{self, Write},
     os::unix::process::{CommandExt, ExitStatusExt},
-    process::{Command, ExitStatus},
+    process::{Command, ExitStatus, Stdio},
     ptr,
     sync::{
         Once,
@@ -43,6 +43,27 @@ pub fn hold(pid: u32) -> Held {
         slot.compare_exchange(0, pid as i32, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     }))
+}
+
+/// Runs `command` with `text` as its input, its output discarded.
+///
+/// Returns once the text is written; the child is reaped on a background
+/// thread.
+pub fn feed(mut command: Command, text: &str) -> io::Result<()> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let written = child
+        .stdin
+        .take()
+        .expect("a piped stdin")
+        .write_all(text.as_bytes());
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    written
 }
 
 /// Makes `command` call `setsid(2)` before exec, so the child leads a new

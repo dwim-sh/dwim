@@ -72,6 +72,7 @@ Run `dwim` in a project directory. It opens a shell: type what you want, and
 the model reads files, runs commands, and answers.
 Page Up/Down or the mouse wheel scroll through the conversation while the
 input stays at the bottom. Ctrl+End returns to the latest output.
+Drag with the mouse to select text and copy it to the clipboard.
 Tools show a short output tail while running and fold to one line when
 finished. Click a tool to expand its output, or press Ctrl+T, use Up/Down
 to select a tool, and Enter to expand or fold it. Esc returns to typing.

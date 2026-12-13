@@ -422,7 +422,14 @@ impl App {
             if event::poll(TICK)? {
                 match event::read()? {
                     Key::Key(key) if key.kind != KeyEventKind::Release => {
-                        if self.key(key) {
+                        // The selection is already copied: Ctrl+C after
+                        // it, out of habit, only clears it, and does
+                        // not quit.
+                        let copied = self.screen.has_selection()
+                            && key.modifiers.contains(KeyModifiers::CONTROL)
+                            && matches!(key.code, KeyCode::Char('c' | 'C'));
+                        self.screen.clear_selection();
+                        if !copied && self.key(key) {
                             return Ok(());
                         }
                     }
@@ -434,7 +441,13 @@ impl App {
                         MouseEventKind::ScrollUp => self.scroll(false),
                         MouseEventKind::ScrollDown => self.scroll(true),
                         MouseEventKind::Down(MouseButton::Left) => {
-                            self.screen.click_tool(mouse.row as usize);
+                            self.screen.press(mouse.row as usize, mouse.column as usize);
+                        }
+                        MouseEventKind::Drag(MouseButton::Left) => {
+                            self.screen.drag(mouse.row as usize, mouse.column as usize);
+                        }
+                        MouseEventKind::Up(MouseButton::Left) => {
+                            self.screen.release(mouse.row as usize);
                         }
                         _ => {}
                     },

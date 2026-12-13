@@ -34,7 +34,7 @@ pub fn help(columns: usize) -> Vec<Line> {
     lines.push("click a tool to fold or expand · ctrl+t focuses tools".to_string());
     lines.push("in tools: ↑↓ selects · enter expands or folds · esc returns to input".to_string());
     lines.push("pgup/pgdn or mouse wheel scroll · ctrl+home goes to the start".to_string());
-    lines.push("ctrl+end follows new output · shift+drag selects terminal text".to_string());
+    lines.push("ctrl+end follows new output · drag selects and copies text".to_string());
     report(vec![span("● "), span("Commands").bold()], lines, columns)
 }
 
