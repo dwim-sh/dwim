@@ -16,6 +16,7 @@ use std::{
     },
 };
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use crossterm::{
     cursor::Show,
     event::{
@@ -197,6 +198,73 @@ impl Screen {
         }
     }
 
+    /// Starts selecting conversation text at a terminal row and column.
+    pub fn press(&mut self, row: usize, column: usize) {
+        let history = &mut self.renderer.history;
+        history.selection = (row < history.height).then(|| {
+            let at = (history.visible_top + row, column);
+            Selection {
+                anchor: at,
+                head: at,
+            }
+        });
+    }
+
+    /// Extends the selection to a terminal row and column, scrolling when
+    /// the mouse is dragged to the top row or below the conversation.
+    pub fn drag(&mut self, row: usize, column: usize) {
+        let history = &mut self.renderer.history;
+        if history.selection.is_none() || history.height == 0 {
+            return;
+        }
+        if row == 0 {
+            history.scroll(-1);
+        } else if row >= history.height {
+            history.scroll(1);
+        }
+        let bottom = history.total.saturating_sub(history.height);
+        let top = history.top.unwrap_or(bottom).min(bottom);
+        let at = (top + row.min(history.height - 1), column);
+        if let Some(selection) = &mut history.selection {
+            selection.head = at;
+        }
+    }
+
+    /// Ends a press: one that did not move clicks the row it is on, and a
+    /// drag copies the text it selected to the clipboard, and keeps it
+    /// highlighted until the next key or click.
+    pub fn release(&mut self, row: usize) {
+        let history = &mut self.renderer.history;
+        match history.selection.take() {
+            Some(selection) if selection.anchor != selection.head => {
+                let text = history.selected_text(&selection);
+                history.selection = Some(selection);
+                if !text.is_empty() {
+                    self.copy(&text);
+                }
+            }
+            _ => self.click_tool(row),
+        }
+    }
+
+    /// Whether text selected with the mouse is highlighted.
+    pub fn has_selection(&self) -> bool {
+        self.renderer.history.selection.is_some()
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.renderer.history.selection = None;
+    }
+
+    /// Puts `text` on the clipboard: through the terminal, with OSC 52,
+    /// which also reaches a local clipboard over SSH, and through the
+    /// system's clipboard command, for terminals without OSC 52.
+    fn copy(&mut self, text: &str) {
+        let osc = format!("\x1b]52;c;{}\x07", STANDARD.encode(text));
+        let _ = self.output.write_all(osc.as_bytes());
+        let _ = sys::clipboard::copy(text);
+    }
+
     /// Expands or folds the tool heading at a terminal row.
     pub fn click_tool(&mut self, row: usize) {
         let history = &mut self.renderer.history;
@@ -313,13 +381,13 @@ impl<B: Backend> Renderer<B> {
             let area = frame.area();
             let columns = area.width.max(1) as usize;
             history.append(lines, columns);
-            let streaming: Vec<Line> = streaming
+            history.streaming = streaming
                 .iter()
                 .flat_map(|line| wrap_line(line, columns))
                 .collect();
             let height = live.len().min(area.height as usize);
             history.height = area.height as usize - height;
-            history.total = history.rows.len() + streaming.len();
+            history.total = history.rows.len() + history.streaming.len();
             let bottom = history.total.saturating_sub(history.height);
             let top = history.top.unwrap_or(bottom).min(bottom);
             history.visible_top = top;
@@ -329,7 +397,7 @@ impl<B: Backend> Renderer<B> {
             for (row, line) in history
                 .rows
                 .iter()
-                .chain(&streaming)
+                .chain(&history.streaming)
                 .skip(top)
                 .take(history.height)
                 .enumerate()
@@ -337,11 +405,21 @@ impl<B: Backend> Renderer<B> {
                 let selected = history
                     .selected
                     .is_some_and(|id| history.starts[id] == top + row);
-                let line = TextLine::from(line.clone());
+                let line = TextLine::from(line.line.clone());
                 frame.render_widget(
                     if selected { line.reversed() } else { line },
                     Rect::new(area.x, area.y + row as u16, area.width, 1),
                 );
+                if let Some(selection) = &history.selection
+                    && let Some(columns) = selection.columns(top + row)
+                {
+                    let start = columns.start.min(area.width as usize) as u16;
+                    let end = columns.end.min(area.width as usize) as u16;
+                    frame.buffer_mut().set_style(
+                        Rect::new(area.x + start, area.y + row as u16, end - start, 1),
+                        Style::new().reversed(),
+                    );
+                }
             }
             // A picker or pasted draft can be taller than the terminal.
             let cut = live.len().saturating_sub(height).min(cursor.0);
@@ -368,7 +446,9 @@ impl<B: Backend> Renderer<B> {
 #[derive(Default)]
 struct History {
     lines: Vec<Line>,
-    rows: Vec<Line>,
+    rows: Vec<Row>,
+    /// The streaming reply's rows, after the finished ones.
+    streaming: Vec<Row>,
     starts: Vec<usize>,
     columns: usize,
     /// The first visible row, or None to follow the latest output.
@@ -378,6 +458,8 @@ struct History {
     tools: BTreeMap<usize, Fold>,
     dirty: Option<usize>,
     selected: Option<usize>,
+    /// Text selected with the mouse, if any.
+    selection: Option<Selection>,
     visible_top: usize,
 }
 
@@ -423,6 +505,8 @@ impl History {
             self.dirty = Some(0);
         }
         if let Some(first) = self.dirty.take() {
+            // The selection's rows move when older output is laid out again.
+            self.selection = None;
             // Keep the same entry in view when tools fold or expand above
             // it, and the same part of a line when the terminal resizes.
             let anchor = self.top.and_then(|top| {
@@ -456,7 +540,32 @@ impl History {
         self.lines.extend_from_slice(lines);
     }
 
-    fn entry_rows(&self, id: usize, columns: usize) -> Vec<Line> {
+    /// The text of the selected rows, with a line break between rows
+    /// that were not wrapped from the same line, and no trailing spaces.
+    fn selected_text(&self, selection: &Selection) -> String {
+        let (start, end) = selection.ordered();
+        let mut text = String::new();
+        for at in start.0..=end.0 {
+            let Some(row) = self
+                .rows
+                .get(at)
+                .or_else(|| self.streaming.get(at - self.rows.len()))
+            else {
+                break;
+            };
+            if at > start.0 && !row.wrapped {
+                text.truncate(text.trim_end_matches(' ').len());
+                text.push('\n');
+            }
+            if let Some(columns) = selection.columns(at) {
+                text.push_str(&cells(&row.line, columns));
+            }
+        }
+        text.truncate(text.trim_end_matches(' ').len());
+        text
+    }
+
+    fn entry_rows(&self, id: usize, columns: usize) -> Vec<Row> {
         let Some(tool) = self.tools.get(&id) else {
             return wrap_line(&self.lines[id], columns);
         };
@@ -472,8 +581,12 @@ impl History {
             rows.extend(tool.output.iter().flat_map(|line| wrap_line(line, columns)));
             rows
         } else {
-            let mut rows = vec![truncate(&heading, columns)];
-            rows.extend(tool.preview.iter().map(|line| truncate(line, columns)));
+            let mut rows = vec![Row::new(truncate(&heading, columns))];
+            rows.extend(
+                tool.preview
+                    .iter()
+                    .map(|line| Row::new(truncate(line, columns))),
+            );
             rows
         }
     }
@@ -488,8 +601,56 @@ struct Fold {
     running: bool,
 }
 
+/// Text being selected with the mouse, from where the drag started to
+/// where it is now, each a row of the conversation and a column.
+struct Selection {
+    anchor: (usize, usize),
+    head: (usize, usize),
+}
+
+impl Selection {
+    /// The selection's ends, the earlier first.
+    fn ordered(&self) -> ((usize, usize), (usize, usize)) {
+        if self.head < self.anchor {
+            (self.head, self.anchor)
+        } else {
+            (self.anchor, self.head)
+        }
+    }
+
+    /// The columns selected on a row of the conversation, if any: from
+    /// the start on the first row to the end on the last, as a terminal
+    /// selects.
+    fn columns(&self, row: usize) -> Option<Range<usize>> {
+        let (start, end) = self.ordered();
+        if !(start.0..=end.0).contains(&row) {
+            return None;
+        }
+        let from = if row == start.0 { start.1 } else { 0 };
+        let to = if row == end.0 { end.1 + 1 } else { usize::MAX };
+        Some(from..to)
+    }
+}
+
+/// A row of the conversation as drawn, and whether it was wrapped from
+/// the same line as the row before it.
+#[derive(Clone)]
+struct Row {
+    line: Line,
+    wrapped: bool,
+}
+
+impl Row {
+    fn new(line: Line) -> Self {
+        Self {
+            line,
+            wrapped: false,
+        }
+    }
+}
+
 /// Wraps finished output without losing its styles or splitting graphemes.
-fn wrap_line(line: &Line, columns: usize) -> Vec<Line> {
+fn wrap_line(line: &Line, columns: usize) -> Vec<Row> {
     let mut rows = Vec::new();
     let mut row = Line::new();
     let mut used = 0;
@@ -499,7 +660,10 @@ fn wrap_line(line: &Line, columns: usize) -> Vec<Line> {
             let width = grapheme.symbol.width();
             if used + width > columns && used > 0 {
                 row.push(Span::styled(mem::take(&mut text), span.style));
-                rows.push(mem::take(&mut row));
+                rows.push(Row {
+                    line: mem::take(&mut row),
+                    wrapped: !rows.is_empty(),
+                });
                 used = 0;
             }
             text.push_str(grapheme.symbol);
@@ -507,8 +671,27 @@ fn wrap_line(line: &Line, columns: usize) -> Vec<Line> {
         }
         row.push(Span::styled(text, span.style));
     }
-    rows.push(row);
+    rows.push(Row {
+        line: row,
+        wrapped: !rows.is_empty(),
+    });
     rows
+}
+
+/// The text of a row in the given columns: each grapheme that starts in
+/// them.
+fn cells(line: &Line, columns: Range<usize>) -> String {
+    let mut text = String::new();
+    let mut column = 0;
+    for span in line {
+        for grapheme in span.styled_graphemes(Style::default()) {
+            if columns.contains(&column) {
+                text.push_str(grapheme.symbol);
+            }
+            column += grapheme.symbol.width();
+        }
+    }
+    text
 }
 
 /// Buffers a complete Ratatui frame, including backend flushes. The screen
@@ -984,6 +1167,42 @@ mod tests {
         renderer.history.toggle(1);
         renderer.draw(&[], &[], &[], (0, 0)).unwrap();
         assert_eq!(buffer_text(renderer.terminal.backend().buffer()), before);
+    }
+
+    #[test]
+    fn a_drag_copies_wrapped_lines_whole_and_breaks_between_lines() {
+        let mut renderer = Renderer::new(TestBackend::new(8, 6)).unwrap();
+        let lines = vec![
+            vec![span("one two")],
+            vec![span("abcdefghijkl")],
+            vec![span("end")],
+        ];
+        renderer.draw(&lines, &[], &[], (0, 0)).unwrap();
+        // From "two" to "end", across "abcdefghijkl" wrapped in two rows.
+        let selection = Selection {
+            anchor: (3, 2),
+            head: (0, 4),
+        };
+        assert_eq!(
+            renderer.history.selected_text(&selection),
+            "two\nabcdefghijkl\nend"
+        );
+        let partial = Selection {
+            anchor: (1, 6),
+            head: (2, 1),
+        };
+        assert_eq!(renderer.history.selected_text(&partial), "ghij");
+
+        renderer.history.selection = Some(partial);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        let buffer = renderer.terminal.backend().buffer();
+        let reversed = |x, y| {
+            buffer[(x, y)]
+                .modifier
+                .contains(ratatui::style::Modifier::REVERSED)
+        };
+        assert!(!reversed(5, 1) && reversed(6, 1) && reversed(7, 1));
+        assert!(reversed(0, 2) && reversed(1, 2) && !reversed(2, 2));
     }
 
     #[test]

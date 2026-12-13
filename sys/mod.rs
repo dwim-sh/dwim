@@ -11,8 +11,8 @@ mod linux;
 mod unix;
 
 #[cfg(target_vendor = "apple")]
-pub use darwin::{browser, memory};
+pub use darwin::{browser, clipboard, memory};
 #[cfg(not(target_vendor = "apple"))]
-pub use linux::{browser, memory};
+pub use linux::{browser, clipboard, memory};
 
 pub use unix::{dirs, fs, mmap, net, process, terminal, user};
