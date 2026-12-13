@@ -191,7 +191,7 @@ const STEPS_LEFT: &str = "The plan has steps that are not done. If the step unde
 /// heading, or with "if the message asks for a change" before the plan,
 /// it planned in none of three sessions. The cost is a plan for some
 /// plain questions.
-const RULES: &str = "Before anything else, call plan with the steps you see. Read files with the read tool, not cat, sed or awk through bash. Search with the grep tool, not grep through bash. Change files with the edit tool, not a script, sed or a heredoc through bash. Use bash only to run code and tests.";
+const RULES: &str = "Before anything else, call plan with the steps you see. Read files with the read tool, not cat, sed or awk through bash. Search with the grep tool, not grep through bash. Change files with the edit tool, not a script, sed or a heredoc through bash. Use bash only to run code and tests. Run builds and tests directly, without piping to head or tail or redirecting output to a file: the user watches the output live, and the tool already limits long results.";
 
 /// Most times in a turn a model that needs steering is reminded of one
 /// rule: one it has gone against that often it is not going to keep.
@@ -245,13 +245,15 @@ const ACCOUNT_TOKENS: usize = 1024;
 /// `set`: each family of models has its own words for the separate tools,
 /// and all are told the same of `python`.
 fn instructions(model: Model, set: Toolset) -> String {
-    match (set, model) {
+    let mut instructions = match (set, model) {
         (Toolset::Python, _) => python(),
         (Toolset::Separate, Model::InklingMini | Model::InklingSmall) => INKLING.to_string(),
         (Toolset::Separate, Model::Qwen27b | Model::Qwen35b | Model::QwenMax | Model::Qwen4Max) => {
             qwen()
         }
-    }
+    };
+    instructions.push_str("\n- Run builds and tests directly, without piping to head or tail or redirecting output to a file: the user watches the output live, and the tool already limits long results. Read the captured output file if you need to inspect more after the command ends.");
+    instructions
 }
 
 /// How the agent should behave with `python`: a whole step in a call,

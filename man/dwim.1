@@ -245,8 +245,8 @@ time and rate of each; the tools run; and what a provider charged, where
 the model runs at one.
 .TP
 .B \-\-thinking
-Show the model's thinking, and the files it reads, in the shell from the
-start, as
+Show the model's thinking and start new tool entries expanded in the
+shell, as
 .B Ctrl\-O
 does.
 .TP
@@ -332,6 +332,12 @@ The mouse wheel moves the selection when a picker is open.
 Hold Shift while dragging to select text in terminals that support it.
 On exit, the original terminal screen is restored and the transcript's
 path is printed.
+.PP
+Tool calls stay in the conversation. Running commands show the last five
+output lines; successful results fold to one line. Failed results keep a
+short excerpt visible. Click a tool heading to expand or fold its output.
+Ctrl+T focuses tools: Up/Down selects a tool, Enter or Space expands or
+folds it, and Esc or Ctrl+T returns to the input. The draft is kept.
 .PP
 Lines starting with a slash are commands:
 .TP

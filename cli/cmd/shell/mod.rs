@@ -2,6 +2,7 @@
 //! answering above it. The model runs on a thread of its own so the screen
 //! stays responsive while it downloads, loads, and generates.
 
+mod activity;
 mod picker;
 mod providers;
 mod slash;
@@ -22,7 +23,7 @@ use std::{
 };
 
 use crossterm::event::{
-    self, Event as Key, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
+    self, Event as Key, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
 use dwim::{
     harness::{self, Event, Transcript},
@@ -33,7 +34,7 @@ use dwim::{
         openrouter::{self, login::Login},
     },
     sys::browser,
-    tools::{bash::Progress, plan::Plan},
+    tools::plan::Plan,
 };
 use ratatui::style::Stylize;
 
@@ -41,7 +42,6 @@ use crate::{
     config::{self, Config},
     session::{self, Settings},
     tui::{self, Input, Line, Screen, span},
-    units,
 };
 
 use picker::{Logins, Picker, Providers};
@@ -53,8 +53,8 @@ use worker::{Reply, Request, Worker};
 /// spinner.
 const TICK: Duration = Duration::from_millis(80);
 
-/// Runs the shell until the user quits, showing the model's thinking and
-/// what it reads if `verbose` is set, or once ctrl+o is pressed, and
+/// Runs the shell until the user quits, showing thinking and expanding
+/// new tool entries if `verbose` is set, or once ctrl+o is pressed, and
 /// keeping a transcript of the session in `transcript`, or a new file in
 /// the user's state directory.
 pub fn run(
@@ -109,9 +109,7 @@ pub fn run(
         thinking_budget,
         auto: false,
         plan: Plan::default(),
-        doing: None,
-        running: String::new(),
-        progress: None,
+        activity: None,
         redirect: None,
         unheeded: false,
         lines: Vec::new(),
@@ -320,9 +318,9 @@ enum Status {
     Switching(Instant),
     /// Reading the prompt, before the first token of the reply.
     Reading(Instant),
-    /// Running a tool the model called, since when: the model has nothing
+    /// Running a tool the model called: the model has nothing
     /// to do until the tool's output arrives.
-    Running(Instant),
+    Running,
     /// Waiting for the model, which another session has, since when.
     Waiting(Instant),
     Generating {
@@ -381,27 +379,17 @@ struct App {
     interrupted: bool,
     /// The name of the tool last called, whose output comes next.
     call: String,
-    /// Whether the model's thinking and the files it reads are shown.
-    /// While the thought is hidden, it is kept but none of it is printed,
-    /// so showing it prints all of it so far; a read hidden shows only
-    /// its last line, which says what was read.
+    /// Whether thinking is shown and new tool entries start expanded.
     verbose: bool,
     /// Most tokens of a thought, if they are limited, as the harness last
     /// said.
     thinking_budget: Option<usize>,
     /// Whether auto mode is on, as the harness last said.
     auto: bool,
-    /// The plan of the work, as the harness last reported it, and the call
-    /// the model last made, which is what it is doing in the step under
-    /// way.
+    /// The plan of the work, as the harness last reported it.
     plan: Plan,
-    doing: Option<String>,
-    /// What the command a call of `bash` runs has printed so far, while it
-    /// runs.
-    progress: Option<Progress>,
-    /// What the status line says is running: the command, for a call of
-    /// `bash`, or the call.
-    running: String,
+    /// The tool currently running, whose entry stays in the conversation.
+    activity: Option<activity::Tool>,
     /// What the user wrote while the model worked: the model is stopped
     /// for it, and it is sent once the turn has ended.
     redirect: Option<String>,
@@ -445,6 +433,9 @@ impl App {
                     Key::Mouse(mouse) => match mouse.kind {
                         MouseEventKind::ScrollUp => self.scroll(false),
                         MouseEventKind::ScrollDown => self.scroll(true),
+                        MouseEventKind::Down(MouseButton::Left) => {
+                            self.screen.click_tool(mouse.row as usize);
+                        }
                         _ => {}
                     },
                     _ => {}
@@ -516,12 +507,33 @@ impl App {
             }
             return false;
         }
+        if ctrl && key.code == KeyCode::Char('t') {
+            if self.screen.tools_focused() {
+                self.screen.leave_tools();
+            } else {
+                self.screen.focus_tools();
+            }
+            return false;
+        }
+        if self.screen.tools_focused() {
+            match key.code {
+                KeyCode::Up => self.screen.step_tool(false),
+                KeyCode::Down => self.screen.step_tool(true),
+                KeyCode::Enter | KeyCode::Char(' ') => self.screen.toggle_tool(),
+                KeyCode::Esc => self.screen.leave_tools(),
+                _ => {
+                    self.screen.leave_tools();
+                    return self.input_key(key, ctrl, busy);
+                }
+            }
+            return false;
+        }
         match key.code {
             KeyCode::Char('c') if ctrl => {
                 if matches!(
                     self.status,
                     Status::Reading(_)
-                        | Status::Running(_)
+                        | Status::Running
                         | Status::Waiting(_)
                         | Status::Generating { .. }
                 ) {
@@ -1023,7 +1035,7 @@ impl App {
             && matches!(
                 self.status,
                 Status::Reading(_)
-                    | Status::Running(_)
+                    | Status::Running
                     | Status::Waiting(_)
                     | Status::Generating { .. }
             )
@@ -1171,7 +1183,6 @@ impl App {
         self.reply_width = columns.saturating_sub(2);
         self.committed = 0;
         self.interrupted = false;
-        self.doing = None;
         self.unheeded = matches!(request, Request::Message(_));
         self.status = Status::Reading(Instant::now());
         self.worker.send(request);
@@ -1191,7 +1202,12 @@ impl App {
                 self.stats = stats;
                 self.reply.truncate(self.reply.trim_end().len());
                 self.commit(true);
-                self.doing = None;
+                if let Some(tool) = self.activity.take() {
+                    tool.finish(
+                        &mut self.screen,
+                        "error: interrupted before a result arrived",
+                    );
+                }
                 self.unheeded = false;
                 self.status = Status::Idle;
                 // What the user wrote while the model worked is the next
@@ -1247,6 +1263,9 @@ impl App {
                     .push(vec![span(format!("● {notice}")).dark_gray()]);
             }
             Reply::Error(e) => {
+                if let Some(tool) = self.activity.take() {
+                    tool.finish(&mut self.screen, &format!("error: {e}"));
+                }
                 self.finish();
                 self.lines
                     .push(vec![span("● ").light_red(), span(format!("error: {e}"))]);
@@ -1374,10 +1393,6 @@ impl App {
                 let (columns, _) = self.screen.size();
                 self.lines
                     .extend(view::plan_news(&self.plan, &plan, columns));
-                // What the model was at was the step before's.
-                if plan.done() != self.plan.done() {
-                    self.doing = None;
-                }
                 self.plan = plan;
             }
             // The plan shows over the input box, and a step in the
@@ -1392,50 +1407,39 @@ impl App {
                     && !output.starts_with("error:") => {}
             Event::Call { name, detail } => {
                 self.finish();
-                let detail: Vec<&str> = detail.split_whitespace().collect();
-                let detail = detail.join(" ");
-                self.lines.push(vec![
-                    span("● "),
-                    span(&name).bold(),
-                    span(format!("({detail})")).dark_gray(),
-                ]);
-                self.doing = Some(format!("{name}({detail})"));
-                self.running = if name == "bash" {
-                    detail
-                } else {
-                    format!("{name}({detail})")
-                };
-                self.progress = None;
+                let lines = std::mem::take(&mut self.lines);
+                self.activity = Some(activity::Tool::new(
+                    &mut self.screen,
+                    &lines,
+                    &name,
+                    &detail,
+                    self.verbose,
+                ));
+                self.blank = false;
                 self.call = name;
-                self.status = Status::Running(Instant::now());
+                self.status = Status::Running;
             }
-            Event::Progress(progress) => self.progress = Some(progress),
+            Event::Progress(progress) => {
+                if let Some(tool) = &self.activity {
+                    tool.progress(&mut self.screen, &progress);
+                }
+            }
             Event::Output(output) => {
-                if self.call == "plan" || self.call == "done" {
+                if self.activity.is_none() {
                     self.finish();
-                    self.lines
-                        .push(vec![span("● "), span(self.call.clone()).bold()]);
+                    let lines = std::mem::take(&mut self.lines);
+                    self.activity = Some(activity::Tool::new(
+                        &mut self.screen,
+                        &lines,
+                        &self.call,
+                        "",
+                        self.verbose,
+                    ));
                 }
-                let (columns, _) = self.screen.size();
-                let output = tui::sanitize(&output);
-                // A file read is long and the model's to read: unless
-                // asked, show only the note that ends it, which says what
-                // was read.
-                let lines = if self.call == "read" && !self.verbose {
-                    output.lines().last().into_iter().collect()
-                } else {
-                    output.lines().collect::<Vec<_>>()
-                };
-                let mut first = true;
-                for line in lines {
-                    for text in tui::wrap(line, columns.saturating_sub(4)) {
-                        let prefix = if first { "  ⎿ " } else { "    " };
-                        first = false;
-                        self.lines
-                            .push(vec![span(format!("{prefix}{text}")).dark_gray()]);
-                    }
+                if let Some(tool) = self.activity.take() {
+                    tool.finish(&mut self.screen, &output);
                 }
-                self.lines.push(Line::new());
+                self.blank = false;
                 // The tool is done, and its output is the model's to read.
                 self.status = Status::Reading(Instant::now());
             }
@@ -1599,14 +1603,9 @@ impl App {
         // still at work, and what the user wrote that the model is being
         // stopped for.
         let working = self.working();
-        if self.plan.is_empty() && working {
-            live.extend(view::no_plan(self.doing.as_deref(), columns));
-            live.push(Line::new());
-        }
         if !self.plan.is_empty() && (working || !self.plan.finished()) {
             live.extend(view::plan(
                 &self.plan,
-                self.doing.as_deref().filter(|_| working),
                 working,
                 self.unheeded || self.redirect.is_some(),
                 columns,
@@ -1625,22 +1624,6 @@ impl App {
                 span("  ⎿ stopping the model to take this in").dark_gray(),
             ]);
             live.push(Line::new());
-        }
-        // The last line the command running printed, over what the model
-        // is doing, which counts what it has printed; the plan above says
-        // which command it is.
-        if let (Status::Running(_), Some(progress)) = (&self.status, &self.progress)
-            && !progress.line.is_empty()
-        {
-            let line = vec![
-                span("  ⎿ ").dark_gray(),
-                if progress.stderr {
-                    span(&progress.line).yellow()
-                } else {
-                    span(&progress.line).dark_gray()
-                },
-            ];
-            live.push(tui::truncate(&line, columns));
         }
         if let Some(status) = self.status() {
             live.push(status);
@@ -1815,27 +1798,7 @@ impl App {
             |since: Instant| SPINNER[(since.elapsed().as_millis() / 150) as usize % SPINNER.len()];
         let (verb, since, details) = match self.status {
             Status::Idle => return None,
-            Status::Running(since) => {
-                // Progress comes whether or not the command has printed.
-                let printed = match &self.progress {
-                    Some(progress) if progress.bytes > 0 => format!(
-                        " · {} line{} · {}",
-                        progress.lines,
-                        if progress.lines == 1 { "" } else { "s" },
-                        units::bytes(progress.bytes),
-                    ),
-                    _ => String::new(),
-                };
-                let details = format!("{}{printed} · esc to interrupt", seconds(since));
-                // As much of what is running as fits beside the details.
-                let (columns, _) = self.screen.size();
-                let room = columns.saturating_sub(tui::width(&vec![span(&details)]) + 13);
-                let mut verb = format!("Running {}", tui::fit(&self.running, room));
-                if !verb.ends_with('…') {
-                    verb.push('…');
-                }
-                return Some((frame(since), verb, details));
-            }
+            Status::Running => return None,
             Status::Downloading {
                 since, done, total, ..
             } => (

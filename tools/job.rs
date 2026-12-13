@@ -7,8 +7,8 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::tools::{
-    Parameter, Signature, Tool,
-    bash::{JOB_WAIT, LONGEST},
+    Parameter, Signature, Tool, Tools,
+    bash::{JOB_WAIT, LONGEST, OnProgress},
     number, optional_number, string,
 };
 
@@ -19,21 +19,29 @@ pub const TOOL: Tool = Tool {
     signature,
     changes: true,
     describe,
-    run: |tools, arguments| {
-        let id = number(arguments, "id").ok_or_else(|| format!("{NAME} needs an 'id' number"))?;
-        let wait = optional_number(arguments, "wait", "a number of seconds")?
-            .unwrap_or(JOB_WAIT)
-            .min(LONGEST);
-        let stop = match arguments.get("stop") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(stop)) => *stop,
-            Some(Value::String(stop)) if stop.trim() == "true" => true,
-            Some(Value::String(stop)) if stop.trim() == "false" => false,
-            Some(_) => return Err("'stop' is true or false".to_string()),
-        };
-        tools.bash.job(id, Duration::from_secs(wait), stop)
-    },
+    run: |tools, arguments| run_with(tools, arguments, None),
 };
+
+pub fn run_with(
+    tools: &mut Tools,
+    arguments: &Value,
+    on_progress: Option<OnProgress>,
+) -> Result<String, String> {
+    let id = number(arguments, "id").ok_or_else(|| format!("{NAME} needs an 'id' number"))?;
+    let wait = optional_number(arguments, "wait", "a number of seconds")?
+        .unwrap_or(JOB_WAIT)
+        .min(LONGEST);
+    let stop = match arguments.get("stop") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(stop)) => *stop,
+        Some(Value::String(stop)) if stop.trim() == "true" => true,
+        Some(Value::String(stop)) if stop.trim() == "false" => false,
+        Some(_) => return Err("'stop' is true or false".to_string()),
+    };
+    tools
+        .bash
+        .job_with(id, Duration::from_secs(wait), stop, on_progress)
+}
 
 fn signature() -> Signature {
     Signature {

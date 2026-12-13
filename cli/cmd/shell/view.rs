@@ -31,6 +31,8 @@ pub fn help(columns: usize) -> Vec<Line> {
         .collect();
     lines.push("enter while it works changes its course · esc interrupts".to_string());
     lines.push("ctrl+o shows or hides the thought · ctrl+d quits".to_string());
+    lines.push("click a tool to fold or expand · ctrl+t focuses tools".to_string());
+    lines.push("in tools: ↑↓ selects · enter expands or folds · esc returns to input".to_string());
     lines.push("pgup/pgdn or mouse wheel scroll · ctrl+home goes to the start".to_string());
     lines.push("ctrl+end follows new output · shift+drag selects terminal text".to_string());
     report(vec![span("● "), span("Commands").bold()], lines, columns)
@@ -239,21 +241,13 @@ const PLAN_BAR: usize = 16;
 /// says how far along it is, then the steps, a line each, marked done,
 /// under way or to come, with what a step changed and whether that was
 /// checked at the right, then the choices the model made where the request
-/// left them open. Under the step under way goes `doing`, what the model
-/// is at. The plan of a model not `working` is paused, for the user to
+/// left them open. The plan of a model not `working` is paused, for the user to
 /// take up or set aside. A `stale` plan is from before the user's last
 /// message, which the model has yet to answer: it is greyed out, and its
 /// heading says so.
-pub fn plan(
-    plan: &Plan,
-    doing: Option<&str>,
-    working: bool,
-    stale: bool,
-    columns: usize,
-) -> Vec<Line> {
+pub fn plan(plan: &Plan, working: bool, stale: bool, columns: usize) -> Vec<Line> {
     let steps = plan.steps();
     let under_way = plan.under_way();
-    let doing = doing.filter(|_| !stale);
     let mut heading = vec![span("● ").light_cyan(), span("Plan ").bold()];
     heading.extend(bar(plan));
     heading.push(span(format!(" {} of {}", plan.done(), steps.len())).dark_gray());
@@ -303,10 +297,6 @@ pub fn plan(
             line.extend(rests);
         }
         lines.push(tui::truncate(&line, columns));
-        if current && let Some(doing) = doing {
-            let doing = tui::fit(doing, columns.saturating_sub(6));
-            lines.push(vec![span(format!("    ⎿ {doing}")).dark_gray()]);
-        }
     }
     if end < steps.len() {
         lines.push(vec![
@@ -326,21 +316,6 @@ pub fn plan(
                 span(format!("  · {} more", assumes.len() - PLAN_ASSUMES)).dark_gray(),
             ]);
         }
-    }
-    lines
-}
-
-/// What stands over the input box while the model works with no plan
-/// laid out yet: word that none is, and `doing`, what the model is at.
-pub fn no_plan(doing: Option<&str>, columns: usize) -> Vec<Line> {
-    let mut lines = vec![vec![
-        span("● ").light_cyan(),
-        span("Plan").bold(),
-        span(" · working out the steps").dark_gray(),
-    ]];
-    if let Some(doing) = doing {
-        let doing = tui::fit(doing, columns.saturating_sub(6));
-        lines.push(vec![span(format!("    ⎿ {doing}")).dark_gray()]);
     }
     lines
 }
