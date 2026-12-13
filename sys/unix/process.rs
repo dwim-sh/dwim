@@ -2,25 +2,28 @@
 
 use std::{
     io,
-    os::{
-        fd::{AsFd, AsRawFd},
-        unix::process::{CommandExt, ExitStatusExt},
-    },
+    os::unix::process::{CommandExt, ExitStatusExt},
     process::{Command, ExitStatus},
     ptr,
     sync::{
         Once,
         atomic::{AtomicI32, Ordering},
     },
-    time::Duration,
 };
 
+/// The process groups held, to be killed if this process is told to end:
+/// a slot each, 0 when free, read by the signal handler.
 static RUNNING: [AtomicI32; 32] = [const { AtomicI32::new(0) }; 32];
 
+/// Installs the handler of [`ENDING`] once, when a group is first held.
 static HANDLED: Once = Once::new();
 
+/// The signals that tell this process to end, on which the groups held
+/// are killed first.
 const ENDING: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGINT];
 
+/// A process group held in a slot of [`RUNNING`] until this is dropped;
+/// `None` when every slot was taken, and the group is not held.
 pub struct Held(Option<usize>);
 
 impl Drop for Held {
@@ -31,6 +34,9 @@ impl Drop for Held {
     }
 }
 
+/// Holds the process group led by `pid`, so that if this process is told
+/// to end by `SIGTERM`, `SIGHUP` or `SIGINT`, the group is killed before
+/// it ends, rather than left running.
 pub fn hold(pid: u32) -> Held {
     HANDLED.call_once(handle_ending);
     Held(RUNNING.iter().position(|slot| {
@@ -73,16 +79,6 @@ pub fn group_alive(pid: u32) -> bool {
     unsafe { libc::kill(-(pid as libc::pid_t), 0) == 0 }
 }
 
-pub fn readable(pipe: &impl AsFd, wait: Duration) -> bool {
-    let mut fd = libc::pollfd {
-        fd: pipe.as_fd().as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let wait = wait.as_millis().min(libc::c_int::MAX as u128) as libc::c_int;
-    unsafe { libc::poll(&mut fd, 1, wait) > 0 }
-}
-
 /// Returns whether a process with `pid` exists, including a zombie that
 /// has not been reaped.
 ///
@@ -94,6 +90,8 @@ pub fn alive(pid: u32) -> bool {
     !refused || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
+/// Installs [`ended`] for each signal of [`ENDING`] that has no handler
+/// of its own, to run once.
 fn handle_ending() {
     for signal in ENDING {
         unsafe {
@@ -112,6 +110,8 @@ fn handle_ending() {
     }
 }
 
+/// Kills every process group held, then ends this process by `signal`,
+/// as it would have ended without the handler.
 extern "C" fn ended(signal: libc::c_int) {
     for slot in &RUNNING {
         let pid = slot.load(Ordering::SeqCst);

@@ -466,7 +466,10 @@ impl Bash {
         );
         let status = self.board(None, status);
         let text = {
-            let (stdout, stderr) = (job.streams[0].lock().unwrap(), job.streams[1].lock().unwrap());
+            let (stdout, stderr) = (
+                job.streams[0].lock().unwrap(),
+                job.streams[1].lock().unwrap(),
+            );
             report(&stdout, &stderr, &status)
         };
         self.jobs.push(job);

@@ -171,6 +171,7 @@ impl Parameter {
         }
     }
 
+    /// A parameter that is true or false.
     fn boolean(name: &'static str, description: impl Into<String>) -> Self {
         Self {
             kind: "boolean",
@@ -341,13 +342,16 @@ impl Tools {
         result
     }
 
-    /// Runs `name`, one of `bash`, `edit` and `write`, for the code of a
-    /// `python` call: the same tools as the separate set has, so that both
-    /// sets run commands and change files the same way.
+    /// Runs `name`, one of `bash`, `job`, `edit` and `write`, for the code
+    /// of a `python` call: the same tools as the separate set has, so that
+    /// both sets run commands and change files the same way.
     fn for_python(&mut self, name: &str, arguments: &Value) -> Result<String, String> {
         let tool = TOOLS
             .iter()
-            .find(|tool| tool.name == name && [bash::NAME, edit::NAME, write::NAME].contains(&name))
+            .find(|tool| {
+                tool.name == name
+                    && [bash::NAME, job::NAME, edit::NAME, write::NAME].contains(&name)
+            })
             .ok_or_else(|| format!("the python helpers have no tool '{name}'"))?;
         self.execute(tool, arguments, None)
     }
@@ -377,6 +381,7 @@ pub fn describe(call: &ToolCall) -> String {
         .unwrap_or_else(|| call.arguments.to_string())
 }
 
+/// Whether a call came with no arguments at all.
 pub fn empty(arguments: &Value) -> bool {
     arguments.is_null()
         || arguments

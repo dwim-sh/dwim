@@ -1,6 +1,7 @@
-import ast, builtins, contextlib, io, json, os, re, signal, subprocess, sys, traceback, types
+import ast, builtins, contextlib, io, json, os, re, signal, subprocess, sys, tempfile, traceback, types
 
 LIMIT = 6000
+TIMEOUT = int(sys.argv[1]) if len(sys.argv) > 1 else 120
 CHANNEL = None
 REQUESTS = None
 
@@ -20,6 +21,10 @@ class ToolError(Exception):
     pass
 
 
+class TimedOut(BaseException):
+    pass
+
+
 def _tool(name, arguments):
     left = signal.alarm(0)
     try:
@@ -32,12 +37,24 @@ def _tool(name, arguments):
     return answer["ok"], answer["text"]
 
 
-def sh(command, timeout=120):
-    ok, text = _tool("bash", {"command": command, "timeout": timeout})
-    codes = re.findall(r"\[exit code (-?\d+)\]", text) if ok else []
+def sh(command, timeout=None):
+    ok, text = _tool("bash", {"command": command, "timeout": timeout or TIMEOUT, "workdir": os.getcwd()})
+    code = re.search(r"\[exit code (-?\d+)\]\s*$", text) if ok else None
+    job = re.search(r"goes on as job (\d+)", text) if ok and not code else None
     result = Out(text if ok else f"error: {text}")
-    result.code = int(codes[-1]) if codes else None
+    result.code = int(code.group(1)) if code else None
+    result.job = int(job.group(1)) if job else None
     return result
+
+
+def job(id, wait=None, stop=False):
+    arguments = {"id": id, "stop": stop}
+    if wait is not None:
+        arguments["wait"] = wait
+    ok, text = _tool("job", arguments)
+    if not ok:
+        raise ToolError(text)
+    return Out(text)
 
 
 def read(path, start=1, end=None):
@@ -58,18 +75,20 @@ def grep(pattern, path=".", context=0):
         done = subprocess.run(command, capture_output=True, text=True, timeout=60)
     except FileNotFoundError:
         done = subprocess.run(["grep", "-rnE", "-C", str(context), "--exclude-dir=.venv", "--exclude-dir=.git", pattern, path], capture_output=True, text=True, timeout=60)
+    if done.returncode > 1:
+        return Out(f"error: {done.stderr.strip()}")
     return Out(done.stdout.rstrip() or "[no match]")
 
 
 def write(path, text):
-    ok, result = _tool("write", {"path": path, "content": text})
+    ok, result = _tool("write", {"path": os.path.abspath(path), "content": text})
     if not ok:
         raise ToolError(result)
     return Out(result)
 
 
 def edit(path, old, new, start=None):
-    arguments = {"path": path, "old_string": old, "new_string": new}
+    arguments = {"path": os.path.abspath(path), "old_string": old, "new_string": new}
     if start is not None:
         arguments["start"] = start
     ok, result = _tool("edit", arguments)
@@ -83,10 +102,22 @@ def _check(check, timeout):
         try:
             value = check()
             return bool(value), "" if value is None or isinstance(value, bool) else str(value)
+        except TimedOut:
+            raise
         except BaseException as error:
             return False, f"{type(error).__name__}: {error}"
     result = sh(check, timeout)
+    if result.job is not None:
+        with contextlib.suppress(ToolError):
+            job(result.job, stop=True)
+        return None, str(result)
     return result.code == 0, str(result)
+
+
+def _verdict(passed):
+    if passed is None:
+        return "timed out, so it was stopped"
+    return "passed" if passed else "failed"
 
 
 def _restore(saved):
@@ -95,27 +126,32 @@ def _restore(saved):
             write(path, text)
 
 
-def attempt(edits, check, timeout=120, keep=True):
+def attempt(edits, check, timeout=None, keep=True):
+    edits = [(os.path.abspath(path), old, new) for path, old, new in edits]
     saved = {}
     try:
         for path, _, _ in edits:
             if path not in saved:
-                saved[path] = open(path, encoding="utf-8").read()
+                saved[path] = open(path, encoding="utf-8", newline="").read()
         for path, old, new in edits:
             edit(path, old, new)
     except (OSError, ToolError) as error:
         _restore(saved)
         return Out(f"[not applied, and every file is as it was: {error}]")
-    passed, output = _check(check, timeout)
+    try:
+        passed, output = _check(check, timeout)
+    except TimedOut:
+        _restore(saved)
+        raise
     if not (passed and keep):
         _restore(saved)
-    verdict = "passed, edits kept" if passed and keep else "passed, edits undone" if passed else "failed, edits undone"
+    verdict = f"{_verdict(passed)}, edits {'kept' if passed and keep else 'undone'}"
     return Out(f"[{verdict}]\n" + _clip(output.rstrip(), 3000))
 
 
-def original(check, timeout=120):
-    place = f"/tmp/dwim-original-{os.getpid()}"
-    made = sh(f"git worktree add --detach --force {place} HEAD >/dev/null 2>&1 && echo made", 60)
+def original(check, timeout=None):
+    place = os.path.join(tempfile.mkdtemp(prefix="dwim-original-"), "copy")
+    made = sh(f"git worktree prune; git worktree add --detach --force {place} HEAD >/dev/null 2>&1 && echo made", 60)
     if "made" not in made:
         return Out(f"[could not make a copy of the committed code: {made}]")
     try:
@@ -124,8 +160,8 @@ def original(check, timeout=120):
                 os.symlink(os.path.abspath(name), f"{place}/{name}")
         passed, output = _check(f"cd {place} && {check}" if isinstance(check, str) else check, timeout)
     finally:
-        sh(f"git worktree remove --force {place}; rm -rf {place}", 60)
-    return Out(f"[on the committed code, without your changes: {'passed' if passed else 'failed'}]\n" + _clip(output.rstrip(), 3000))
+        sh(f"git worktree remove --force {place}; rm -rf {os.path.dirname(place)}; git worktree prune", 60)
+    return Out(f"[on the committed code, without your changes: {_verdict(passed)}]\n" + _clip(output.rstrip(), 3000))
 
 
 _RUST_ITEM = re.compile(r"^(\s*)(?:pub(?:\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+|extern\s+\"[^\"]*\"\s+)*(fn|struct|enum|trait|impl|mod|union|type|const|static|macro_rules!)\s*([^\s({<;=:]*)")
@@ -241,7 +277,7 @@ def refs(name, path="."):
     return Out("\n".join(f"{key}\n" + "\n".join(rows[:8]) + (f"\n  ... {len(rows) - 8} more" if len(rows) > 8 else "") for key, rows in groups.items()) or "[no match]")
 
 
-BASE = {"ToolError": ToolError, "original": original, "outline": outline, "show": show, "refs": refs, "attempt": attempt, "sh": sh, "read": read, "grep": grep, "write": write, "edit": edit, "__name__": "__main__", "__builtins__": builtins}
+BASE = {"ToolError": ToolError, "job": job, "original": original, "outline": outline, "show": show, "refs": refs, "attempt": attempt, "sh": sh, "read": read, "grep": grep, "write": write, "edit": edit, "__name__": "__main__", "__builtins__": builtins}
 SPACE = dict(BASE)
 
 
@@ -257,7 +293,7 @@ def defined():
 
 
 def alarm(signum, frame):
-    raise TimeoutError("the code ran past its time limit")
+    raise TimedOut("the code ran past its time limit")
 
 
 def run(code, timeout):
@@ -281,7 +317,7 @@ def run(code, timeout):
         frames = [frame for frame in traceback.extract_tb(error.__traceback__) if frame.filename == "<call>"]
         source = code.splitlines()
         where = "".join(f"  line {frame.lineno}: {source[frame.lineno - 1].strip() if 0 < frame.lineno <= len(source) else ''}\n" for frame in frames)
-        buffer.write(f"\nTraceback, in your code:\n{where}{''.join(traceback.format_exception_only(error)).strip()}")
+        buffer.write(f"\nTraceback, in your code:\n{where}{''.join(traceback.format_exception_only(type(error), error)).strip()}")
     finally:
         signal.alarm(0)
     return buffer.getvalue()
@@ -289,6 +325,7 @@ def run(code, timeout):
 
 def main():
     global CHANNEL, REQUESTS
+    sys.path[:0] = [os.getcwd()] + [path for path in os.environ.get("PYTHONPATH", "").split(os.pathsep) if path]
     channel = os.fdopen(os.dup(1), "w")
     requests = os.fdopen(os.dup(0), "r")
     CHANNEL, REQUESTS = channel, requests

@@ -1,3 +1,7 @@
+//! `job`: waits for a job, a `bash` command still running at its timeout
+//! that went on in the background, and says what it printed since the
+//! model last looked and how it ended; or stops it and what it started.
+
 use std::time::Duration;
 
 use serde_json::Value;

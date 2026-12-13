@@ -242,7 +242,9 @@ fn instructions(model: Model, set: Toolset) -> String {
     match (set, model) {
         (Toolset::Python, _) => python(),
         (Toolset::Separate, Model::InklingMini | Model::InklingSmall) => INKLING.to_string(),
-        (Toolset::Separate, Model::Qwen27b | Model::Qwen35b | Model::QwenMax | Model::Qwen4Max) => qwen(),
+        (Toolset::Separate, Model::Qwen27b | Model::Qwen35b | Model::QwenMax | Model::Qwen4Max) => {
+            qwen()
+        }
     }
 }
 
