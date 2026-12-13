@@ -71,8 +71,8 @@ pub struct Opts {
     #[argh(switch)]
     pub serve: bool,
 
-    /// show the model's thinking and the files it reads in the shell,
-    /// which ctrl+o toggles
+    /// show thinking and expand new tool entries in the shell
+    /// (ctrl+o toggles)
     #[argh(switch)]
     pub thinking: bool,
 

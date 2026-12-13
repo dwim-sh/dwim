@@ -248,6 +248,7 @@ struct Job {
     pid: u32,
     started: Instant,
     streams: [Arc<Mutex<Stream>>; 2],
+    progress: Arc<Mutex<Live>>,
     /// Bytes of each stream the model has been shown.
     shown: [u64; 2],
     /// How it ended, once it has.
@@ -269,8 +270,8 @@ static OUTPUT_DIRS: AtomicUsize = AtomicUsize::new(0);
 pub type OnProgress<'a> = &'a mut dyn FnMut(&Progress) -> ControlFlow<()>;
 
 /// What a running command has printed so far, as it runs: the last line
-/// it printed, from either stream, and how many lines and bytes it has
-/// printed in all.
+/// it printed, a short tail from both streams, and how many lines and
+/// bytes it has printed in all.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Progress {
     /// The last line printed, without its ending, or what there is of it
@@ -282,7 +283,19 @@ pub struct Progress {
     pub lines: u64,
     /// How many bytes.
     pub bytes: u64,
+    /// Recent output from both streams, in the order it was received.
+    pub tail: Vec<ProgressLine>,
 }
+
+/// A line of live command output, including a line still being written.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProgressLine {
+    pub text: String,
+    pub stderr: bool,
+    number: u64,
+}
+
+const PROGRESS_LINES: usize = 5;
 
 impl Default for Bash {
     fn default() -> Self {
@@ -386,8 +399,9 @@ impl Bash {
         // of the call: they go on with what the command left running, or
         // with a job, after the call has returned.
         let (event, events) = mpsc::channel::<Event>();
-        read(stdout.clone(), out, event.clone());
-        read(stderr.clone(), err, event.clone());
+        let progress = Arc::new(Mutex::new(Live::default()));
+        read(stdout.clone(), out, event.clone(), progress.clone());
+        read(stderr.clone(), err, event.clone(), progress.clone());
         let status = Arc::new(Mutex::new(None::<String>));
         let exited = Arc::new(Mutex::new(None::<Instant>));
         {
@@ -403,7 +417,7 @@ impl Bash {
                 let _ = event.send(Event::Exited);
             });
         }
-        let (left, interrupted) = match relay(&events, pid, timeout, on_progress) {
+        let (left, interrupted) = match relay(&events, &progress, pid, timeout, on_progress) {
             Relayed::TimedOut => {
                 let streams = [stdout, stderr];
                 let shown = streams.each_ref().map(|stream| {
@@ -416,6 +430,7 @@ impl Bash {
                     pid,
                     started,
                     streams,
+                    progress,
                     shown,
                     status,
                     exited,
@@ -497,6 +512,18 @@ impl Bash {
     /// it printed since the model last looked and how it ended, if it has,
     /// with the board of the other jobs.
     pub fn job(&mut self, id: u64, wait: Duration, stop: bool) -> Result<String, String> {
+        self.job_with(id, wait, stop, None)
+    }
+
+    /// Waits for a job while reporting its live output, and stops it and
+    /// what it started if `on_progress` breaks.
+    pub fn job_with(
+        &mut self,
+        id: u64,
+        wait: Duration,
+        stop: bool,
+        mut on_progress: Option<OnProgress>,
+    ) -> Result<String, String> {
         let count = self.jobs.len();
         let job = (id as usize)
             .checked_sub(1)
@@ -508,8 +535,19 @@ impl Bash {
         if stop && !job.ended() {
             sys::process::kill_group(job.pid);
         }
-        let until = Instant::now() + if stop { STOPPING } else { wait };
+        let mut until = Instant::now() + if stop { STOPPING } else { wait };
+        let mut interrupted = false;
         while !job.ended() && Instant::now() < until {
+            if !interrupted && let Some(sink) = on_progress.as_mut() {
+                let progress = job.progress.lock().unwrap().snapshot();
+                if sink(&progress).is_break() {
+                    interrupted = true;
+                    until = Instant::now() + STOPPING;
+                }
+            }
+            if interrupted {
+                sys::process::kill_group(job.pid);
+            }
             thread::sleep(PROGRESS);
         }
         let ended = job.ended();
@@ -522,6 +560,7 @@ impl Bash {
         let seconds = job.started.elapsed().as_secs();
         let status = match job.status.lock().unwrap().clone() {
             Some(status) => {
+                let status = if interrupted { INTERRUPTED } else { &status };
                 let seconds = job
                     .exited
                     .lock()
@@ -774,8 +813,8 @@ fn sweep(tmp: &Path) {
 
 /// What the threads of a running command tell the one that called it.
 enum Event {
-    /// A stream was read: what it has printed so far.
-    Printed(Progress),
+    /// A stream was read and its live output updated.
+    Printed,
     /// The shell has exited.
     Exited,
 }
@@ -802,32 +841,18 @@ enum Relayed {
 /// [`CAUGHT_UP`] with nothing.
 fn relay(
     events: &mpsc::Receiver<Event>,
+    progress: &Mutex<Live>,
     group: u32,
     timeout: Duration,
     mut on_progress: Option<OnProgress>,
 ) -> Relayed {
-    // Each stream's last word, and when the sink last heard.
-    let mut streams: [Option<Progress>; 2] = [None, None];
-    let mut latest = 0;
     let mut told = None::<Instant>;
     let start = Instant::now();
     let mut exited = None::<Instant>;
     let mut interrupted = false;
     loop {
         match events.recv_timeout(PROGRESS) {
-            Ok(Event::Printed(progress)) => {
-                let at = usize::from(progress.stderr);
-                // A read of nothing but blank lines leaves the line as it
-                // was.
-                if !progress.line.is_empty() {
-                    latest = at;
-                }
-                let line = match (&streams[at], progress.line.is_empty()) {
-                    (Some(before), true) => before.line.clone(),
-                    _ => progress.line.clone(),
-                };
-                streams[at] = Some(Progress { line, ..progress });
-            }
+            Ok(Event::Printed) => {}
             Ok(Event::Exited) => exited = Some(Instant::now()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -844,14 +869,8 @@ fn relay(
             && let Some(sink) = on_progress.as_mut()
             && told.is_none_or(|told| told.elapsed() >= PROGRESS)
         {
-            let line = streams[latest].as_ref().map(|p| p.line.clone());
-            let total = |f: fn(&Progress) -> u64| streams.iter().flatten().map(f).sum();
-            let flow = sink(&Progress {
-                line: line.unwrap_or_default(),
-                stderr: latest == 1,
-                lines: total(|p| p.lines),
-                bytes: total(|p| p.bytes),
-            });
+            let snapshot = progress.lock().unwrap().snapshot();
+            let flow = sink(&snapshot);
             if flow.is_break() {
                 interrupted = true;
             }
@@ -875,6 +894,61 @@ fn relay(
     }
 }
 
+/// A bounded tail that the readers keep current even between job calls.
+#[derive(Default)]
+struct Live {
+    streams: [Option<Progress>; 2],
+    tail: VecDeque<ProgressLine>,
+    latest: usize,
+}
+
+impl Live {
+    fn update(&mut self, progress: Progress) {
+        let at = usize::from(progress.stderr);
+        merge_tail(&mut self.tail, &progress, self.streams[at].as_ref());
+        if !progress.line.is_empty() {
+            self.latest = at;
+        }
+        // Blank lines leave the last nonempty line as it was.
+        let line = match (&self.streams[at], progress.line.is_empty()) {
+            (Some(before), true) => before.line.clone(),
+            _ => progress.line.clone(),
+        };
+        self.streams[at] = Some(Progress { line, ..progress });
+    }
+
+    fn snapshot(&self) -> Progress {
+        let total = |f: fn(&Progress) -> u64| self.streams.iter().flatten().map(f).sum();
+        Progress {
+            line: self.streams[self.latest]
+                .as_ref()
+                .map(|p| p.line.clone())
+                .unwrap_or_default(),
+            stderr: self.latest == 1,
+            lines: total(|p| p.lines),
+            bytes: total(|p| p.bytes),
+            tail: self.tail.iter().cloned().collect(),
+        }
+    }
+}
+
+/// Merges stream snapshots without repeating old lines or partial writes.
+fn merge_tail(tail: &mut VecDeque<ProgressLine>, progress: &Progress, previous: Option<&Progress>) {
+    for line in &progress.tail {
+        if let Some(before) = tail
+            .iter_mut()
+            .find(|before| before.stderr == line.stderr && before.number == line.number)
+        {
+            before.text.clone_from(&line.text);
+        } else if previous.is_none_or(|previous| line.number >= previous.lines) {
+            tail.push_back(line.clone());
+        }
+    }
+    while tail.len() > PROGRESS_LINES {
+        tail.pop_front();
+    }
+}
+
 /// Starts a thread that reads `pipe` to its end, or until reading it
 /// fails, into `stream`, telling `events` after each read what the stream
 /// has printed so far. The thread holds `stream` until then, which for
@@ -883,6 +957,7 @@ fn read(
     stream: Arc<Mutex<Stream>>,
     mut pipe: impl Read + Send + 'static,
     events: mpsc::Sender<Event>,
+    progress: Arc<Mutex<Live>>,
 ) {
     thread::spawn(move || {
         let mut buf = vec![0; 64 << 10];
@@ -893,7 +968,8 @@ fn read(
                 Ok(0) => break,
                 Ok(n) => {
                     stream.push(&buf[..n]);
-                    let _ = events.send(Event::Printed(stream.progress()));
+                    progress.lock().unwrap().update(stream.progress());
+                    let _ = events.send(Event::Printed);
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => {
@@ -903,6 +979,38 @@ fn read(
             }
         }
     });
+}
+
+/// Recent lines from a stream's retained bytes, with carriage returns
+/// replacing a partial line rather than adding another one.
+fn progress_tail(tail: &VecDeque<u8>, newlines: u64, stderr: bool) -> Vec<ProgressLine> {
+    let bytes: Vec<u8> = tail.iter().copied().collect();
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<_> = text.split_terminator('\n').collect();
+    let end = newlines + u64::from(!text.is_empty() && !text.ends_with('\n'));
+    let start = end.saturating_sub(lines.len() as u64);
+    lines
+        .iter()
+        .enumerate()
+        .skip(lines.len().saturating_sub(PROGRESS_LINES))
+        .map(|(i, line)| {
+            let line = line
+                .trim_end_matches('\r')
+                .rsplit('\r')
+                .next()
+                .unwrap_or_default();
+            let text = plain(line);
+            let mut at = text.len().saturating_sub(PROGRESS_LINE);
+            while !text.is_char_boundary(at) {
+                at += 1;
+            }
+            ProgressLine {
+                text: text[at..].to_string(),
+                stderr,
+                number: start + i as u64,
+            }
+        })
+        .collect()
 }
 
 /// The last line in `tail` with something on it, from the last carriage
@@ -1000,6 +1108,7 @@ impl Stream {
             stderr: self.name == "stderr",
             lines: self.newlines,
             bytes: self.total,
+            tail: progress_tail(&self.tail, self.newlines, self.name == "stderr"),
         }
     }
 
@@ -1308,6 +1417,80 @@ mod tests {
             )
             .starts_with("error: 'timeout' is")
         );
+    }
+
+    #[test]
+    fn job_wait_streams_output_before_the_command_can_finish() {
+        let dir = env::temp_dir().join(format!("dwim-job-progress-{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut tools = Tools::new(&dir);
+        let output = tools.run(&ToolCall {
+            name: "bash".to_string(),
+            arguments: serde_json::json!({
+                "command": "echo before; until [ -e start ]; do sleep 0.02; done; seq 1 12; until [ -e stderr ]; do sleep 0.02; done; echo warning >&2; until [ -e finish ]; do sleep 0.02; done; echo done",
+                "timeout": 1
+            }),
+        });
+        assert!(output.contains("goes on as job 1"), "{output}");
+        fs::write(dir.join("start"), "").unwrap();
+        let mut saw_stdout = false;
+        let mut saw_stderr = false;
+        let output = tools.run_with(
+            &ToolCall {
+                name: "job".to_string(),
+                arguments: serde_json::json!({"id": 1, "wait": 30}),
+            },
+            Some(&mut |progress: &Progress| {
+                assert!(progress.tail.len() <= PROGRESS_LINES);
+                saw_stdout |= progress
+                    .tail
+                    .iter()
+                    .any(|line| !line.stderr && line.text == "12");
+                if saw_stdout {
+                    // Separate the bursts so either reader can run first
+                    // without crowding the other stream out of the tail.
+                    fs::write(dir.join("stderr"), "").unwrap();
+                }
+                saw_stderr |= progress
+                    .tail
+                    .iter()
+                    .any(|line| line.stderr && line.text == "warning");
+                if saw_stdout && saw_stderr {
+                    // Only live progress can release the command.
+                    fs::write(dir.join("finish"), "").unwrap();
+                }
+                ControlFlow::Continue(())
+            }),
+        );
+        assert!(
+            saw_stdout && saw_stderr,
+            "both streams arrive during the wait"
+        );
+        assert!(output.contains("12\ndone"), "{output}");
+        assert!(output.ends_with("[exit code 0]"), "{output}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn job_wait_can_interrupt_a_silent_command() {
+        let mut tools = Tools::new(&env::temp_dir());
+        let output = tools.run(&ToolCall {
+            name: "bash".to_string(),
+            arguments: serde_json::json!({"command": "sleep 60 & sleep 60", "timeout": 1}),
+        });
+        assert!(output.contains("goes on as job 1"), "{output}");
+        let start = Instant::now();
+        let output = tools.run_with(
+            &ToolCall {
+                name: "job".to_string(),
+                arguments: serde_json::json!({"id": 1, "wait": 30}),
+            },
+            Some(&mut |_| ControlFlow::Break(())),
+        );
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(output.ends_with(INTERRUPTED), "{output}");
+        let pid = tools.bash.jobs[0].pid;
+        assert!(eventually(|| !sys::process::group_alive(pid)));
     }
 
     #[test]
@@ -1667,6 +1850,18 @@ mod tests {
                 stderr: true,
                 lines: 2,
                 bytes: 4 + 13,
+                tail: vec![
+                    ProgressLine {
+                        text: "one".to_string(),
+                        stderr: false,
+                        number: 0
+                    },
+                    ProgressLine {
+                        text: "two".to_string(),
+                        stderr: true,
+                        number: 0
+                    },
+                ],
             }
         );
     }
@@ -1711,6 +1906,53 @@ mod tests {
             .to_vec()
             .into();
         assert_eq!(last_line(&tail), "Building [====>] 2/3");
+    }
+
+    #[test]
+    fn live_tail_keeps_a_burst_and_updates_partial_lines_across_streams() {
+        let bash = Bash::default();
+        let mut stdout = Stream::new("stdout", &bash);
+        let mut stderr = Stream::new("stderr", &bash);
+        let mut tail = VecDeque::new();
+        stdout.push(b"one\ntwo\nthree\nfour\nfive\nsix\npar");
+        let before = stdout.progress();
+        merge_tail(&mut tail, &before, None);
+        assert_eq!(
+            tail.iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            ["three", "four", "five", "six", "par"]
+        );
+
+        stderr.push(b"warning\n");
+        merge_tail(&mut tail, &stderr.progress(), None);
+        stdout.push(b"tial\r\x1b[32mready\x1b[0m\n");
+        merge_tail(&mut tail, &stdout.progress(), Some(&before));
+        assert_eq!(
+            tail.iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            ["four", "five", "six", "ready", "warning"]
+        );
+        assert!(tail.back().unwrap().stderr);
+        let before = stdout.progress();
+        stdout.push(b"\nlast");
+        merge_tail(&mut tail, &stdout.progress(), Some(&before));
+        assert_eq!(
+            tail.iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            ["six", "ready", "warning", "", "last"]
+        );
+    }
+
+    #[test]
+    fn progress_tail_bounds_long_lines_without_splitting_unicode() {
+        let bytes: VecDeque<_> = format!("{}\nend", "界".repeat(1000)).bytes().collect();
+        let tail = progress_tail(&bytes, 1, false);
+        assert!(tail[0].text.len() <= PROGRESS_LINE);
+        assert!(tail[0].text.chars().all(|c| c == '界'));
+        assert_eq!(tail[1].text, "end");
     }
 
     #[test]

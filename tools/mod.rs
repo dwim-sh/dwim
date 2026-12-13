@@ -298,9 +298,8 @@ impl Tools {
         self.run_with(call, None)
     }
 
-    /// The same, telling `on_progress` what the command a call of `bash`
-    /// runs has printed, as it runs, and killing the command when
-    /// `on_progress` breaks; a call of another tool tells it nothing.
+    /// The same, telling `on_progress` what a command prints during
+    /// `bash` and `job` calls, and killing it when `on_progress` breaks.
     pub fn run_with(&mut self, call: &ToolCall, on_progress: Option<bash::OnProgress>) -> String {
         let Some(tool) = self.set.tools().iter().find(|tool| tool.name == call.name) else {
             return shown(Err(format!("unknown tool '{}'", call.name)));
@@ -323,6 +322,8 @@ impl Tools {
         let jobs = self.bash.job_count();
         let result = if tool.name == bash::NAME {
             self.bash.run_with(&self.dir, arguments, on_progress)
+        } else if tool.name == job::NAME {
+            job::run_with(self, arguments, on_progress)
         } else {
             (tool.run)(self, arguments)
         };

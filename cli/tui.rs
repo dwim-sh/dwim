@@ -3,6 +3,7 @@
 
 use std::{
     cell::RefCell,
+    collections::BTreeMap,
     fs::File,
     io::{self, Write},
     mem,
@@ -154,7 +155,115 @@ impl Screen {
     }
 
     pub fn scrolling(&self) -> bool {
-        self.renderer.history.top.is_some()
+        let history = &self.renderer.history;
+        history.top.is_some() && history.visible_top < history.total.saturating_sub(history.height)
+    }
+
+    /// Adds a tool after the pending conversation lines.
+    pub fn tool(&mut self, lines: &[Line], title: Line, expanded: bool) -> usize {
+        let columns = self.size().0;
+        let history = &mut self.renderer.history;
+        history.append(lines, columns);
+        let id = history.lines.len();
+        history.append(&[title], columns);
+        history.tools.insert(
+            id,
+            Fold {
+                expanded,
+                running: true,
+                ..Fold::default()
+            },
+        );
+        history.invalidate(id);
+        id
+    }
+
+    /// Finishes a tool and makes its retained output available to unfold.
+    pub fn finish_tool(&mut self, id: usize, title: Line, preview: Vec<Line>, output: Vec<Line>) {
+        self.update_tool(id, title, preview, output);
+        if let Some(tool) = self.renderer.history.tools.get_mut(&id) {
+            tool.running = false;
+        }
+    }
+
+    /// Replaces a tool's summary, short preview, and retained output.
+    pub fn update_tool(&mut self, id: usize, title: Line, preview: Vec<Line>, output: Vec<Line>) {
+        let history = &mut self.renderer.history;
+        if let Some(tool) = history.tools.get_mut(&id) {
+            history.lines[id] = title;
+            tool.preview = preview;
+            tool.output = output;
+            history.invalidate(id);
+        }
+    }
+
+    /// Expands or folds the tool heading at a terminal row.
+    pub fn click_tool(&mut self, row: usize) {
+        let history = &mut self.renderer.history;
+        history.selected = None;
+        if row < history.height {
+            let at = history.visible_top + row;
+            if let Ok(id) = history.starts.binary_search(&at)
+                && history.tools.contains_key(&id)
+            {
+                history.toggle(id);
+            }
+        }
+    }
+
+    pub fn tools_focused(&self) -> bool {
+        self.renderer.history.selected.is_some()
+    }
+
+    pub fn leave_tools(&mut self) {
+        self.renderer.history.selected = None;
+    }
+
+    /// Focuses the last visible tool, or the latest tool if none is in view.
+    pub fn focus_tools(&mut self) {
+        let history = &mut self.renderer.history;
+        let id = history
+            .tools
+            .keys()
+            .rev()
+            .copied()
+            .find(|&id| {
+                let row = history.starts[id];
+                (history.visible_top..history.visible_top + history.height).contains(&row)
+            })
+            .or_else(|| history.tools.keys().next_back().copied());
+        if let Some(id) = id {
+            history.select(id);
+        }
+    }
+
+    pub fn step_tool(&mut self, down: bool) {
+        let history = &mut self.renderer.history;
+        if let Some(selected) = history.selected {
+            let next = if down {
+                history
+                    .tools
+                    .range(selected + 1..)
+                    .next()
+                    .map(|(&id, _)| id)
+            } else {
+                history
+                    .tools
+                    .range(..selected)
+                    .next_back()
+                    .map(|(&id, _)| id)
+            };
+            if let Some(id) = next {
+                history.select(id);
+            }
+        }
+    }
+
+    pub fn toggle_tool(&mut self) {
+        let history = &mut self.renderer.history;
+        if let Some(id) = history.selected {
+            history.toggle(id);
+        }
     }
 
     /// Adds finished lines to history, shows the streaming reply after them,
@@ -213,6 +322,7 @@ impl<B: Backend> Renderer<B> {
             history.total = history.rows.len() + streaming.len();
             let bottom = history.total.saturating_sub(history.height);
             let top = history.top.unwrap_or(bottom).min(bottom);
+            history.visible_top = top;
             if history.top.is_some() {
                 history.top = Some(top);
             }
@@ -224,8 +334,12 @@ impl<B: Backend> Renderer<B> {
                 .take(history.height)
                 .enumerate()
             {
+                let selected = history
+                    .selected
+                    .is_some_and(|id| history.starts[id] == top + row);
+                let line = TextLine::from(line.clone());
                 frame.render_widget(
-                    TextLine::from(line.clone()),
+                    if selected { line.reversed() } else { line },
                     Rect::new(area.x, area.y + row as u16, area.width, 1),
                 );
             }
@@ -238,7 +352,7 @@ impl<B: Backend> Renderer<B> {
                     Rect::new(area.x, y + row as u16, area.width, 1),
                 );
             }
-            if height > 0 && area.width > 0 {
+            if height > 0 && area.width > 0 && history.selected.is_none() {
                 frame.set_cursor_position(Position::new(
                     area.x + cursor.1.min(columns - 1) as u16,
                     y + cursor.0.saturating_sub(cut).min(height - 1) as u16,
@@ -261,9 +375,39 @@ struct History {
     top: Option<usize>,
     height: usize,
     total: usize,
+    tools: BTreeMap<usize, Fold>,
+    dirty: Option<usize>,
+    selected: Option<usize>,
+    visible_top: usize,
 }
 
 impl History {
+    fn invalidate(&mut self, id: usize) {
+        self.dirty = Some(self.dirty.map_or(id, |before| before.min(id)));
+    }
+
+    fn toggle(&mut self, id: usize) {
+        let tool = self.tools.get_mut(&id).expect("a tool heading");
+        if tool.running {
+            return;
+        }
+        tool.expanded = !tool.expanded;
+        // Opening older output should not jump to the end of that output.
+        self.top = Some(self.visible_top);
+        self.invalidate(id);
+    }
+
+    fn select(&mut self, id: usize) {
+        self.selected = Some(id);
+        let row = self.starts[id];
+        let top = self.visible_top;
+        self.top = Some(if row < top || row >= top + self.height {
+            row
+        } else {
+            top
+        });
+    }
+
     fn scroll(&mut self, rows: isize) {
         let bottom = self.total.saturating_sub(self.height);
         let top = self
@@ -276,7 +420,11 @@ impl History {
 
     fn append(&mut self, lines: &[Line], columns: usize) {
         if columns != self.columns {
-            // Keep the same part of the same logical line in view on resize.
+            self.dirty = Some(0);
+        }
+        if let Some(first) = self.dirty.take() {
+            // Keep the same entry in view when tools fold or expand above
+            // it, and the same part of a line when the terminal resizes.
             let anchor = self.top.and_then(|top| {
                 let line = self
                     .starts
@@ -284,11 +432,12 @@ impl History {
                     .checked_sub(1)?;
                 Some((line, (top - self.starts[line]) * self.columns))
             });
-            self.rows.clear();
-            self.starts.clear();
-            for line in &self.lines {
+            self.rows
+                .truncate(self.starts.get(first).copied().unwrap_or(self.rows.len()));
+            self.starts.truncate(first);
+            for id in first..self.lines.len() {
                 self.starts.push(self.rows.len());
-                self.rows.extend(wrap_line(line, columns));
+                self.rows.extend(self.entry_rows(id, columns));
             }
             if let Some((line, column)) = anchor {
                 let end = self
@@ -306,6 +455,37 @@ impl History {
         }
         self.lines.extend_from_slice(lines);
     }
+
+    fn entry_rows(&self, id: usize, columns: usize) -> Vec<Line> {
+        let Some(tool) = self.tools.get(&id) else {
+            return wrap_line(&self.lines[id], columns);
+        };
+        let marker = if tool.running {
+            span("⋯ ").light_yellow()
+        } else {
+            span(if tool.expanded { "▾ " } else { "▸ " }).dark_gray()
+        };
+        let mut heading = vec![marker];
+        heading.extend_from_slice(&self.lines[id]);
+        if tool.expanded && !tool.running {
+            let mut rows = wrap_line(&heading, columns);
+            rows.extend(tool.output.iter().flat_map(|line| wrap_line(line, columns)));
+            rows
+        } else {
+            let mut rows = vec![truncate(&heading, columns)];
+            rows.extend(tool.preview.iter().map(|line| truncate(line, columns)));
+            rows
+        }
+    }
+}
+
+/// A tool's output, with a short preview when its details are folded.
+#[derive(Default)]
+struct Fold {
+    preview: Vec<Line>,
+    output: Vec<Line>,
+    expanded: bool,
+    running: bool,
 }
 
 /// Wraps finished output without losing its styles or splitting graphemes.
@@ -728,6 +908,82 @@ mod tests {
         assert!(!text.contains("partial"));
         assert_eq!(text.matches("complete").count(), 1);
         assert_eq!(text.matches("next").count(), 1);
+    }
+
+    #[test]
+    fn a_tool_folds_after_running_and_keeps_its_output_for_reopening() {
+        let mut renderer = Renderer::new(TestBackend::new(30, 12)).unwrap();
+        renderer
+            .draw(&[vec![span("command")]], &[], &[], (0, 0))
+            .unwrap();
+        let output: Vec<_> = (0..40)
+            .map(|i| vec![span(format!("result-{i:02}"))])
+            .collect();
+        renderer.history.tools.insert(
+            0,
+            Fold {
+                preview: output[35..].to_vec(),
+                output: output.clone(),
+                expanded: false,
+                running: true,
+            },
+        );
+        renderer.history.invalidate(0);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        assert_eq!(renderer.history.rows.len(), 6);
+        assert!(buffer_text(renderer.terminal.backend().buffer()).contains("result-39"));
+
+        // The running tail stays open even if its heading is clicked.
+        renderer.history.toggle(0);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        assert_eq!(renderer.history.rows.len(), 6);
+        assert!(buffer_text(renderer.terminal.backend().buffer()).contains("result-39"));
+
+        let tool = renderer.history.tools.get_mut(&0).unwrap();
+        tool.preview.clear();
+        tool.running = false;
+        renderer.history.invalidate(0);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        assert_eq!(renderer.history.rows.len(), 1);
+        assert!(!buffer_text(renderer.terminal.backend().buffer()).contains("result-"));
+        renderer.history.toggle(0);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        assert!(buffer_text(renderer.terminal.backend().buffer()).contains("result-00"));
+        renderer.history.scroll(isize::MAX);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        assert!(buffer_text(renderer.terminal.backend().buffer()).contains("result-39"));
+        renderer.history.toggle(0);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        assert_eq!(renderer.history.tools[&0].output, output);
+        assert_eq!(renderer.history.rows.len(), 1);
+    }
+
+    #[test]
+    fn folding_above_the_view_preserves_the_entry_being_read() {
+        let mut renderer = Renderer::new(TestBackend::new(30, 8)).unwrap();
+        let lines: Vec<_> = (0..40)
+            .map(|i| vec![span(format!("entry-{i:02}"))])
+            .collect();
+        renderer.draw(&lines, &[], &[], (0, 0)).unwrap();
+        renderer.history.tools.insert(
+            1,
+            Fold {
+                output: vec![vec![span("detail")]; 30],
+                expanded: true,
+                ..Fold::default()
+            },
+        );
+        renderer.history.invalidate(1);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.history.scroll(-10);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        let before = buffer_text(renderer.terminal.backend().buffer());
+        renderer.history.toggle(1);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        assert_eq!(buffer_text(renderer.terminal.backend().buffer()), before);
+        renderer.history.toggle(1);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        assert_eq!(buffer_text(renderer.terminal.backend().buffer()), before);
     }
 
     #[test]
