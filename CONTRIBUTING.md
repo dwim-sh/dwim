@@ -76,13 +76,17 @@ scripted model from `inference`.
 ## Verifying a change
 
 ```
-cargo test               # the GPU kernels are checked against the CPU reference
+make test                # the GPU kernels are checked against the CPU reference
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-CI runs these with the toolchain `rust-toolchain.toml` pins, which `rustup`
-picks up here too.
+`make test` needs [cargo-nextest](https://nexte.st/docs/installation/). It runs
+tests in parallel processes, then runs the doc tests with Cargo. `cargo test`
+still works without nextest.
+
+CI runs Cargo's tests, Clippy and the format check with the toolchain
+`rust-toolchain.toml` pins, which `rustup` picks up here too.
 
 Run the live endpoint tests against each server. They cover streamed answers,
 tool calls and their results, and reasoning:
@@ -100,12 +104,15 @@ DWIM_TEST_ENDPOINT=http://localhost:8000/v1 \
   cargo test real_endpoints_switch -- --ignored --nocapture
 ```
 
-`make check` runs them all, then checks the Lean specs in `specs/`, their
-examples and their proofs, and runs `difftest compaction`, which checks
+`make check` runs these checks in parallel, checks the Lean specs in `specs/`,
+their examples and their proofs, and runs `difftest compaction`, which checks
 compaction's code against its spec on generated conversations: where
 the tail starts, which of the user's messages the briefing carries,
 where the briefing says the transcript is, and the budgets. It needs
-`lake` from a Lean toolchain. `make check` runs the same 10,000 cases
+`lake` from a Lean toolchain. It uses the machine's CPU count unless `make -jN`
+or `CHECK_JOBS=N` sets the number of concurrent build jobs. Nextest also uses
+the CPU count; `NEXTEST_TEST_THREADS=N` sets how many tests run at once.
+`make check` runs the same 10,000 cases
 every time; to look for new ones, run it from a random seed, with as
 many cases as you like:
 
