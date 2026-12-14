@@ -41,16 +41,10 @@ pub enum Model {
     /// Inkling 2 Small, the larger of the Inkling 2 models: it takes more
     /// memory than a machine has, and runs where a provider has it.
     InklingSmall,
-    /// Qwen3.8-27B, which runs on this machine.
-    Qwen27b,
     /// Qwen4-35B-A3B: 35 billion parameters, of which 3 billion are
     /// active for a token. It runs on this machine, where the GPU takes
     /// its experts as their file has them, and at a host.
     Qwen35b,
-    /// Qwen3.8-2.4T-A95B, the open weights of Qwen3.8 Max: 2.4 trillion
-    /// parameters, of which 95 billion are active for a token. It takes
-    /// more memory than a machine has, and runs where a provider has it.
-    QwenMax,
     /// Qwen4 Max, the largest of the Qwen4 models, which Qwen4-35B-A3B
     /// shares its architecture with. Its weights are not published, and
     /// it runs where a provider has it.
@@ -61,13 +55,11 @@ impl Model {
     /// Every model there is, in the order the shell's picker shows them: a
     /// family after another, the default's first, and in each the model
     /// that runs on this machine before the one that does not.
-    pub const ALL: [Model; 6] = [
+    pub const ALL: [Model; 4] = [
         Model::InklingMini,
         Model::InklingSmall,
         Model::Qwen35b,
         Model::Qwen4Max,
-        Model::Qwen27b,
-        Model::QwenMax,
     ];
 
     /// The model's name.
@@ -75,9 +67,7 @@ impl Model {
         match self {
             Model::InklingMini => "inkling2-mini",
             Model::InklingSmall => "inkling2-small",
-            Model::Qwen27b => "qwen3.8-27b",
             Model::Qwen35b => "qwen4-35b-a3b",
-            Model::QwenMax => "qwen3.8-2.4t-a95b",
             Model::Qwen4Max => "qwen4-max",
         }
     }
@@ -87,7 +77,6 @@ impl Model {
         match self {
             Model::InklingMini | Model::InklingSmall => "Inkling 2",
             Model::Qwen35b | Model::Qwen4Max => "Qwen4",
-            Model::Qwen27b | Model::QwenMax => "Qwen3.8",
         }
     }
 
@@ -97,7 +86,7 @@ impl Model {
         match self {
             Model::InklingMini => Some("medium"),
             Model::InklingSmall => Some("large"),
-            Model::Qwen27b | Model::Qwen35b | Model::QwenMax | Model::Qwen4Max => None,
+            Model::Qwen35b | Model::Qwen4Max => None,
         }
     }
 
@@ -106,9 +95,8 @@ impl Model {
         match self {
             Model::InklingMini => Some(&inkling::INKLING_MINI),
             Model::InklingSmall => None,
-            Model::Qwen27b => Some(&qwen::QWEN_27B),
             Model::Qwen35b => Some(&qwen::QWEN4_35B),
-            Model::QwenMax | Model::Qwen4Max => None,
+            Model::Qwen4Max => None,
         }
     }
 
@@ -137,8 +125,7 @@ impl Model {
     pub const fn sampling(self) -> Sampling {
         match self {
             Model::InklingMini | Model::InklingSmall => inkling::SAMPLING,
-            Model::Qwen27b | Model::QwenMax => qwen::SAMPLING,
-            Model::Qwen35b | Model::Qwen4Max => qwen::QWEN4_SAMPLING,
+            Model::Qwen35b | Model::Qwen4Max => qwen::SAMPLING,
         }
     }
 
@@ -147,21 +134,19 @@ impl Model {
     pub const fn opens_thought(self) -> bool {
         match self {
             Model::InklingMini | Model::InklingSmall => false,
-            Model::Qwen27b | Model::Qwen35b | Model::QwenMax | Model::Qwen4Max => true,
+            Model::Qwen35b | Model::Qwen4Max => true,
         }
     }
 
     /// The thought of a reply to be continued from after it, as the reply's
     /// reasoning is sent for the chat template to write, so that the
-    /// prompt ends past the thought's close, closed once. Qwen3.8's
-    /// template closes a thought itself; Qwen4's writes it as it is, and
-    /// leaves it open where the reply is empty.
+    /// prompt ends past the thought's close, closed once. Qwen4's
+    /// template writes a thought as it is, and leaves it open where the
+    /// reply is empty.
     pub fn thought_to_continue(self, thought: &str) -> String {
         match self {
             Model::Qwen35b | Model::Qwen4Max => format!("{thought}\n</think>\n\n"),
-            Model::InklingMini | Model::InklingSmall | Model::Qwen27b | Model::QwenMax => {
-                thought.to_string()
-            }
+            Model::InklingMini | Model::InklingSmall => thought.to_string(),
         }
     }
 
@@ -169,7 +154,7 @@ impl Model {
     /// for `effort`, if it has one.
     pub const fn effort_line(self, effort: Effort) -> Option<&'static str> {
         match self {
-            Model::Qwen35b | Model::Qwen4Max => Some(qwen::qwen4_effort(self.effort(effort))),
+            Model::Qwen35b | Model::Qwen4Max => Some(qwen::effort(self.effort(effort))),
             _ => effort.instruction(),
         }
     }
@@ -182,12 +167,11 @@ impl Model {
     /// run it with a shell alone. Told in the system prompt to lay out a
     /// plan first, or to change files with edit and not sed, it did in
     /// none of 8 trials each, and went on through bash; told the same in
-    /// the message, it did in 7 of 8 and 5 of 8. Qwen3.8-27B does both
-    /// from the prompt.
+    /// the message, it did in 7 of 8 and 5 of 8.
     pub const fn needs_steering(self) -> bool {
         match self {
             Model::InklingMini | Model::InklingSmall => true,
-            Model::Qwen27b | Model::Qwen35b | Model::QwenMax | Model::Qwen4Max => false,
+            Model::Qwen35b | Model::Qwen4Max => false,
         }
     }
 
@@ -196,8 +180,7 @@ impl Model {
     pub fn format(self, gguf: &gguf::Metadata) -> Result<Arc<dyn Format>> {
         match self {
             Model::InklingMini | Model::InklingSmall => inkling::format(gguf),
-            Model::Qwen27b | Model::QwenMax => qwen::format(gguf, qwen::Template::Qwen3),
-            Model::Qwen35b | Model::Qwen4Max => qwen::format(gguf, qwen::Template::Qwen4),
+            Model::Qwen35b | Model::Qwen4Max => qwen::format(gguf),
         }
     }
 }

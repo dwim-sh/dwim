@@ -484,7 +484,7 @@ mod tests {
             turns.last()
         );
         let fed = &harness.session.model().fed;
-        let expected = Tokenizer::tiny().encode_with_special(&format!("<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\n{briefing}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")).unwrap();
+        let expected = Tokenizer::tiny().encode_with_special(&format!("<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\n{briefing}<|im_end|>\n<|im_start|>assistant\n<think></think>")).unwrap();
         assert_eq!(&fed[..expected.len()], expected);
         assert!(harness.session.tokens() < max_len / 2);
         assert_eq!(harness.session.tokens(), fed.len());

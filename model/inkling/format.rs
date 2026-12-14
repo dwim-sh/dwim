@@ -161,7 +161,7 @@ impl Format for Blocks {
     /// The tools the prompt declares, in a message of their own, as the
     /// chat template declares them, then the rest of the prompt, then how
     /// much the model is to think. The harness's prompt declares the
-    /// tools and opens with the effort's line as Qwen's template has
+    /// tools and opens with the effort's line as the harness writes
     /// them: both are taken out of it and written as this format has
     /// them. A prompt that opens with no effort's line is at the effort
     /// that has none.

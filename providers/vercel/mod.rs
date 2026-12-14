@@ -51,9 +51,7 @@ pub fn open(
 /// `model` as the gateway names it.
 pub fn model(model: Model) -> &'static str {
     match model {
-        Model::Qwen27b => "alibaba/qwen3.8-27b",
         Model::Qwen35b => "alibaba/qwen4-35b-a3b",
-        Model::QwenMax => "alibaba/qwen3.8-2.4t-a95b",
         Model::Qwen4Max => "alibaba/qwen4-max",
         Model::InklingMini => "thinkingmachines/inkling-2-mini",
         Model::InklingSmall => "thinkingmachines/inkling-2-small",

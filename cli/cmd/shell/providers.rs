@@ -140,11 +140,11 @@ mod tests {
     #[test]
     fn the_users_own_server_offers_the_model_it_serves_alone() {
         let current = Some(Kind::Endpoint);
-        let (groups, more) = providers(&Config::default(), current, Some(Model::Qwen27b));
+        let (groups, more) = providers(&Config::default(), current, Some(Model::Qwen35b));
         let endpoint = groups.iter().find(|group| group.provider == Kind::Endpoint);
-        assert_eq!(endpoint.unwrap().models, [Model::Qwen27b]);
+        assert_eq!(endpoint.unwrap().models, [Model::Qwen35b]);
 
-        let picker = Picker::new(groups, more, current, Model::Qwen27b);
-        assert_eq!(picker.picked(), Some((Kind::Endpoint, Model::Qwen27b)));
+        let picker = Picker::new(groups, more, current, Model::Qwen35b);
+        assert_eq!(picker.picked(), Some((Kind::Endpoint, Model::Qwen35b)));
     }
 }

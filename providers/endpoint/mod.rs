@@ -38,8 +38,7 @@ const SERVER: Host = Host {
 };
 
 const THOUGHT_IN_TEXT: &str = "reads the tool calls of a reply but sends its thought in the \
-     text, and may make a call the model only thought of: start it with a --reasoning-parser for the model, \
-     such as qwen3 for Qwen3.8";
+     text, and may make a call the model only thought of: start it with a --reasoning-parser for the model";
 
 const UNANSWERED: &str = "did not answer whether it reads the tool calls of a reply, so dwim reads them \
      from the text, which a server started with a --tool-call-parser leaves out";
@@ -494,7 +493,7 @@ mod tests {
 
     #[test]
     fn a_reply_asked_again_without_reasoning_drops_the_effort_asked_before() {
-        let sampling = Model::Qwen27b.sampling();
+        let sampling = Model::Qwen35b.sampling();
         let mut body = json!({});
         ask(&mut body, &sampling, Some(Effort::Medium));
         assert_eq!(body["reasoning_effort"], "medium");
@@ -512,8 +511,10 @@ mod tests {
     #[test]
     fn a_model_is_recognized_by_the_name_a_server_or_a_repository_gives_it() {
         for (name, model) in [
-            ("/models/Qwen3.8-27B-UD-Q4_K_M.gguf", Some(Model::Qwen27b)),
-            ("Qwen/Qwen3.8-2.4T-A95B", Some(Model::QwenMax)),
+            (
+                "/models/Qwen4-35B-A3B-UD-Q4_K_XL.gguf",
+                Some(Model::Qwen35b),
+            ),
             ("unsloth/Qwen4-35B-A3B-GGUF", Some(Model::Qwen35b)),
             ("qwen/qwen4-max", Some(Model::Qwen4Max)),
             ("thinkingmachines/inkling-2-mini", Some(Model::InklingMini)),
@@ -526,12 +527,12 @@ mod tests {
 
     #[test]
     fn the_name_and_room_come_from_the_one_model_listed_or_the_one_named() {
-        let vllm = json!({ "data": [{ "id": "Qwen/Qwen3.8-27B", "max_model_len": 32768 }] });
+        let vllm = json!({ "data": [{ "id": "Qwen/Qwen4-35B-A3B", "max_model_len": 32768 }] });
         let (name, entry) = listed(&vllm, None);
-        assert_eq!(name.as_deref(), Some("Qwen/Qwen3.8-27B"));
+        assert_eq!(name.as_deref(), Some("Qwen/Qwen4-35B-A3B"));
         assert_eq!(entry.unwrap()["max_model_len"], 32768);
 
-        let ollama = json!({ "data": [{ "id": "qwen3.8:27b" }, { "id": "llama3.3:70b" }] });
+        let ollama = json!({ "data": [{ "id": "qwen4:35b" }, { "id": "llama3.3:70b" }] });
         assert_eq!(listed(&ollama, None), (None, None));
         let (name, entry) = listed(&ollama, Some("llama3.3:70b".to_string()));
         assert_eq!(name.as_deref(), Some("llama3.3:70b"));
@@ -544,7 +545,7 @@ mod tests {
             { "role": "user", "content": "Fix it." },
             { "role": "assistant", "content": "", "reasoning": "First, the test." },
         ] });
-        ask(&mut body, &Model::Qwen27b.sampling(), Some(Effort::Low));
+        ask(&mut body, &Model::Qwen35b.sampling(), Some(Effort::Low));
         assert_eq!(body["messages"][1]["reasoning_content"], "First, the test.");
         assert_eq!(body["messages"][0].get("reasoning_content"), None);
     }
@@ -604,7 +605,7 @@ mod tests {
                 _ if first.starts_with("GET /v1/models") => (
                     "200 OK",
                     "application/json",
-                    json!({ "data": [{ "id": "Qwen/Qwen3.8-27B", "max_model_len": 32768 }] })
+                    json!({ "data": [{ "id": "Qwen/Qwen4-35B-A3B", "max_model_len": 32768 }] })
                         .to_string(),
                 ),
                 Server::NotParsing(_) if parsing => (
@@ -657,7 +658,7 @@ mod tests {
 
     const TEST_SERVER: &str = "DWIM_TEST_ENDPOINT";
 
-    /// The model at the server in `DWIM_TEST_ENDPOINT`, run as `DWIM_TEST_MODEL` or Qwen3.8-27B.
+    /// The model at the server in `DWIM_TEST_ENDPOINT`, run as `DWIM_TEST_MODEL` or Qwen4-35B-A3B.
     fn real_endpoint() -> Option<(Hosted, Model)> {
         let Some(url) = env::var(TEST_SERVER).ok().filter(|url| !url.is_empty()) else {
             eprintln!("skipped: {TEST_SERVER} is not set");
@@ -665,7 +666,7 @@ mod tests {
         };
         let address = Address { url, model: None };
         let model =
-            env::var("DWIM_TEST_MODEL").map_or(Model::Qwen27b, |name| name.parse().unwrap());
+            env::var("DWIM_TEST_MODEL").map_or(Model::Qwen35b, |name| name.parse().unwrap());
         let served = served(&address);
         Some((open(&served, model, Effort::Low, None, None), model))
     }

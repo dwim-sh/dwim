@@ -150,12 +150,12 @@ pub fn ready(kind: Kind, model: Model) -> bool {
 }
 
 /// Whether `kind` is a provider of `model`: on this machine the ones with
-/// weights, at Cerebras Qwen3.8-27B and the preview Inkling 2 Small, and
+/// weights, at Cerebras the preview Inkling 2 Small, and
 /// on the user's own server and at the other hosts any.
 pub fn runs(kind: Kind, model: Model) -> bool {
     match kind {
         Kind::Local => model.weights().is_some(),
-        Kind::Cerebras => matches!(model, Model::Qwen27b | Model::InklingSmall),
+        Kind::Cerebras => model == Model::InklingSmall,
         Kind::OpenRouter | Kind::Vercel | Kind::Endpoint => true,
     }
 }
@@ -585,8 +585,8 @@ mod tests {
         let served = endpoint::Served {
             base: "http://localhost:8000/v1".to_string(),
             answered: true,
-            name: Some("Qwen/Qwen3.8-27B".to_string()),
-            model: Some(Model::Qwen27b),
+            name: Some("Qwen/Qwen4-35B-A3B".to_string()),
+            model: Some(Model::Qwen35b),
             context: Some(32_768),
             host: &endpoint::HOST,
             warning: None,
@@ -601,9 +601,9 @@ mod tests {
             settings.temperature,
         );
 
-        assert_eq!(settings.model, Model::Qwen27b);
-        assert_eq!(settings.effort, Model::Qwen27b.default_effort());
-        assert_eq!(hosted.model(), "Qwen/Qwen3.8-27B");
+        assert_eq!(settings.model, Model::Qwen35b);
+        assert_eq!(settings.effort, Model::Qwen35b.default_effort());
+        assert_eq!(hosted.model(), "Qwen/Qwen4-35B-A3B");
         assert_eq!(dwim::providers::Provider::capacity(&hosted), 32_768);
     }
 
@@ -620,7 +620,7 @@ mod tests {
         let settings_at = |url| {
             let served = endpoint::served(&endpoint::Address { url, model: None });
             assert!(served.answered, "{} did not answer /models", served.base);
-            let mut settings = endpoint_settings(Model::Qwen27b);
+            let mut settings = endpoint_settings(Model::Qwen35b);
             follow(&mut settings, &served, false, false);
             settings.temperature = Some(0.0);
             settings.served = Some(served);
@@ -682,14 +682,8 @@ mod tests {
 
     #[test]
     fn inkling_2_small_runs_at_cerebras_and_the_other_models_do_not() {
-        assert!(runs(Kind::Cerebras, Model::Qwen27b));
         assert!(runs(Kind::Cerebras, Model::InklingSmall));
-        for model in [
-            Model::Qwen35b,
-            Model::Qwen4Max,
-            Model::QwenMax,
-            Model::InklingMini,
-        ] {
+        for model in [Model::Qwen35b, Model::Qwen4Max, Model::InklingMini] {
             assert!(
                 !runs(Kind::Cerebras, model),
                 "{model} does not run at Cerebras"

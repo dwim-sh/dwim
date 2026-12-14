@@ -76,7 +76,7 @@ or
 .BR metal .
 .TP
 .BI \-\-model " model"
-Model to run, by name. There are three families, each with a model that
+Model to run, by name. There are two families, each with a model that
 runs on this machine and a larger one that takes more memory than a
 machine has, or has no weights to download, and runs only at a host:
 .B inkling2\-mini
@@ -84,13 +84,8 @@ machine has, or has no weights to download, and runs only at a host:
 .BR inkling2\-small ;
 .B qwen4\-35b\-a3b
 and
-.BR qwen4\-max ;
-.B qwen3.8\-27b
-and
-.BR qwen3.8\-2.4t\-a95b .
-All six run at OpenRouter and at Vercel's AI Gateway, and
-.B qwen3.8\-27b
-and
+.BR qwen4\-max .
+All four run at OpenRouter and at Vercel's AI Gateway, and
 .B inkling2\-small
 (a preview) at Cerebras too.
 .B medium
@@ -145,12 +140,9 @@ vLLM does when started with
 .BR \-\-enable\-auto\-tool\-choice ,
 a
 .B \-\-tool\-call\-parser
-for the model, such as
-.B qwen3_coder
-for Qwen3.8, and a
-.BR \-\-reasoning\-parser ,
-such as
-.BR qwen3 ;
+and a
+.B \-\-reasoning\-parser
+for the model;
 otherwise dwim reads them.
 A vLLM server given a tool call parser without a reasoning parser may
 make a call the model only thought of, and dwim warns of it.
@@ -171,15 +163,8 @@ How much the model reasons before it replies:
 or
 .B low
 (default).
-Qwen3.8's chat template asks for it with a line at the start of the
+Qwen4's chat template asks for it with a line at the start of the
 system prompt, for
-.B xhigh
-and
-.B low
-only; the line for
-.B high
-is dwim's own.
-Qwen4's has a line for
 .BR xhigh ,
 .B high
 and
@@ -192,12 +177,7 @@ Inkling is told it as a number.
 A host is asked for it with the request, and writes the line itself.
 .B low
 asks for the briefest thoughts, which the thinking budget cuts short
-the least; PrismML, for its ternary build of the model, advise
-.B medium
-instead, and find that
-.B low
-thinks about as long as
-.BR xhigh .
+the least.
 .TP
 .BI \-\-speculate " n"
 Tokens the model drafts ahead and verifies in one pass; 0 decodes a token
@@ -542,7 +522,7 @@ takes, as in
 and where your own server is, kept by
 .BR /login ,
 as in
-.BR "{ \(dqendpoint\(dq: { \(dqurl\(dq: \(dqhttp://localhost:8080\(dq, \(dqmodel\(dq: \(dqQwen/Qwen3.8-27B\(dq } }" ,
+.BR "{ \(dqendpoint\(dq: { \(dqurl\(dq: \(dqhttp://localhost:8080\(dq, \(dqmodel\(dq: \(dqQwen/Qwen4-35B-A3B\(dq } }" ,
 the model being the name of the one to run at a server that serves
 several.
 A disabled provider is not where the model runs unless

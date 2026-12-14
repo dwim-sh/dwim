@@ -25,7 +25,7 @@
 //! and the closing put to the model as a reminder to act on. A thought
 //! it has all the same is held to the limit as the first was, a few
 //! times over. A host that refuses to have the model not think, as
-//! OpenRouter does for Inkling 2 Small and Qwen3.8 Max, is asked for
+//! OpenRouter does for Inkling 2 Small, is asked for
 //! the least thought instead. A plain answer is asked to write its
 //! headings itself, and tokens are counted by what the provider said
 //! the last request took, with an estimate of what was added since.
@@ -356,8 +356,8 @@ impl Hosted {
     /// it had was ended. A host that refuses to have the model not
     /// reason is asked for the least reasoning instead, then and from
     /// then on: OpenRouter answers "Reasoning is mandatory for this
-    /// endpoint and cannot be disabled" for Inkling 2 Small and Qwen3.8
-    /// Max, whoever runs them. A thought the reply has all the same is
+    /// endpoint and cannot be disabled" for Inkling 2 Small, whoever runs
+    /// it. A thought the reply has all the same is
     /// held to `most` bytes, as [`Hosted::ask_within`] holds it.
     fn ask_unthinking(
         &mut self,
@@ -830,7 +830,7 @@ mod tests {
     /// gets with `replies` in turn, and the thread that hands back what
     /// it was asked.
     fn provider(replies: Vec<String>) -> (Hosted, thread::JoinHandle<Vec<Value>>) {
-        provider_at(Model::QwenMax, replies)
+        provider_at(Model::Qwen4Max, replies)
     }
 
     fn provider_at(model: Model, replies: Vec<String>) -> (Hosted, thread::JoinHandle<Vec<Value>>) {
@@ -1025,7 +1025,7 @@ mod tests {
             .map(|_| json!({ "content": "Let me reconsider. " }))
             .collect();
         let (provider, serving) = provider_at(
-            Model::Qwen27b,
+            Model::Qwen35b,
             vec![events(&thinking), events(&[json!({ "content": "Done." })])],
         );
         let mut provider = provider.tagged();
@@ -1057,7 +1057,7 @@ mod tests {
     #[test]
     fn a_server_seen_to_send_the_thought_apart_has_the_text_of_its_replies_shown_as_text() {
         let (provider, serving) = provider_at(
-            Model::Qwen27b,
+            Model::Qwen35b,
             vec![
                 events(&[
                     json!({ "reasoning_content": "Hm." }),
@@ -1143,45 +1143,40 @@ mod tests {
     #[test]
     fn a_thought_that_runs_to_its_limit_is_continued_from_where_it_was_at_a_server_that_continues()
     {
-        // The chat template of each model writes the thought sent back
-        // into the prompt closed once: Qwen3.8's closes it itself, and
-        // Qwen4's leaves it open where the reply is empty.
-        for (model, closed) in [(Model::Qwen35b, true), (Model::Qwen27b, false)] {
-            let (mut provider, serving) = hosted_at(
-                &ENDPOINT,
-                model,
-                vec![thinking_long(), events(&[json!({ "content": "Done." })])],
-            );
-            provider.capacity = 4_000;
-            let completion = reply_thinking_briefly(&mut provider);
-            let asked = serving.join().unwrap();
+        // The model's chat template writes the thought sent back into
+        // the prompt as it is, and leaves it open where the reply is
+        // empty, so it is sent closed.
+        let (mut provider, serving) = hosted_at(
+            &ENDPOINT,
+            Model::Qwen35b,
+            vec![thinking_long(), events(&[json!({ "content": "Done." })])],
+        );
+        provider.capacity = 4_000;
+        let completion = reply_thinking_briefly(&mut provider);
+        let asked = serving.join().unwrap();
 
-            assert_eq!(completion.text, "Done.");
-            assert!(completion.reply.thought_ended);
-            assert_eq!(asked.len(), 2);
-            let first = asked[0]["messages"].as_array().unwrap();
-            let second = asked[1]["messages"].as_array().unwrap();
-            assert_eq!(second[..first.len()], first[..]);
-            assert_eq!(second.len(), first.len() + 1);
-            let last = second.last().unwrap();
-            assert_eq!(last["role"], "assistant");
-            let thought = "Let me reconsider.\n\nI will decide now.";
-            let sent = match closed {
-                true => format!("{thought}\n</think>\n\n"),
-                false => thought.to_string(),
-            };
-            assert_eq!(last["reasoning_content"], sent.as_str(), "{model}");
-            assert_eq!(asked[1]["continue_final_message"], true);
-            assert_eq!(asked[1]["add_generation_prompt"], false);
-            assert_eq!(
-                asked[1]["chat_template_kwargs"],
-                asked[0]["chat_template_kwargs"]
-            );
-            assert!(
-                asked[1]["max_tokens"].as_u64() < asked[0]["max_tokens"].as_u64(),
-                "{asked:?}"
-            );
-        }
+        assert_eq!(completion.text, "Done.");
+        assert!(completion.reply.thought_ended);
+        assert_eq!(asked.len(), 2);
+        let first = asked[0]["messages"].as_array().unwrap();
+        let second = asked[1]["messages"].as_array().unwrap();
+        assert_eq!(second[..first.len()], first[..]);
+        assert_eq!(second.len(), first.len() + 1);
+        let last = second.last().unwrap();
+        assert_eq!(last["role"], "assistant");
+        let thought = "Let me reconsider.\n\nI will decide now.";
+        let sent = format!("{thought}\n</think>\n\n");
+        assert_eq!(last["reasoning_content"], sent.as_str());
+        assert_eq!(asked[1]["continue_final_message"], true);
+        assert_eq!(asked[1]["add_generation_prompt"], false);
+        assert_eq!(
+            asked[1]["chat_template_kwargs"],
+            asked[0]["chat_template_kwargs"]
+        );
+        assert!(
+            asked[1]["max_tokens"].as_u64() < asked[0]["max_tokens"].as_u64(),
+            "{asked:?}"
+        );
     }
 
     #[test]
@@ -1461,7 +1456,7 @@ mod tests {
         let (url, serving) = server(vec![events(&[json!({
             "tool_calls": [{ "index": 0, "function": { "name": "bash", "arguments": "{}" } }]
         })])]);
-        let model = Model::Qwen27b;
+        let model = Model::Qwen35b;
         let mut provider = Hosted::new(
             &endpoint::PARSING,
             String::new(),
