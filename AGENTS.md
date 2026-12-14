@@ -36,9 +36,11 @@ in one program. One package: `lib.rs` is the library, `cli/` and
 
 ## Layout
 
-- `cli/` - the `dwim` command: options, `config` (what is kept in
-  `config.json`), and `cmd/`, what it does, a module each: the shell,
-  `once`, `serve`, `bench`, `download`
+- `cli/` - the `dwim` command: options, and `cmd/`, what it does, a
+  module each: the shell, `once`, `serve`, `bench`, `download`
+- `ui/` - what the interfaces share: `config` (what is kept in
+  `config.json`), `session` (the settings a session runs with, and
+  opening it), `worker` (the thread that has the session)
 - `harness/` - the agent: system prompt (includes this file), tool loop,
   the plan of the work, compaction, thinking budget, transcript
 - `providers/` - where a session's model runs: `Provider` is a model

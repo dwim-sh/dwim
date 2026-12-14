@@ -1,5 +1,7 @@
 //! The slash commands: what the user can ask of the shell itself.
 
+use dwim::ui::worker::ServerAction;
+
 use crate::opts;
 
 /// A slash command, as the user types it after the slash.
@@ -60,16 +62,6 @@ impl Command {
             _ => Err(format!("Unknown command /{text} · /help lists them")),
         }
     }
-}
-
-/// What the `/server` command asks of the server.
-#[derive(Clone, Copy)]
-pub enum ServerAction {
-    /// Show the server: who it is and how many sessions it has.
-    Show,
-    Stop,
-    Start,
-    Restart,
 }
 
 /// The slash commands, each with the line `/help` says of it.
