@@ -1,4 +1,4 @@
-//! A session with the model, for the shell and for a one-off prompt alike:
+//! A session with the model, shared by the terminal and graphical interfaces:
 //! the settings it runs with, opening it on the server that has the model,
 //! and the harness around it.
 
@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dwim::{
+use crate::{
     harness::{self, Harness, Steering, Transcript},
     inference::{self, Loaded, Progress},
     model::{Device, Effort, Model, Tally},
@@ -22,11 +22,10 @@ use dwim::{
     },
     sys::memory,
     tools::Toolset,
+    ui::config::Config,
 };
 
-use crate::config::Config;
-
-pub use dwim::server::protocol::Status;
+pub use crate::server::protocol::Status;
 
 /// How the model runs, as the command line sets it.
 #[derive(Clone)]
@@ -384,7 +383,8 @@ fn follow(
              under \"endpoint\" in {}",
             served.base,
             settings.model,
-            crate::config::path().map_or("config.json".into(), |path| path.display().to_string())
+            crate::ui::config::path()
+                .map_or("config.json".into(), |path| path.display().to_string())
         );
     };
     let room = served.context.map_or(String::new(), |tokens| {
@@ -576,7 +576,7 @@ pub fn accounting(stats: &harness::Stats, loading: Duration, total: Duration) ->
 mod tests {
     use std::ops::ControlFlow;
 
-    use dwim::harness::Event;
+    use crate::harness::Event;
 
     use super::*;
 
@@ -604,7 +604,7 @@ mod tests {
         assert_eq!(settings.model, Model::Qwen27b);
         assert_eq!(settings.effort, Model::Qwen27b.default_effort());
         assert_eq!(hosted.model(), "Qwen/Qwen3.8-27B");
-        assert_eq!(dwim::providers::Provider::capacity(&hosted), 32_768);
+        assert_eq!(crate::providers::Provider::capacity(&hosted), 32_768);
     }
 
     #[test]

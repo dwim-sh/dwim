@@ -1,12 +1,12 @@
 mod cmd;
-mod config;
 mod opts;
-mod session;
 mod stderr;
 mod tui;
 mod units;
 
 use std::error::Error;
+
+use dwim::ui::{config, session};
 
 use crate::{
     cmd::{bench, download, once, serve, shell},
