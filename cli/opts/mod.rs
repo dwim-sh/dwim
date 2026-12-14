@@ -16,10 +16,11 @@ use crate::{config::Config, session::Settings};
 #[derive(FromArgs)]
 pub struct Opts {
     /// model to run: inkling2-mini (default), qwen4-35b-a3b or
-    /// qwen3.8-27b, on this machine, at OpenRouter or at Vercel, or the
-    /// larger of each family, inkling2-small, qwen4-max or
-    /// qwen3.8-2.4t-a95b, at OpenRouter or Vercel (default at your own
-    /// server: the one it serves)
+    /// qwen3.8-27b, on this machine, at OpenRouter, at Vercel or at
+    /// Cerebras (qwen3.8-27b and inkling2-small only), or the larger
+    /// of each family, inkling2-small, qwen4-max or qwen3.8-2.4t-a95b,
+    /// at OpenRouter or Vercel (default at your own server: the one it
+    /// serves)
     #[argh(option)]
     pub model: Option<Model>,
 
