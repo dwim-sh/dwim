@@ -1,12 +1,12 @@
 //! What the shell says, as lines and words: each of these takes values and
 //! returns text, and draws nothing itself.
 
-use std::{fmt::Write, path::Path, time::Duration};
+use std::{fmt::Write, time::Duration};
 
 use dwim::{
     model::{Device, Model, OnDisk, Size},
     providers::{Kind, hosted::Host},
-    sys,
+    ui::tilde,
 };
 use ratatui::style::Stylize;
 
@@ -284,13 +284,4 @@ pub fn aside_line((i, text): (usize, &str)) -> Line {
 /// too early to tell.
 pub fn rate(done: f64, elapsed: Duration) -> Option<f64> {
     (elapsed >= Duration::from_secs(1) && done > 0.0).then(|| done / elapsed.as_secs_f64())
-}
-
-/// A path, with the home directory as `~`.
-pub fn tilde(path: &Path) -> String {
-    match sys::dirs::home().and_then(|home| path.strip_prefix(home).ok()) {
-        Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
-        Some(rest) => format!("~/{}", rest.display()),
-        None => path.display().to_string(),
-    }
 }

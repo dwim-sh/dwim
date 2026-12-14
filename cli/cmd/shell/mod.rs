@@ -7,7 +7,6 @@ mod picker;
 mod providers;
 mod slash;
 mod view;
-mod worker;
 
 use std::{
     env,
@@ -35,6 +34,10 @@ use dwim::{
     },
     sys::browser,
     tools::plan::Plan,
+    ui::{
+        tilde,
+        worker::{Reply, Request, Worker},
+    },
 };
 use ratatui::{layout::Rect, style::Stylize};
 
@@ -48,7 +51,6 @@ use crate::{
 use picker::{Logins, Picker, Providers};
 use slash::Command;
 use view::Segment;
-use worker::{Reply, Request, Worker};
 
 /// How often the screen is redrawn while the model is busy, to animate the
 /// spinner.
@@ -136,7 +138,7 @@ pub fn run(
     let ready = app.ready;
     app.into_worker().finish(ready);
     if let Some(path) = transcript {
-        println!("Transcript in {}", view::tilde(&path));
+        println!("Transcript in {}", tilde(&path));
     }
     result
 }
@@ -975,15 +977,11 @@ impl App {
             .and_then(|config| config.endpoint())
             .map(|address| address.url)
             .unwrap_or_default();
-        let kept = config::path().map_or(String::new(), |path| {
-            format!(" · kept in {}", view::tilde(&path))
-        });
+        let kept =
+            config::path().map_or(String::new(), |path| format!(" · kept in {}", tilde(&path)));
         self.say(&view::notice(format!("Your server is at {url}{kept}")));
         if let Some(path) = key {
-            self.say(&view::notice(format!(
-                "Key to it kept in {}",
-                view::tilde(path)
-            )));
+            self.say(&view::notice(format!("Key to it kept in {}", tilde(path))));
         }
         self.go_on_at(host);
     }
@@ -996,7 +994,7 @@ impl App {
         let name = host.name;
         self.say(&view::notice(format!(
             "Signed in to {name} · key kept in {}",
-            view::tilde(path)
+            tilde(path)
         )));
         if hosted::key::environment(host).is_some() {
             self.say(&view::notice(format!(
@@ -1594,7 +1592,7 @@ impl App {
                 )
             }
             Command::Transcript => view::notice(match &self.transcript {
-                Some(path) => format!("Transcript in {}", view::tilde(path)),
+                Some(path) => format!("Transcript in {}", tilde(path)),
                 None => "No transcript is kept".to_string(),
             }),
             Command::Help => view::help(columns),
@@ -1819,7 +1817,7 @@ impl App {
         let left = if self.screen.scrolling() {
             "Scrolled up · Ctrl+End: bottom".to_string()
         } else {
-            view::tilde(&self.cwd)
+            tilde(&self.cwd)
         };
         let loading = match self.doing() {
             Some((frame, verb, details)) if !self.ready => {
