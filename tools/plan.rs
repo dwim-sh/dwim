@@ -10,7 +10,7 @@
 //! see them, so that the user reads what a finished step rests on and not
 //! only that the model called it finished.
 //!
-//! The user's interface shows the plan as it stands while the model works.
+//! The user can inspect the steps while the model works.
 //! A choice the request leaves open is made and said in the plan, for the
 //! user to overrule, not asked.
 
@@ -30,7 +30,7 @@ pub const TOOL: Tool = Tool {
 
 fn signature() -> Signature {
     Signature {
-        description: "Lay out the plan of the work, which the user watches while you work: the steps you will take, in order. The first is under way at once; call done as each is finished, and you are told the next. Call plan again to change the steps that are not done yet, which the steps given replace, or to confirm them after a message from the user; the ones done are kept, and so is where a step given again was.".to_string(),
+        description: "Lay out the plan of the work: the steps you will take, in order. The first is under way at once; call done as each is finished, and you are told the next. Call plan again to change the steps that are not done yet, which the steps given replace, or to confirm them after a message from the user; the ones done are kept, and so is where a step given again was. The user can inspect the steps on demand; do not repeat the checklist in your replies. Say blockers and questions in your reply.".to_string(),
         parameters: vec![
             Parameter::string(
                 "steps",
@@ -50,11 +50,14 @@ fn signature() -> Signature {
 pub struct Plan {
     assumes: Vec<String>,
     steps: Vec<Step>,
+    next_id: usize,
 }
 
 /// A step of the plan, and what is known of it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Step {
+    /// Identifies the step across updates, independently of its position.
+    pub id: usize,
     /// What the step is, as the model put it.
     pub text: String,
     pub done: bool,
@@ -106,7 +109,8 @@ impl Plan {
 
     /// Forgets the plan.
     pub fn clear(&mut self) {
-        *self = Self::default();
+        self.assumes.clear();
+        self.steps.clear();
     }
 
     /// Lays out `steps` as the ones yet to do, in place of those that were,
@@ -129,10 +133,15 @@ impl Plan {
             }
             let step = match before.iter().position(|step| step.text == text) {
                 Some(i) => before.remove(i),
-                None => Step {
-                    text,
-                    ..Step::default()
-                },
+                None => {
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    Step {
+                        id,
+                        text,
+                        ..Step::default()
+                    }
+                }
             };
             kept.push(step);
         }
@@ -247,7 +256,10 @@ fn run(plan: &mut Plan, arguments: &Value) -> Result<String, String> {
             .collect()
     });
     plan.lay(steps, assumes);
-    Ok(format!("[the user sees the plan]\n{}", plan.next()))
+    Ok(format!(
+        "[steps saved; the user can inspect them]\n{}",
+        plan.next()
+    ))
 }
 
 /// The list the argument `key` gives, if there is one: the lines of a
@@ -302,6 +314,27 @@ mod tests {
             .iter()
             .map(|step| (step.text.as_str(), step.done))
             .collect()
+    }
+
+    #[test]
+    fn revisions_keep_call_ownership_and_new_steps_get_new_identities() {
+        let mut plan = Plan::default();
+        plan.lay(vec!["read".into(), "edit".into(), "test".into()], None);
+        let read = plan.steps()[0].id;
+        let edit = plan.steps()[1].id;
+        let test = plan.steps()[2].id;
+        plan.finish("found it");
+        plan.lay(vec!["test".into(), "edit".into()], None);
+        assert_eq!(
+            plan.steps().iter().map(|step| step.id).collect::<Vec<_>>(),
+            vec![read, test, edit]
+        );
+        plan.lay(vec!["edit".into()], None);
+        plan.lay(vec!["test".into(), "edit".into()], None);
+        assert_ne!(plan.steps()[1].id, test);
+        plan.clear();
+        plan.lay(vec!["read".into()], None);
+        assert_ne!(plan.steps()[0].id, read);
     }
 
     #[test]

@@ -9,6 +9,8 @@ pub enum Command {
     Login,
     Stats,
     Transcript,
+    Details,
+    Verbose,
     Compact,
     /// Ask what the thinking budget is, or set it.
     ThinkingBudget,
@@ -35,6 +37,8 @@ impl Command {
             ("login", None) => Ok(Command::Login),
             ("stats", None) => Ok(Command::Stats),
             ("transcript", None) => Ok(Command::Transcript),
+            ("steps" | "details", None) => Ok(Command::Details),
+            ("verbose", None) => Ok(Command::Verbose),
             ("compact", None) => Ok(Command::Compact),
             ("help", None) => Ok(Command::Help),
             ("thinking-budget", None) => Ok(Command::ThinkingBudget),
@@ -69,12 +73,14 @@ pub enum ServerAction {
 }
 
 /// The slash commands, each with the line `/help` says of it.
-pub const COMMANDS: [(&str, &str); 10] = [
+pub const COMMANDS: [(&str, &str); 12] = [
     ("/model", "pick the model, and where it runs"),
     ("/provider", "enable or disable the providers of the model"),
     ("/login", "sign in to a provider, or sign out of it"),
     ("/stats", "where this session's time has gone"),
     ("/transcript", "where this session's transcript is"),
+    ("/details", "expand the work, its steps and commands"),
+    ("/verbose", "show or hide thinking and expand new calls"),
     ("/compact", "compact the conversation now"),
     (
         "/thinking-budget N",

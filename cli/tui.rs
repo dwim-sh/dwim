@@ -31,7 +31,7 @@ use crossterm::{
 };
 use dwim::sys;
 use ratatui::{
-    Terminal,
+    Frame, Terminal,
     backend::{Backend, CrosstermBackend},
     layout::{Position, Rect},
     style::{Style, Stylize},
@@ -70,40 +70,6 @@ pub fn truncate(line: &Line, columns: usize) -> Line {
     truncated
 }
 
-/// `text` cut down to at most `columns` wide, with an ellipsis for what
-/// is cut.
-pub fn fit(text: &str, columns: usize) -> String {
-    if text.width() <= columns {
-        return text.to_string();
-    }
-    let mut left = columns.saturating_sub(1);
-    let mut fitted = String::new();
-    for c in text.chars() {
-        let width = c.width().unwrap_or(0);
-        if width > left {
-            break;
-        }
-        fitted.push(c);
-        left -= width;
-    }
-    fitted.truncate(fitted.trim_end().len());
-    fitted.push('…');
-    fitted
-}
-
-/// A row of a box `columns` wide: `content` between its sides, padded or
-/// cut to fit.
-pub fn boxed(content: Line, columns: usize) -> Line {
-    let inner = columns.saturating_sub(4);
-    let content = truncate(&content, inner);
-    let pad = inner - width(&content);
-    let mut line = vec![span("│ ").dark_gray()];
-    line.extend(content);
-    line.push(span(" ".repeat(pad)));
-    line.push(span(" │").dark_gray());
-    line
-}
-
 /// A styled piece of text.
 pub fn span(text: impl Into<String>) -> Span<'static> {
     Span::raw(text.into())
@@ -114,6 +80,7 @@ pub struct Screen {
     renderer: Renderer<CrosstermBackend<Output>>,
     output: File,
     bytes: Rc<RefCell<Vec<u8>>>,
+    dragged: bool,
     _modes: Modes,
 }
 
@@ -122,36 +89,73 @@ impl Screen {
         let mut output = sys::terminal::unbuffered(&io::stdout())?;
         let modes = Modes::new(&mut output)?;
         let bytes = Rc::new(RefCell::new(Vec::new()));
-        let renderer = Renderer::new(CrosstermBackend::new(Output(bytes.clone())))?;
+        let mut renderer = Renderer::new(CrosstermBackend::new(Output(bytes.clone())))?;
+        renderer.inset = 2;
         Ok(Self {
             renderer,
             output,
             bytes,
+            dragged: false,
             _modes: modes,
         })
     }
 
-    /// Terminal size, in columns and rows.
+    /// Available content size, inside the terminal's side margins.
     pub fn size(&self) -> (usize, usize) {
         let (columns, rows) = terminal::size().unwrap_or((80, 24));
-        (columns.max(1) as usize, rows.max(1) as usize)
+        let area = content_area(
+            Rect::new(0, 0, columns.max(1), rows.max(1)),
+            self.renderer.inset,
+        );
+        (area.width as usize, area.height as usize)
     }
 
-    /// Scrolls the conversation by rows, with negative values moving up.
+    /// The terminal column where content starts.
+    pub fn left(&self) -> usize {
+        let (columns, rows) = terminal::size().unwrap_or((80, 24));
+        content_area(
+            Rect::new(0, 0, columns.max(1), rows.max(1)),
+            self.renderer.inset,
+        )
+        .x as usize
+    }
+
+    /// Scrolls the area being inspected, or the conversation.
     pub fn scroll(&mut self, rows: isize) {
-        self.renderer.history.scroll(rows);
+        self.renderer.focused().scroll(rows);
+    }
+
+    pub fn scroll_at(&mut self, row: usize, rows: isize) {
+        let area = self.renderer.work_area;
+        if row >= area.y as usize && row < area.bottom() as usize {
+            self.renderer.work_focused = true;
+            if let Some(work) = &mut self.renderer.work {
+                work.scroll(rows);
+            }
+        } else {
+            self.renderer.work_focused = false;
+            self.renderer.history.scroll(rows);
+        }
     }
 
     pub fn page(&mut self, down: bool) {
-        let rows = self.renderer.history.height.saturating_sub(1).max(1) as isize;
+        let rows = self.renderer.focused().height.saturating_sub(1).max(1) as isize;
         self.scroll(if down { rows } else { -rows });
     }
 
     pub fn oldest(&mut self) {
-        self.renderer.history.top = Some(0);
+        let history = self.renderer.focused();
+        history.manual = true;
+        history.top = Some(0);
     }
 
     pub fn follow(&mut self) {
+        let history = self.renderer.focused();
+        history.manual = true;
+        history.top = None;
+    }
+
+    pub fn follow_conversation(&mut self) {
         self.renderer.history.top = None;
     }
 
@@ -160,177 +164,155 @@ impl Screen {
         history.top.is_some() && history.visible_top < history.total.saturating_sub(history.height)
     }
 
-    /// Adds a tool after the pending conversation lines.
-    pub fn tool(&mut self, lines: &[Line], title: Line, expanded: bool) -> usize {
+    /// Reserves one place in the conversation for a task's retained work.
+    pub fn block(&mut self, lines: &[Line]) -> usize {
         let columns = self.size().0;
         let history = &mut self.renderer.history;
         history.append(lines, columns);
         let id = history.lines.len();
-        history.append(&[title], columns);
-        history.tools.insert(
-            id,
-            Fold {
-                expanded,
-                running: true,
-                ..Fold::default()
-            },
-        );
-        history.invalidate(id);
+        history.append(&[Line::new()], columns);
+        history.replace(id, &[]);
         id
     }
 
-    /// Finishes a tool and makes its retained output available to unfold.
-    pub fn finish_tool(&mut self, id: usize, title: Line, preview: Vec<Line>, output: Vec<Line>) {
-        self.update_tool(id, title, preview, output);
-        if let Some(tool) = self.renderer.history.tools.get_mut(&id) {
-            tool.running = false;
-        }
+    pub fn update_block(&mut self, id: usize, rows: &[Row]) {
+        let columns = self.size().0;
+        self.renderer.history.replace(id, rows);
+        self.renderer.history.append(&[], columns);
     }
 
-    /// Replaces a tool's summary, short preview, and retained output.
-    pub fn update_tool(&mut self, id: usize, title: Line, preview: Vec<Line>, output: Vec<Line>) {
-        let history = &mut self.renderer.history;
-        if let Some(tool) = history.tools.get_mut(&id) {
-            history.lines[id] = title;
-            tool.preview = preview;
-            tool.output = output;
-            history.invalidate(id);
+    /// Shows the current work above the input. Its rows retain their
+    /// identities when a plan arrives, a call ends, or details expand.
+    pub fn work(&mut self, rows: Option<&[Row]>, expanded: bool, current: Option<usize>) {
+        let columns = self.size().0;
+        match rows {
+            Some(rows) => self.renderer.set_work(rows, columns, expanded),
+            None => {
+                self.renderer.work = None;
+                self.renderer.work_focused = false;
+            }
         }
+        self.renderer.work_current = current;
     }
 
-    /// Starts selecting conversation text at a terminal row and column.
+    /// The disclosure at a terminal row, in either area.
+    pub fn hit(&self, row: usize) -> Option<usize> {
+        for history in self.renderer.work.iter().chain([&self.renderer.history]) {
+            if let Some(at) = history.row_at(row) {
+                return history.action_at(at);
+            }
+        }
+        None
+    }
+
+    /// Starts selecting text in the conversation or work under the mouse.
     pub fn press(&mut self, row: usize, column: usize) {
-        let history = &mut self.renderer.history;
-        history.selection = (row < history.height).then(|| {
-            let at = (history.visible_top + row, column);
-            Selection {
-                anchor: at,
-                head: at,
-            }
-        });
+        self.clear_selection();
+        self.dragged = false;
+        for history in self
+            .renderer
+            .work
+            .iter_mut()
+            .chain([&mut self.renderer.history])
+        {
+            history.press(row, column);
+        }
     }
 
-    /// Extends the selection to a terminal row and column, scrolling when
-    /// the mouse is dragged to the top row or below the conversation.
+    /// Extends a selection, scrolling its area at the top or bottom edge.
     pub fn drag(&mut self, row: usize, column: usize) {
-        let history = &mut self.renderer.history;
-        if history.selection.is_none() || history.height == 0 {
-            return;
-        }
-        if row == 0 {
-            history.scroll(-1);
-        } else if row >= history.height {
-            history.scroll(1);
-        }
-        let bottom = history.total.saturating_sub(history.height);
-        let top = history.top.unwrap_or(bottom).min(bottom);
-        let at = (top + row.min(history.height - 1), column);
-        if let Some(selection) = &mut history.selection {
-            selection.head = at;
+        self.dragged = true;
+        for history in self
+            .renderer
+            .work
+            .iter_mut()
+            .chain([&mut self.renderer.history])
+        {
+            history.drag(row, column);
         }
     }
 
-    /// Ends a press: one that did not move clicks the row it is on, and a
-    /// drag copies the text it selected to the clipboard, and keeps it
-    /// highlighted until the next key or click.
-    pub fn release(&mut self, row: usize) {
-        let history = &mut self.renderer.history;
-        match history.selection.take() {
-            Some(selection) if selection.anchor != selection.head => {
-                let text = history.selected_text(&selection);
+    /// Copies a drag, or returns true for a click that can toggle a row.
+    pub fn release(&mut self) -> bool {
+        let mut text = None;
+        for history in self
+            .renderer
+            .work
+            .iter_mut()
+            .chain([&mut self.renderer.history])
+        {
+            if let Some(selection) = history.selection.take()
+                && selection.anchor != selection.head
+            {
+                text = Some(history.selected_text(&selection));
                 history.selection = Some(selection);
-                if !text.is_empty() {
-                    self.copy(&text);
-                }
             }
-            _ => self.click_tool(row),
+        }
+        if let Some(text) = text {
+            if !text.is_empty() {
+                self.copy(&text);
+            }
+            false
+        } else {
+            !self.dragged
         }
     }
 
-    /// Whether text selected with the mouse is highlighted.
     pub fn has_selection(&self) -> bool {
         self.renderer.history.selection.is_some()
+            || self
+                .renderer
+                .work
+                .as_ref()
+                .is_some_and(|work| work.selection.is_some())
     }
 
     pub fn clear_selection(&mut self) {
         self.renderer.history.selection = None;
-    }
-
-    /// Puts `text` on the clipboard: through the terminal, with OSC 52,
-    /// which also reaches a local clipboard over SSH, and through the
-    /// system's clipboard command, for terminals without OSC 52.
-    fn copy(&mut self, text: &str) {
-        let osc = format!("\x1b]52;c;{}\x07", STANDARD.encode(text));
-        let _ = self.output.write_all(osc.as_bytes());
-        let _ = sys::clipboard::copy(text);
-    }
-
-    /// Expands or folds the tool heading at a terminal row.
-    pub fn click_tool(&mut self, row: usize) {
-        let history = &mut self.renderer.history;
-        history.selected = None;
-        if row < history.height {
-            let at = history.visible_top + row;
-            if let Ok(id) = history.starts.binary_search(&at)
-                && history.tools.contains_key(&id)
-            {
-                history.toggle(id);
-            }
+        if let Some(work) = &mut self.renderer.work {
+            work.selection = None;
         }
     }
 
-    pub fn tools_focused(&self) -> bool {
-        self.renderer.history.selected.is_some()
+    pub fn selected(&self) -> Option<usize> {
+        self.renderer
+            .work
+            .as_ref()
+            .and_then(|work| work.selected)
+            .or(self.renderer.history.selected)
     }
 
-    pub fn leave_tools(&mut self) {
+    pub fn leave_selection(&mut self) {
         self.renderer.history.selected = None;
-    }
-
-    /// Focuses the last visible tool, or the latest tool if none is in view.
-    pub fn focus_tools(&mut self) {
-        let history = &mut self.renderer.history;
-        let id = history
-            .tools
-            .keys()
-            .rev()
-            .copied()
-            .find(|&id| {
-                let row = history.starts[id];
-                (history.visible_top..history.visible_top + history.height).contains(&row)
-            })
-            .or_else(|| history.tools.keys().next_back().copied());
-        if let Some(id) = id {
-            history.select(id);
+        if let Some(work) = &mut self.renderer.work {
+            work.selected = None;
         }
     }
 
-    pub fn step_tool(&mut self, down: bool) {
-        let history = &mut self.renderer.history;
-        if let Some(selected) = history.selected {
-            let next = if down {
-                history
-                    .tools
-                    .range(selected + 1..)
-                    .next()
-                    .map(|(&id, _)| id)
-            } else {
-                history
-                    .tools
-                    .range(..selected)
-                    .next_back()
-                    .map(|(&id, _)| id)
-            };
-            if let Some(id) = next {
+    pub fn focus(&mut self, id: usize) {
+        self.leave_selection();
+        if let Some(work) = &mut self.renderer.work
+            && work.actions.contains(&Some(id))
+        {
+            work.select(id);
+            self.renderer.work_focused = true;
+        } else {
+            self.renderer.history.select(id);
+            self.renderer.work_focused = false;
+        }
+    }
+
+    pub fn step_selection(&mut self, down: bool) {
+        let history = self.renderer.focused();
+        let Some(selected) = history.selected else {
+            return;
+        };
+        let ids: Vec<_> = history.actions.iter().flatten().copied().collect();
+        if let Some(at) = ids.iter().position(|&id| id == selected) {
+            let next = if down { at + 1 } else { at.saturating_sub(1) };
+            if let Some(&id) = ids.get(next) {
                 history.select(id);
             }
-        }
-    }
-
-    pub fn toggle_tool(&mut self) {
-        let history = &mut self.renderer.history;
-        if let Some(id) = history.selected {
-            history.toggle(id);
         }
     }
 
@@ -354,11 +336,36 @@ impl Screen {
         bytes.clear();
         drawn.and(ended).and(flushed)
     }
+
+    /// Copies through OSC 52 for remote terminals and the system clipboard
+    /// command for terminals that do not support it.
+    fn copy(&mut self, text: &str) {
+        let osc = format!("\x1b]52;c;{}\x07", STANDARD.encode(text));
+        let _ = self.output.write_all(osc.as_bytes());
+        let _ = sys::clipboard::copy(text);
+    }
+}
+
+/// One logical row in a task. Keys are stable across folding and updates;
+/// a heading's action identifies the disclosure to open on click or Enter.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub key: (usize, usize),
+    pub text: Line,
+    pub right: Line,
+    pub action: Option<usize>,
+    pub clipped: bool,
 }
 
 struct Renderer<B: Backend> {
     terminal: Terminal<B>,
     history: History,
+    work: Option<History>,
+    work_area: Rect,
+    work_focused: bool,
+    work_expanded: bool,
+    work_current: Option<usize>,
+    inset: u16,
 }
 
 impl<B: Backend> Renderer<B> {
@@ -366,7 +373,51 @@ impl<B: Backend> Renderer<B> {
         Ok(Self {
             terminal: Terminal::new(backend)?,
             history: History::default(),
+            work: None,
+            work_area: Rect::default(),
+            work_focused: false,
+            work_expanded: false,
+            work_current: None,
+            inset: 0,
         })
+    }
+
+    fn focused(&mut self) -> &mut History {
+        if self.work_focused {
+            self.work.as_mut().unwrap_or(&mut self.history)
+        } else {
+            &mut self.history
+        }
+    }
+
+    fn set_work(&mut self, rows: &[Row], columns: usize, expanded: bool) {
+        let changed = self.work.as_ref().is_none_or(|work| {
+            work.blocks
+                .get(&0)
+                .and_then(|rows| rows.first())
+                .map(|row| row.key)
+                != rows.first().map(|row| row.key)
+        });
+        let work = self.work.get_or_insert_with(|| {
+            let mut history = History {
+                top: Some(0),
+                ..History::default()
+            };
+            history.append(&[Line::new()], columns);
+            history
+        });
+        work.pinned = rows.first().is_some_and(|row| row.action.is_some());
+        work.replace(0, rows);
+        work.append(&[], columns);
+        let toggled = self.work_expanded != expanded;
+        if changed || toggled && (!expanded || !work.manual) {
+            work.top = Some(0);
+            work.manual = false;
+        }
+        if changed || toggled {
+            self.work_focused = expanded;
+        }
+        self.work_expanded = expanded;
     }
 
     fn draw(
@@ -377,8 +428,12 @@ impl<B: Backend> Renderer<B> {
         cursor: (usize, usize),
     ) -> Result<(), B::Error> {
         let history = &mut self.history;
+        let work = &mut self.work;
+        let work_area = &mut self.work_area;
+        let work_current = self.work_current;
+        let inset = self.inset;
         self.terminal.draw(|frame| {
-            let area = frame.area();
+            let area = content_area(frame.area(), inset);
             let columns = area.width.max(1) as usize;
             history.append(lines, columns);
             history.streaming = streaming
@@ -386,51 +441,55 @@ impl<B: Backend> Renderer<B> {
                 .flat_map(|line| wrap_line(line, columns))
                 .collect();
             let height = live.len().min(area.height as usize);
-            history.height = area.height as usize - height;
-            history.total = history.rows.len() + history.streaming.len();
-            let bottom = history.total.saturating_sub(history.height);
-            let top = history.top.unwrap_or(bottom).min(bottom);
-            history.visible_top = top;
-            if history.top.is_some() {
-                history.top = Some(top);
-            }
-            for (row, line) in history
-                .rows
-                .iter()
-                .chain(&history.streaming)
-                .skip(top)
-                .take(history.height)
-                .enumerate()
-            {
-                let selected = history
-                    .selected
-                    .is_some_and(|id| history.starts[id] == top + row);
-                let line = TextLine::from(line.line.clone());
+            let available = area.height as usize - height;
+            let panel_height = work.as_mut().map_or(0, |panel| {
+                panel.append(&[], columns);
+                panel.rows.len().min(available.saturating_sub(1) / 2)
+            });
+            let gap = usize::from(panel_height > 0);
+            let conversation_height = available - panel_height - gap;
+            history.render(
+                frame,
+                Rect::new(area.x, area.y, area.width, conversation_height as u16),
+            );
+            if panel_height > 0 {
                 frame.render_widget(
-                    if selected { line.reversed() } else { line },
-                    Rect::new(area.x, area.y + row as u16, area.width, 1),
+                    TextLine::from(span("─".repeat(columns)).dark_gray()),
+                    Rect::new(area.x, area.y + conversation_height as u16, area.width, 1),
                 );
-                if let Some(selection) = &history.selection
-                    && let Some(columns) = selection.columns(top + row)
+            }
+            let resized = work_area.width != area.width || work_area.height != panel_height as u16;
+            *work_area = Rect::new(
+                area.x,
+                area.y + (conversation_height + gap) as u16,
+                area.width,
+                panel_height as u16,
+            );
+            if let Some(panel) = work {
+                panel.height = panel_height.saturating_sub(usize::from(panel.pinned));
+                if resized && let Some(id) = panel.selected {
+                    panel.reveal(id);
+                } else if !panel.manual
+                    && let Some(id) = work_current
                 {
-                    let start = columns.start.min(area.width as usize) as u16;
-                    let end = columns.end.min(area.width as usize) as u16;
-                    frame.buffer_mut().set_style(
-                        Rect::new(area.x + start, area.y + row as u16, end - start, 1),
-                        Style::new().reversed(),
-                    );
+                    panel.reveal_activity(id);
                 }
+                panel.render(frame, *work_area);
             }
             // A picker or pasted draft can be taller than the terminal.
             let cut = live.len().saturating_sub(height).min(cursor.0);
-            let y = area.y + history.height as u16;
+            let y = area.y + available as u16;
             for (row, line) in live.iter().skip(cut).take(height).enumerate() {
                 frame.render_widget(
                     TextLine::from(line.clone()),
                     Rect::new(area.x, y + row as u16, area.width, 1),
                 );
             }
-            if height > 0 && area.width > 0 && history.selected.is_none() {
+            if height > 0
+                && area.width > 0
+                && history.selected.is_none()
+                && work.as_ref().is_none_or(|work| work.selected.is_none())
+            {
                 frame.set_cursor_position(Position::new(
                     area.x + cursor.1.min(columns - 1) as u16,
                     y + cursor.0.saturating_sub(cut).min(height - 1) as u16,
@@ -441,107 +500,165 @@ impl<B: Backend> Renderer<B> {
     }
 }
 
-/// Finished output and its wrapped rows. Appending does not rewrap older
-/// output, and scrolling back keeps the same position as new output arrives.
+fn content_area(area: Rect, inset: u16) -> Rect {
+    let inset = inset.min(area.width.saturating_sub(1) / 2);
+    Rect::new(area.x + inset, area.y, area.width - 2 * inset, area.height)
+}
+
+/// Finished conversation text, with mutable task records in reserved slots.
 #[derive(Default)]
 struct History {
     lines: Vec<Line>,
-    rows: Vec<Row>,
-    /// The streaming reply's rows, after the finished ones.
-    streaming: Vec<Row>,
+    rows: Vec<TextRow>,
+    streaming: Vec<TextRow>,
     starts: Vec<usize>,
+    anchors: Vec<Anchor>,
+    actions: Vec<Option<usize>>,
     columns: usize,
-    /// The first visible row, or None to follow the latest output.
     top: Option<usize>,
     height: usize,
     total: usize,
-    tools: BTreeMap<usize, Fold>,
+    blocks: BTreeMap<usize, Vec<Row>>,
     dirty: Option<usize>,
     selected: Option<usize>,
-    /// Text selected with the mouse, if any.
     selection: Option<Selection>,
+    area: Rect,
     visible_top: usize,
+    pinned: bool,
+    context: Option<usize>,
+    manual: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Anchor {
+    entry: usize,
+    key: (usize, usize),
+    column: usize,
 }
 
 impl History {
-    fn invalidate(&mut self, id: usize) {
-        self.dirty = Some(self.dirty.map_or(id, |before| before.min(id)));
+    fn render(&mut self, frame: &mut Frame, area: Rect) {
+        self.area = area;
+        self.total = self.rows.len() + self.streaming.len();
+        let root = usize::from(self.pinned && area.height > 0 && !self.rows.is_empty());
+        let requested = self.top.unwrap_or_else(|| {
+            self.total
+                .saturating_sub((area.height as usize).saturating_sub(root))
+        });
+        self.context = if root > 0 && area.height >= 3 {
+            self.anchors.get(requested).and_then(|anchor| {
+                (anchor.key.1 > 0)
+                    .then(|| {
+                        self.actions
+                            .iter()
+                            .take(requested)
+                            .rposition(|&action| action == Some(anchor.key.0))
+                    })
+                    .flatten()
+                    .filter(|&row| row > 0)
+            })
+        } else {
+            None
+        };
+        let pinned = root + usize::from(self.context.is_some());
+        self.height = (area.height as usize).saturating_sub(pinned);
+        let bottom = self.total.saturating_sub(self.height).max(pinned);
+        let top = self.top.unwrap_or(bottom).clamp(root, bottom);
+        self.visible_top = top;
+        if self.top.is_some() {
+            self.top = Some(top);
+        }
+        for (y, row) in (root > 0)
+            .then_some(0)
+            .into_iter()
+            .chain(self.context)
+            .enumerate()
+        {
+            self.draw_row(frame, row, y);
+        }
+        for (y, row) in (top..self.total).take(self.height).enumerate() {
+            self.draw_row(frame, row, y + pinned);
+        }
     }
 
-    fn toggle(&mut self, id: usize) {
-        let tool = self.tools.get_mut(&id).expect("a tool heading");
-        if tool.running {
+    fn draw_row(&self, frame: &mut Frame, at: usize, y: usize) {
+        let row = self
+            .rows
+            .get(at)
+            .or_else(|| self.streaming.get(at - self.rows.len()));
+        let Some(row) = row else { return };
+        let area = self.area;
+        let selected = self.selected.is_some() && self.action_at(at) == self.selected;
+        let line = TextLine::from(row.line.clone());
+        frame.render_widget(
+            if selected { line.reversed() } else { line },
+            Rect::new(area.x, area.y + y as u16, area.width, 1),
+        );
+        if let Some(selection) = &self.selection
+            && let Some(columns) = selection.columns(at)
+        {
+            let start = columns.start.min(area.width as usize) as u16;
+            let end = columns.end.min(area.width as usize) as u16;
+            frame.buffer_mut().set_style(
+                Rect::new(area.x + start, area.y + y as u16, end - start, 1),
+                Style::new().reversed(),
+            );
+        }
+    }
+
+    fn row_at(&self, row: usize) -> Option<usize> {
+        if row < self.area.y as usize || row >= self.area.bottom() as usize {
+            return None;
+        }
+        let relative = row - self.area.y as usize;
+        Some(if self.pinned && relative == 0 {
+            0
+        } else if relative == 1
+            && let Some(context) = self.context
+        {
+            context
+        } else {
+            self.visible_top + relative
+                - usize::from(self.pinned)
+                - usize::from(self.context.is_some())
+        })
+    }
+
+    fn press(&mut self, row: usize, column: usize) {
+        if let Some(at) = self.row_at(row) {
+            let at = (at, column.saturating_sub(self.area.x as usize));
+            self.selection = Some(Selection {
+                anchor: at,
+                head: at,
+            });
+        }
+    }
+
+    fn drag(&mut self, row: usize, column: usize) {
+        if self.selection.is_none() || self.area.height == 0 {
             return;
         }
-        tool.expanded = !tool.expanded;
-        // Opening older output should not jump to the end of that output.
-        self.top = Some(self.visible_top);
-        self.invalidate(id);
-    }
-
-    fn select(&mut self, id: usize) {
-        self.selected = Some(id);
-        let row = self.starts[id];
-        let top = self.visible_top;
-        self.top = Some(if row < top || row >= top + self.height {
-            row
-        } else {
-            top
-        });
-    }
-
-    fn scroll(&mut self, rows: isize) {
-        let bottom = self.total.saturating_sub(self.height);
-        let top = self
-            .top
-            .unwrap_or(bottom)
-            .saturating_add_signed(rows)
-            .min(bottom);
-        self.top = (top < bottom).then_some(top);
-    }
-
-    fn append(&mut self, lines: &[Line], columns: usize) {
-        if columns != self.columns {
-            self.dirty = Some(0);
+        self.manual = true;
+        if row <= self.area.y as usize {
+            self.scroll(-1);
+        } else if row >= self.area.bottom() as usize {
+            self.scroll(1);
         }
-        if let Some(first) = self.dirty.take() {
-            // The selection's rows move when older output is laid out again.
-            self.selection = None;
-            // Keep the same entry in view when tools fold or expand above
-            // it, and the same part of a line when the terminal resizes.
-            let anchor = self.top.and_then(|top| {
-                let line = self
-                    .starts
-                    .partition_point(|&start| start <= top)
-                    .checked_sub(1)?;
-                Some((line, (top - self.starts[line]) * self.columns))
-            });
-            self.rows
-                .truncate(self.starts.get(first).copied().unwrap_or(self.rows.len()));
-            self.starts.truncate(first);
-            for id in first..self.lines.len() {
-                self.starts.push(self.rows.len());
-                self.rows.extend(self.entry_rows(id, columns));
-            }
-            if let Some((line, column)) = anchor {
-                let end = self
-                    .starts
-                    .get(line + 1)
-                    .copied()
-                    .unwrap_or(self.rows.len());
-                self.top = Some((self.starts[line] + column / columns).min(end.saturating_sub(1)));
-            }
-            self.columns = columns;
+        let bottom = self
+            .total
+            .saturating_sub(self.height)
+            .max(usize::from(self.pinned));
+        self.visible_top = self.top.unwrap_or(bottom).min(bottom);
+        let row = row.clamp(self.area.y as usize, self.area.bottom() as usize - 1);
+        let at = (
+            self.row_at(row).unwrap(),
+            column.saturating_sub(self.area.x as usize),
+        );
+        if let Some(selection) = &mut self.selection {
+            selection.head = at;
         }
-        for line in lines {
-            self.starts.push(self.rows.len());
-            self.rows.extend(wrap_line(line, columns));
-        }
-        self.lines.extend_from_slice(lines);
     }
 
-    /// The text of the selected rows, with a line break between rows
-    /// that were not wrapped from the same line, and no trailing spaces.
     fn selected_text(&self, selection: &Selection) -> String {
         let (start, end) = selection.ordered();
         let mut text = String::new();
@@ -557,7 +674,9 @@ impl History {
                 text.truncate(text.trim_end_matches(' ').len());
                 text.push('\n');
             }
-            if let Some(columns) = selection.columns(at) {
+            if let Some(mut columns) = selection.columns(at) {
+                // Hanging indentation is display padding, not source text.
+                columns.start = columns.start.max(row.indent);
                 text.push_str(&cells(&row.line, columns));
             }
         }
@@ -565,44 +684,188 @@ impl History {
         text
     }
 
-    fn entry_rows(&self, id: usize, columns: usize) -> Vec<Row> {
-        let Some(tool) = self.tools.get(&id) else {
-            return wrap_line(&self.lines[id], columns);
+    fn action_at(&self, row: usize) -> Option<usize> {
+        self.actions.get(row).copied().flatten()
+    }
+
+    fn replace(&mut self, id: usize, rows: &[Row]) {
+        if self.blocks.get(&id).is_none_or(|before| before != rows) {
+            self.blocks.insert(id, rows.to_vec());
+            self.dirty = Some(self.dirty.map_or(id, |before| before.min(id)));
+        }
+    }
+
+    fn select(&mut self, id: usize) {
+        self.manual = true;
+        self.reveal(id);
+        if self.actions.contains(&Some(id)) {
+            self.selected = Some(id);
+        }
+    }
+
+    fn reveal(&mut self, id: usize) {
+        if let Some(row) = self.actions.iter().position(|&action| action == Some(id)) {
+            if self.pinned && row == 0 {
+                return;
+            }
+            let top = self.top.unwrap_or(self.visible_top);
+            self.top = Some(if row < top || row >= top + self.height.saturating_sub(1) {
+                // Put a newly revealed heading first. Starting within its
+                // parent's notes would pin that parent and hide this row.
+                row
+            } else {
+                top
+            });
+        }
+    }
+
+    fn reveal_activity(&mut self, id: usize) {
+        let Some(first) = self.anchors.iter().position(|row| row.key.0 == id) else {
+            return;
         };
-        let marker = if tool.running {
-            span("⋯ ").light_yellow()
-        } else {
-            span(if tool.expanded { "▾ " } else { "▸ " }).dark_gray()
-        };
-        let mut heading = vec![marker];
-        heading.extend_from_slice(&self.lines[id]);
-        if tool.expanded && !tool.running {
-            let mut rows = wrap_line(&heading, columns);
-            rows.extend(tool.output.iter().flat_map(|line| wrap_line(line, columns)));
-            rows
-        } else {
-            let mut rows = vec![Row::new(truncate(&heading, columns))];
-            rows.extend(
-                tool.preview
+        let last = self
+            .anchors
+            .iter()
+            .rposition(|row| row.key.0 == id)
+            .unwrap();
+        let height = self.height.max(1);
+        let top = self.top.unwrap_or(self.visible_top);
+        if last >= top + height {
+            let context = usize::from(last - first + 1 > height && self.action_at(first).is_some());
+            self.top = Some((last + 1 + context).saturating_sub(height));
+        } else if first < top {
+            self.top = Some(first);
+        }
+    }
+
+    fn scroll(&mut self, rows: isize) {
+        self.manual = true;
+        let first = usize::from(self.pinned);
+        let bottom = self.total.saturating_sub(self.height).max(first);
+        let top = self
+            .top
+            .unwrap_or(bottom)
+            .saturating_add_signed(rows)
+            .clamp(first, bottom);
+        self.top = (top < bottom).then_some(top);
+    }
+
+    fn append(&mut self, lines: &[Line], columns: usize) {
+        let columns = columns.max(1);
+        if columns != self.columns {
+            self.dirty = Some(0);
+        }
+        if let Some(first) = self.dirty.take() {
+            self.selection = None;
+            let anchor = self.top.and_then(|top| self.anchors.get(top)).copied();
+            let cut = self.starts.get(first).copied().unwrap_or(self.rows.len());
+            self.rows.truncate(cut);
+            self.anchors.truncate(cut);
+            self.actions.truncate(cut);
+            self.starts.truncate(first);
+            for id in first..self.lines.len() {
+                self.entry(id, columns);
+            }
+            if let Some(anchor) = anchor {
+                // The same logical output line survives insertions above it,
+                // and its display column survives wrapping at a new width.
+                let exact = self.anchors.iter().rposition(|row| {
+                    row.entry == anchor.entry
+                        && row.key == anchor.key
+                        && row.column <= anchor.column
+                });
+                let parent = self.anchors.iter().rposition(|row| {
+                    row.entry == anchor.entry
+                        && row.key.0 == anchor.key.0
+                        && row.key.1 <= anchor.key.1
+                });
+                if let Some(row) = exact.or(parent) {
+                    self.top = Some(row);
+                }
+            }
+            self.columns = columns;
+        }
+        let first = self.lines.len();
+        self.lines.extend_from_slice(lines);
+        for id in first..self.lines.len() {
+            self.entry(id, columns);
+        }
+        if self
+            .selected
+            .is_some_and(|id| !self.actions.contains(&Some(id)))
+        {
+            self.selected = None;
+        }
+    }
+
+    fn entry(&mut self, id: usize, columns: usize) {
+        self.starts.push(self.rows.len());
+        if let Some(block) = self.blocks.get(&id) {
+            for row in block {
+                let right = if columns >= 24 {
+                    metadata(&row.right, columns / 3)
+                } else {
+                    Line::new()
+                };
+                let right_width = width(&right);
+                let left = columns
+                    .saturating_sub(right_width + usize::from(right_width > 0) * 2)
+                    .max(1);
+                let indent = row
+                    .text
                     .iter()
-                    .map(|line| Row::new(truncate(line, columns))),
-            );
-            rows
+                    .flat_map(|span| span.content.chars())
+                    .take_while(|&c| c == ' ')
+                    .count()
+                    + usize::from(row.action.is_some()) * 2;
+                let indent = indent.min(left / 3);
+                let wrapped = if row.clipped {
+                    vec![TextRow {
+                        line: ellipsize(&row.text, left),
+                        wrapped: false,
+                        indent: 0,
+                    }]
+                } else {
+                    wrap_indented(&row.text, left, indent)
+                };
+                let mut column = 0;
+                for (at, mut line) in wrapped.into_iter().enumerate() {
+                    let length = width(&line.line).saturating_sub(line.indent);
+                    if at == 0 && right_width > 0 {
+                        line.line.push(span(
+                            " ".repeat(columns.saturating_sub(width(&line.line) + right_width)),
+                        ));
+                        line.line.extend(right.clone());
+                    }
+                    self.anchors.push(Anchor {
+                        entry: id,
+                        key: row.key,
+                        column,
+                    });
+                    column += length;
+                    self.rows.push(line);
+                    self.actions.push(if at == 0 { row.action } else { None });
+                }
+            }
+        } else {
+            let mut column = 0;
+            for line in wrap_line(&self.lines[id], columns) {
+                let length = width(&line.line).saturating_sub(line.indent);
+                self.rows.push(line);
+                self.anchors.push(Anchor {
+                    entry: id,
+                    key: (0, 0),
+                    column,
+                });
+                column += length;
+                self.actions.push(None);
+            }
         }
     }
 }
 
-/// A tool's output, with a short preview when its details are folded.
-#[derive(Default)]
-struct Fold {
-    preview: Vec<Line>,
-    output: Vec<Line>,
-    expanded: bool,
-    running: bool,
-}
-
 /// Text being selected with the mouse, from where the drag started to
-/// where it is now, each a row of the conversation and a column.
+/// where it is now, each a row of its area and a column.
 struct Selection {
     anchor: (usize, usize),
     head: (usize, usize),
@@ -618,7 +881,7 @@ impl Selection {
         }
     }
 
-    /// The columns selected on a row of the conversation, if any: from
+    /// The columns selected on a row, if any: from
     /// the start on the first row to the end on the last, as a terminal
     /// selects.
     fn columns(&self, row: usize) -> Option<Range<usize>> {
@@ -632,50 +895,99 @@ impl Selection {
     }
 }
 
-/// A row of the conversation as drawn, and whether it was wrapped from
-/// the same line as the row before it.
+/// A displayed row and the padding added when its source line wraps.
 #[derive(Clone)]
-struct Row {
+struct TextRow {
     line: Line,
     wrapped: bool,
+    indent: usize,
 }
 
-impl Row {
-    fn new(line: Line) -> Self {
-        Self {
-            line,
-            wrapped: false,
-        }
+/// Keeps the trailing disclosure visible when a result needs shortening.
+fn metadata(line: &Line, columns: usize) -> Line {
+    if let Some((last, prefix)) = line.split_last()
+        && !prefix.is_empty()
+    {
+        let mut result = ellipsize(&prefix.to_vec(), columns.saturating_sub(last.width()));
+        result.push(last.clone());
+        result
+    } else {
+        ellipsize(line, columns)
+    }
+}
+
+fn ellipsize(line: &Line, columns: usize) -> Line {
+    if width(line) > columns && columns > 0 {
+        let mut shortened = truncate(line, columns - 1);
+        shortened.push(span("…").dark_gray());
+        shortened
+    } else {
+        truncate(line, columns)
     }
 }
 
 /// Wraps finished output without losing its styles or splitting graphemes.
-fn wrap_line(line: &Line, columns: usize) -> Vec<Row> {
+fn wrap_line(line: &Line, columns: usize) -> Vec<TextRow> {
+    wrap_indented(line, columns, continuation_indent(line, columns))
+}
+
+fn wrap_indented(line: &Line, columns: usize, indent: usize) -> Vec<TextRow> {
+    let graphemes: Vec<_> = line
+        .iter()
+        .flat_map(|span| span.styled_graphemes(Style::default()))
+        .collect();
     let mut rows = Vec::new();
-    let mut row = Line::new();
-    let mut used = 0;
-    for span in line {
-        let mut text = String::new();
-        for grapheme in span.styled_graphemes(Style::default()) {
-            let width = grapheme.symbol.width();
-            if used + width > columns && used > 0 {
-                row.push(Span::styled(mem::take(&mut text), span.style));
-                rows.push(Row {
-                    line: mem::take(&mut row),
-                    wrapped: !rows.is_empty(),
-                });
-                used = 0;
+    let mut start = 0;
+    loop {
+        let padding = if rows.is_empty() { 0 } else { indent };
+        let mut used = padding;
+        let mut end = start;
+        while let Some(grapheme) = graphemes.get(end) {
+            if used + grapheme.symbol.width() > columns && end > start {
+                break;
             }
-            text.push_str(grapheme.symbol);
-            used += width;
+            used += grapheme.symbol.width();
+            end += 1;
         }
-        row.push(Span::styled(text, span.style));
+        // Prefer spaces without discarding them: scroll anchors count the
+        // original display columns, including whitespace.
+        if end < graphemes.len()
+            && let Some(content) = (start..end).find(|&at| graphemes[at].symbol != " ")
+            && let Some(boundary) = (content + 1..=end).rfind(|&at| graphemes[at - 1].symbol == " ")
+        {
+            end = boundary;
+        }
+        let mut row = vec![span(" ".repeat(padding))];
+        for grapheme in &graphemes[start..end] {
+            if let Some(last) = row.last_mut()
+                && last.style == grapheme.style
+            {
+                last.content.to_mut().push_str(grapheme.symbol);
+            } else {
+                row.push(Span::styled(grapheme.symbol.to_string(), grapheme.style));
+            }
+        }
+        rows.push(TextRow {
+            line: row,
+            wrapped: !rows.is_empty(),
+            indent: padding,
+        });
+        if end == graphemes.len() {
+            break;
+        }
+        start = end;
     }
-    rows.push(Row {
-        line: row,
-        wrapped: !rows.is_empty(),
-    });
     rows
+}
+
+fn continuation_indent(line: &Line, columns: usize) -> usize {
+    let spaces = line
+        .iter()
+        .flat_map(|span| span.content.chars())
+        .take_while(|&c| c == ' ')
+        .count();
+    let prompt = usize::from(line.first().is_some_and(|span| span.content == "› ")) * 2;
+    spaces.max(prompt).min(columns / 3)
 }
 
 /// The text of a row in the given columns: each grapheme that starts in
@@ -985,9 +1297,111 @@ impl Input {
 
 #[cfg(test)]
 mod tests {
-    use ratatui::{backend::TestBackend, buffer::Buffer};
+    use ratatui::{backend::TestBackend, buffer::Buffer, style::Modifier};
 
     use super::*;
+
+    #[test]
+    fn inspection_scrolls_separately_while_the_conversation_keeps_arriving() {
+        let mut renderer = Renderer::new(TestBackend::new(20, 8)).unwrap();
+        let conversation: Vec<_> = (0..30)
+            .map(|i| vec![span(format!("message-{i:02}"))])
+            .collect();
+        let live = vec![vec![span("unfinished draft")]];
+        renderer.draw(&conversation, &[], &live, (0, 5)).unwrap();
+        renderer.history.scroll(-10);
+        renderer.draw(&[], &[], &live, (0, 5)).unwrap();
+        let before = buffer_text(renderer.terminal.backend().buffer());
+
+        let mut details: Vec<_> = (0..30)
+            .map(|i| vec![span(format!("detail-{i:02}"))])
+            .collect();
+        renderer.set_work(&test_rows(&details), 20, true);
+        renderer.work_focused = true;
+        renderer
+            .draw(
+                &[vec![span("arrived")]],
+                &[vec![span("partial")]],
+                &live,
+                (0, 5),
+            )
+            .unwrap();
+        let opened = buffer_text(renderer.terminal.backend().buffer());
+        assert!(opened.contains("detail-00"));
+        assert!(opened.contains("message-13"));
+        assert!(!opened.contains("arrived"));
+        assert!(!opened.contains("partial"));
+        assert!(opened.contains("unfinished draft"));
+        assert_eq!(
+            renderer.terminal.backend().cursor_position(),
+            Position::new(5, 7)
+        );
+
+        renderer.focused().scroll(5);
+        renderer.draw(&[], &[], &live, (0, 5)).unwrap();
+        details[6] = vec![span("changed detail")];
+        renderer.set_work(&test_rows(&details), 20, true);
+        renderer.work_focused = true;
+        renderer
+            .draw(
+                &[vec![span("complete")]],
+                &[vec![span("next")]],
+                &live,
+                (0, 5),
+            )
+            .unwrap();
+        let updated = buffer_text(renderer.terminal.backend().buffer());
+        assert!(updated.contains("detail-05"));
+        assert!(updated.contains("message-13"));
+        assert!(updated.contains("changed detail"));
+
+        renderer.work = None;
+        renderer
+            .draw(&[], &[vec![span("next")]], &live, (0, 5))
+            .unwrap();
+        assert_eq!(buffer_text(renderer.terminal.backend().buffer()), before);
+        renderer.history.scroll(isize::MAX);
+        renderer
+            .draw(&[], &[vec![span("next")]], &live, (0, 5))
+            .unwrap();
+        let latest = buffer_text(renderer.terminal.backend().buffer());
+        assert!(latest.contains("arrived"));
+        assert_eq!(latest.matches("complete").count(), 1);
+        assert!(latest.contains("next"));
+        assert!(!latest.contains("partial"));
+        assert!(!latest.contains("detail"));
+    }
+
+    #[test]
+    fn resizing_an_inspection_preserves_the_conversation_and_handles_shorter_details() {
+        let mut renderer = Renderer::new(TestBackend::new(8, 5)).unwrap();
+        let lines = vec![
+            vec![span("one")],
+            vec![span("abcdefghijklmnop")],
+            vec![span("tail-1")],
+            vec![span("tail-2")],
+            vec![span("tail-3")],
+        ];
+        let live = vec![vec![span("draft")]];
+        renderer.draw(&lines, &[], &live, (0, 2)).unwrap();
+        renderer.history.top = Some(2);
+        renderer.set_work(&test_rows(&vec![vec![span("detail")]; 20]), 8, true);
+        renderer.work_focused = true;
+        renderer.draw(&[], &[], &live, (0, 2)).unwrap();
+        renderer.focused().scroll(10);
+        renderer.terminal.backend_mut().resize(4, 5);
+        renderer.draw(&[], &[], &live, (0, 2)).unwrap();
+        renderer.set_work(&test_rows(&[vec![span("short")]]), 4, true);
+        renderer.draw(&[], &[], &live, (0, 2)).unwrap();
+        assert!(
+            buffer_text(renderer.terminal.backend().buffer())
+                .lines()
+                .any(|line| line.trim() == "t")
+        );
+        renderer.work = None;
+        renderer.draw(&[], &[], &live, (0, 2)).unwrap();
+        assert!(buffer_text(renderer.terminal.backend().buffer()).starts_with("ijkl\n"));
+    }
 
     #[test]
     fn scrolling_stays_put_while_output_arrives_and_can_resume_following() {
@@ -1050,6 +1464,26 @@ mod tests {
     }
 
     #[test]
+    fn resizing_word_wrapped_text_keeps_the_word_being_read() {
+        let mut renderer = Renderer::new(TestBackend::new(23, 6)).unwrap();
+        let text = (0..100)
+            .map(|i| format!("word{i:02}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        renderer
+            .draw(&[vec![span("  "), span(text)]], &[], &[], (0, 0))
+            .unwrap();
+        renderer.history.top = Some(10);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        let before = buffer_text(renderer.terminal.backend().buffer());
+        let word = before.split_whitespace().next().unwrap();
+        renderer.terminal.backend_mut().resize(14, 6);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        let after = buffer_text(renderer.terminal.backend().buffer());
+        assert!(after.lines().next().unwrap().contains(word));
+    }
+
+    #[test]
     fn resizing_the_input_keeps_history_and_removes_old_draft_rows() {
         let mut renderer = Renderer::new(TestBackend::new(20, 8)).unwrap();
         renderer
@@ -1094,79 +1528,225 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_folds_after_running_and_keeps_its_output_for_reopening() {
-        let mut renderer = Renderer::new(TestBackend::new(30, 12)).unwrap();
-        renderer
-            .draw(&[vec![span("command")]], &[], &[], (0, 0))
-            .unwrap();
-        let output: Vec<_> = (0..40)
-            .map(|i| vec![span(format!("result-{i:02}"))])
+    fn updating_a_task_preserves_the_output_line_being_read() {
+        let mut renderer = Renderer::new(TestBackend::new(30, 8)).unwrap();
+        let lines: Vec<_> = (0..40)
+            .map(|i| vec![span(format!("output-{i:02}"))])
             .collect();
-        renderer.history.tools.insert(
-            0,
-            Fold {
-                preview: output[35..].to_vec(),
-                output: output.clone(),
-                expanded: false,
-                running: true,
+        let mut rows = vec![Row {
+            key: (99, 0),
+            text: vec![span("work")],
+            right: Line::new(),
+            action: Some(99),
+            clipped: true,
+        }];
+        rows.extend(test_rows(&lines));
+        renderer.set_work(&rows, 30, true);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.work.as_mut().unwrap().scroll(12);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        let before = buffer_text(renderer.terminal.backend().buffer());
+        let mut changed = vec![
+            rows[0].clone(),
+            Row {
+                key: (100, 0),
+                text: vec![span("new step")],
+                right: Line::new(),
+                action: Some(100),
+                clipped: false,
             },
-        );
-        renderer.history.invalidate(0);
+        ];
+        changed.extend(rows.into_iter().skip(1));
+        renderer.set_work(&changed, 30, true);
         renderer.draw(&[], &[], &[], (0, 0)).unwrap();
-        assert_eq!(renderer.history.rows.len(), 6);
-        assert!(buffer_text(renderer.terminal.backend().buffer()).contains("result-39"));
-
-        // The running tail stays open even if its heading is clicked.
-        renderer.history.toggle(0);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
-        assert_eq!(renderer.history.rows.len(), 6);
-        assert!(buffer_text(renderer.terminal.backend().buffer()).contains("result-39"));
-
-        let tool = renderer.history.tools.get_mut(&0).unwrap();
-        tool.preview.clear();
-        tool.running = false;
-        renderer.history.invalidate(0);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
-        assert_eq!(renderer.history.rows.len(), 1);
-        assert!(!buffer_text(renderer.terminal.backend().buffer()).contains("result-"));
-        renderer.history.toggle(0);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
-        assert!(buffer_text(renderer.terminal.backend().buffer()).contains("result-00"));
-        renderer.history.scroll(isize::MAX);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
-        assert!(buffer_text(renderer.terminal.backend().buffer()).contains("result-39"));
-        renderer.history.toggle(0);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
-        assert_eq!(renderer.history.tools[&0].output, output);
-        assert_eq!(renderer.history.rows.len(), 1);
+        assert_eq!(buffer_text(renderer.terminal.backend().buffer()), before);
     }
 
     #[test]
-    fn folding_above_the_view_preserves_the_entry_being_read() {
+    fn compact_work_updates_keep_the_heading_and_the_reading_position() {
+        let mut renderer = Renderer::new(TestBackend::new(30, 14)).unwrap();
+        let mut rows = test_rows(
+            &(0..40)
+                .map(|i| vec![span(format!("output-{i:02}"))])
+                .collect::<Vec<_>>(),
+        );
+        rows[0].action = Some(1);
+        renderer.set_work(&rows, 30, false);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.work.as_mut().unwrap().scroll(10);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        let before = buffer_text(renderer.terminal.backend().buffer());
+        assert!(before.contains("output-00"));
+        assert!(before.contains("output-11"));
+        rows[39].text = vec![span("new output")];
+        renderer.set_work(&rows, 30, false);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        assert_eq!(buffer_text(renderer.terminal.backend().buffer()), before);
+        // A plan can expand the tree around an inspected call.
+        renderer.set_work(&rows, 30, true);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        assert_eq!(buffer_text(renderer.terminal.backend().buffer()), before);
+        renderer.terminal.backend_mut().resize(24, 14);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        let resized = buffer_text(renderer.terminal.backend().buffer());
+        assert!(resized.contains("output-00"));
+        assert!(resized.contains("output-11"));
+    }
+
+    #[test]
+    fn work_updates_do_not_take_focus_from_an_older_record() {
+        let mut renderer = Renderer::new(TestBackend::new(30, 14)).unwrap();
+        let rows = test_rows(&[vec![span("one")], vec![span("two")]]);
+        renderer.set_work(&rows, 30, true);
+        assert!(renderer.work_focused);
+        renderer.work_focused = false;
+        renderer.set_work(&rows, 30, true);
+        assert!(!renderer.work_focused);
+    }
+
+    #[test]
+    fn active_output_stays_visible_after_earlier_calls_unless_scrolled_manually() {
+        let mut renderer = Renderer::new(TestBackend::new(40, 16)).unwrap();
+        let mut rows: Vec<_> = (0..20)
+            .map(|id| Row {
+                key: (100 + id, 0),
+                text: vec![span(format!("earlier-{id}"))],
+                right: Line::new(),
+                action: Some(100 + id),
+                clipped: true,
+            })
+            .collect();
+        let mut output = test_rows(
+            &(0..20)
+                .map(|i| vec![span(format!("output-{i:02}"))])
+                .collect::<Vec<_>>(),
+        );
+        output[0].text = vec![span("current command")];
+        output[0].action = Some(1);
+        rows.extend(output);
+        renderer.set_work(&rows, 40, true);
+        renderer.work_current = Some(1);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        let visible = buffer_text(renderer.terminal.backend().buffer());
+        assert!(visible.contains("current command"));
+        assert!(visible.contains("output-19"));
+
+        renderer.work.as_mut().unwrap().scroll(-10);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        let before = buffer_text(renderer.terminal.backend().buffer());
+        rows.last_mut().unwrap().text = vec![span("new output")];
+        renderer.set_work(&rows, 40, true);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        assert_eq!(buffer_text(renderer.terminal.backend().buffer()), before);
+    }
+
+    #[test]
+    fn a_selected_call_stays_visible_below_long_step_notes_and_after_resize() {
+        let mut renderer = Renderer::new(TestBackend::new(80, 30)).unwrap();
+        let mut rows = vec![
+            Row {
+                key: (99, 0),
+                text: vec![span("task")],
+                right: Line::new(),
+                action: Some(99),
+                clipped: true,
+            },
+            Row {
+                key: (98, 0),
+                text: vec![span("step")],
+                right: Line::new(),
+                action: Some(98),
+                clipped: false,
+            },
+            Row {
+                key: (98, 1),
+                text: vec![span("A long result from the step. ".repeat(10))],
+                right: Line::new(),
+                action: None,
+                clipped: false,
+            },
+        ];
+        let mut output = test_rows(&vec![vec![span("command output")]; 20]);
+        output[0].text = vec![span("selected command")];
+        output[0].action = Some(1);
+        rows.extend(output);
+        renderer.set_work(&rows, 80, true);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.work.as_mut().unwrap().select(1);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        assert!(buffer_text(renderer.terminal.backend().buffer()).contains("selected command"));
+        renderer.terminal.backend_mut().resize(45, 14);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        assert!(buffer_text(renderer.terminal.backend().buffer()).contains("selected command"));
+    }
+
+    #[test]
+    fn scrolling_a_log_keeps_its_command_visible() {
+        let mut renderer = Renderer::new(TestBackend::new(30, 18)).unwrap();
+        let mut rows = test_rows(
+            &(0..30)
+                .map(|i| vec![span(format!("output-{i:02}"))])
+                .collect::<Vec<_>>(),
+        );
+        rows[0].text = vec![span("command")];
+        rows[0].action = Some(1);
+        rows.insert(
+            0,
+            Row {
+                key: (99, 0),
+                text: vec![span("task")],
+                right: Line::new(),
+                action: Some(99),
+                clipped: true,
+            },
+        );
+        renderer.set_work(&rows, 30, true);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.work.as_mut().unwrap().scroll(10);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        let buffer = buffer_text(renderer.terminal.backend().buffer());
+        assert_eq!(buffer.matches("command").count(), 1);
+        assert!(buffer.contains("output-10"));
+        assert_eq!(renderer.work.as_ref().unwrap().context, Some(1));
+        renderer.work.as_mut().unwrap().scroll(isize::MIN);
+        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        let buffer = buffer_text(renderer.terminal.backend().buffer());
+        assert_eq!(buffer.matches("command").count(), 1);
+        assert_eq!(renderer.work.as_ref().unwrap().context, None);
+    }
+
+    #[test]
+    fn expanding_a_record_above_the_view_keeps_the_conversation_in_place() {
         let mut renderer = Renderer::new(TestBackend::new(30, 8)).unwrap();
         let lines: Vec<_> = (0..40)
             .map(|i| vec![span(format!("entry-{i:02}"))])
             .collect();
         renderer.draw(&lines, &[], &[], (0, 0)).unwrap();
-        renderer.history.tools.insert(
-            1,
-            Fold {
-                output: vec![vec![span("detail")]; 30],
-                expanded: true,
-                ..Fold::default()
-            },
-        );
-        renderer.history.invalidate(1);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
         renderer.history.scroll(-10);
         renderer.draw(&[], &[], &[], (0, 0)).unwrap();
         let before = buffer_text(renderer.terminal.backend().buffer());
-        renderer.history.toggle(1);
+        renderer
+            .history
+            .replace(1, &test_rows(&vec![vec![span("detail")]; 30]));
         renderer.draw(&[], &[], &[], (0, 0)).unwrap();
         assert_eq!(buffer_text(renderer.terminal.backend().buffer()), before);
-        renderer.history.toggle(1);
+        renderer.history.replace(1, &[]);
         renderer.draw(&[], &[], &[], (0, 0)).unwrap();
         assert_eq!(buffer_text(renderer.terminal.backend().buffer()), before);
+    }
+
+    fn test_rows(lines: &[Line]) -> Vec<Row> {
+        lines
+            .iter()
+            .enumerate()
+            .map(|(i, text)| Row {
+                key: (1, i),
+                text: text.clone(),
+                right: Line::new(),
+                action: None,
+                clipped: false,
+            })
+            .collect()
     }
 
     #[test]
@@ -1203,6 +1783,66 @@ mod tests {
         };
         assert!(!reversed(5, 1) && reversed(6, 1) && reversed(7, 1));
         assert!(reversed(0, 2) && reversed(1, 2) && !reversed(2, 2));
+    }
+
+    #[test]
+    fn copying_a_streaming_reply_omits_margins_and_wrapped_indentation() {
+        let mut renderer = Renderer::new(TestBackend::new(16, 10)).unwrap();
+        renderer.inset = 2;
+        let streaming = [vec![span("  alpha beta gamma delta")]];
+        renderer
+            .draw(&[vec![span("before")]], &streaming, &[], (0, 0))
+            .unwrap();
+        let last = renderer.history.total - 1;
+        let end = width(&renderer.history.streaming.last().unwrap().line) - 1;
+        renderer.history.press(1, 4);
+        renderer.history.drag(last, end + 2);
+        let selection = renderer.history.selection.as_ref().unwrap();
+        assert_eq!(
+            renderer.history.selected_text(selection),
+            "alpha beta gamma delta"
+        );
+        renderer.draw(&[], &streaming, &[], (0, 0)).unwrap();
+        let buffer = renderer.terminal.backend().buffer();
+        assert!(buffer[(4, 1)].modifier.contains(Modifier::REVERSED));
+        assert!(!buffer[(1, 1)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn copying_scrolled_work_uses_its_offset_and_pinned_command() {
+        let mut renderer = Renderer::new(TestBackend::new(24, 12)).unwrap();
+        renderer.inset = 2;
+        let mut rows = test_rows(&[vec![span("task")], vec![span("command")]]);
+        rows[0].action = Some(10);
+        rows[1].key = (20, 0);
+        rows[1].action = Some(20);
+        rows.extend((1..=8).map(|i| Row {
+            key: (20, i),
+            text: vec![span(format!("output-{i}"))],
+            right: Line::new(),
+            action: None,
+            clipped: false,
+        }));
+        renderer.set_work(&rows, 20, true);
+        renderer.work.as_mut().unwrap().top = Some(6);
+        renderer
+            .draw(&[vec![span("conversation")]], &[], &[], (0, 0))
+            .unwrap();
+        let work = renderer.work.as_mut().unwrap();
+        let y = work.area.y as usize;
+        work.press(y + 2, 2);
+        work.drag(y + 3, 9);
+        assert_eq!(
+            work.selected_text(work.selection.as_ref().unwrap()),
+            "output-5\noutput-6"
+        );
+        work.press(y + 1, 2);
+        work.drag(y + 1, 8);
+        assert_eq!(
+            work.selected_text(work.selection.as_ref().unwrap()),
+            "command"
+        );
+        assert!(renderer.history.selection.is_none());
     }
 
     #[test]

@@ -247,7 +247,7 @@ the model runs at one.
 .B \-\-thinking
 Show the model's thinking and start new tool entries expanded in the
 shell, as
-.B Ctrl\-O
+.B /verbose
 does.
 .TP
 .BI \-\-time\-limit " seconds"
@@ -329,7 +329,7 @@ Scrolling up holds the reading position while new output arrives.
 Ctrl+Home goes to the start; Ctrl+End returns to the latest output and
 follows it. Sending a message also returns to the latest output.
 The mouse wheel moves the selection when a picker is open.
-Dragging with the mouse selects conversation text and copies it to the
+Dragging with the mouse selects conversation or work text and copies it to the
 clipboard, through the terminal (OSC 52) and through
 .BR wl-copy ,
 .BR xclip ,
@@ -342,11 +342,21 @@ the terminal's own selection instead, in terminals that support it.
 On exit, the original terminal screen is restored and the transcript's
 path is printed.
 .PP
-Tool calls stay in the conversation. Running commands show the last five
-output lines; successful results fold to one line. Failed results keep a
-short excerpt visible. Click a tool heading to expand or fold its output.
-Ctrl+T focuses tools: Up/Down selects a tool, Enter or Space expands or
-folds it, and Esc or Ctrl+T returns to the input. The draft is kept.
+The work appears above the input. Before there are steps, the current
+command leads. Once there are steps, the current step leads and its
+command sits underneath. Running shell commands stay yellow and show
+their last five output lines. Finished calls fold, including failed
+attempts; their exit status and output remain available in details.
+During exploration, the latest call's preview remains visible while the
+model reads its result. Replies are always shown, regardless of /verbose.
+The current state, such as “Thinking…” or “Running…”, stays on one line
+above the input, outside the scrollable work details.
+.PP
+Ctrl+O expands or folds the work. Click a step to see its calls, and a
+call to read its retained output. Ctrl+T opens the current command's
+output directly and focuses its row. Up/Down selects a row; Enter or
+Space expands or folds it. Typing returns to the input, keeping the draft.
+Esc closes an open call, then the overview, before interrupting work.
 .PP
 Lines starting with a slash are commands:
 .TP
@@ -448,28 +458,41 @@ the server. A server with other sessions open is not stopped.
 .TP
 .B /help
 List the commands and the keys.
+.TP
+.B /details
+Expand or collapse the work without stopping the model. /steps is an alias.
 .PP
-For work of more than a step or two the model lays out a plan, which the
-shell shows over the input box while the model works: the steps, of which
-one is under way, and the choices the model made where the request left
-them open. Under the step under way is what the model is doing. A step
-that is finished goes into the conversation with what it came to, the
-files it changed, and the command run since with whether it succeeded;
-a step that changed files with nothing run since is marked unchecked.
+The footer hints “Ctrl+O details”. Press Ctrl+O, click the hint, or type
+/details to see steps, results, changed files and checks. Calls stay
+attached to the step that started them. Calls made before the plan stay
+under “Before steps”. Removed steps keep their calls for inspection.
+.PP
+The live work area takes at most half the space above the input. Page
+Up/Down and Ctrl+Home/End scroll details while expanded. The mouse wheel
+scrolls the area under the pointer. Scrolling up holds the reading
+position; Ctrl+End resumes following output. A plan update preserves
+open output and the draft.
+.PP
+Finished work folds into one record in the conversation, leaving the
+input area free. Its details remain available during later tasks. If
+details are open at completion, they stay in place until closed.
+Assumptions stay in the work details. Replies stay in the conversation;
+routine step updates add no conversation entries.
+.TP
+.B /verbose
+Show or hide thinking, and start new calls expanded while enabled.
 .PP
 A message entered while the model works changes its course: the model is
 stopped, and gets the message with the plan as it stands, the steps done
 kept. It changes the steps to come to fit, and goes on.
 A plan with steps left when the model stops waits for the next message;
 .B Esc
-then sets it aside.
+then sets it aside from the conversation. With details open, Esc closes them first.
 .PP
 The model thinks before it replies, and the shell hides the thought unless
-.B Ctrl\-O
-shows it: pressed while the model thinks, it prints the thought so far and
-what follows, and pressed again it hides the rest.
-The same key shows the files the model reads, of which the shell otherwise
-prints only the line that says what was read.
+.B /verbose
+shows it. Used while the model thinks, it prints the thought so far and
+what follows; used again, it hides the rest.
 .B Ctrl\-C
 or
 .B Esc

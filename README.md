@@ -73,9 +73,25 @@ the model reads files, runs commands, and answers.
 Page Up/Down or the mouse wheel scroll through the conversation while the
 input stays at the bottom. Ctrl+End returns to the latest output.
 Drag with the mouse to select text and copy it to the clipboard.
-Tools show a short output tail while running and fold to one line when
-finished. Click a tool to expand its output, or press Ctrl+T, use Up/Down
-to select a tool, and Enter to expand or fold it. Esc returns to typing.
+Work appears in one area above the input. Before there are steps, it shows
+the current command. Once there are steps, the current step leads and its
+command appears underneath. Running shell commands stay yellow and show
+their last five output lines. Finished calls fold, including failed
+attempts; their exit status and output remain available in details.
+During exploration, the latest call's preview stays visible while the
+model reads its result. Replies always appear, with verbose mode off too.
+The current state—thinking, running a tool, or writing a reply—stays on
+one line above the input, outside the scrollable work details.
+
+Press Ctrl+O, click “Ctrl+O details”, or type `/details` to expand the work.
+Open a step to see its calls, and a call to read its retained output.
+Ctrl+T opens the current command directly; Up/Down selects rows and Enter
+expands or folds them. Esc closes details before interrupting work. Your
+draft stays intact. `/verbose` shows or hides thinking.
+
+Finished work folds into one record in the conversation. Its steps and
+output remain available when you start another task. If you are inspecting
+output when it finishes, the view stays open until you close it.
 
 <div align="center">
   <img src="https://dwim.sh/demo.gif" width="720" alt="A dwim session: the user types Hello!, the model thinks, and replies that it is in the dwim project and asks what to work on">

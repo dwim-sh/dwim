@@ -7,7 +7,6 @@ use dwim::{
     model::{Device, Model, OnDisk, Size},
     providers::{Kind, hosted::Host},
     sys,
-    tools::plan::{Plan, Step},
 };
 use ratatui::style::Stylize;
 
@@ -30,11 +29,14 @@ pub fn help(columns: usize) -> Vec<Line> {
         .map(|(name, what)| format!("{name:<width$}{what}"))
         .collect();
     lines.push("enter while it works changes its course · esc interrupts".to_string());
-    lines.push("ctrl+o shows or hides the thought · ctrl+d quits".to_string());
-    lines.push("click a tool to fold or expand · ctrl+t focuses tools".to_string());
-    lines.push("in tools: ↑↓ selects · enter expands or folds · esc returns to input".to_string());
-    lines.push("pgup/pgdn or mouse wheel scroll · ctrl+home goes to the start".to_string());
-    lines.push("ctrl+end follows new output · drag selects and copies text".to_string());
+    lines.push("ctrl+o opens work details · ctrl+t opens the current command".to_string());
+    lines.push("click a row to expand · ↑↓ selects · enter opens or closes".to_string());
+    lines.push("esc closes details before stopping · /verbose shows thinking".to_string());
+    lines.push("pgup/pgdn scroll the focused area · ctrl+d quits".to_string());
+    lines.push(
+        "mouse wheel scrolls under the pointer · ctrl+home/end goes to the start/end".to_string(),
+    );
+    lines.push("drag selects and copies text · shift+drag uses terminal selection".to_string());
     report(vec![span("● "), span("Commands").bold()], lines, columns)
 }
 
@@ -227,231 +229,6 @@ pub fn auto_notice(auto: bool) -> String {
     }
 }
 
-/// Most steps of a plan shown over the input box: of a longer one, the
-/// steps done are counted in a line, and the last of those to come.
-const PLAN_STEPS: usize = 8;
-
-/// Most of the choices a plan made that are shown over the input box.
-const PLAN_ASSUMES: usize = 4;
-
-/// Most cells of the bar that says how far along a plan is.
-const PLAN_BAR: usize = 16;
-
-/// The plan of the work over the input box: a heading with a bar that
-/// says how far along it is, then the steps, a line each, marked done,
-/// under way or to come, with what a step changed and whether that was
-/// checked at the right, then the choices the model made where the request
-/// left them open. The plan of a model not `working` is paused, for the user to
-/// take up or set aside. A `stale` plan is from before the user's last
-/// message, which the model has yet to answer: it is greyed out, and its
-/// heading says so.
-pub fn plan(plan: &Plan, working: bool, stale: bool, columns: usize) -> Vec<Line> {
-    let steps = plan.steps();
-    let under_way = plan.under_way();
-    let mut heading = vec![span("● ").light_cyan(), span("Plan ").bold()];
-    heading.extend(bar(plan));
-    heading.push(span(format!(" {} of {}", plan.done(), steps.len())).dark_gray());
-    if stale {
-        heading.push(span(" · from before your message").light_yellow());
-    } else if !working {
-        heading.push(span(" · paused · esc sets it aside").dark_gray());
-    }
-    let mut lines = vec![tui::truncate(&heading, columns)];
-    // Of a long plan, the steps done but the last are counted, and the
-    // steps to come past the next few.
-    let long = steps.len() > PLAN_STEPS;
-    let first = if long {
-        plan.done().saturating_sub(1)
-    } else {
-        0
-    };
-    let end = if long {
-        (first + PLAN_STEPS).min(steps.len())
-    } else {
-        steps.len()
-    };
-    if first > 0 {
-        lines.push(vec![span(format!("  ✓ {first} earlier steps")).dark_gray()]);
-    }
-    for (i, step) in steps.iter().enumerate().take(end).skip(first) {
-        let current = under_way == Some(i);
-        // What the step rests on goes at the right, and the step is cut
-        // to leave it room.
-        let rests = rests_on(step, current);
-        let room = columns
-            .saturating_sub(4 + tui::width(&rests) + if rests.is_empty() { 0 } else { 2 })
-            .max(8);
-        let text = tui::fit(&plain(&step.text), room);
-        let pad = columns.saturating_sub(4 + tui::width(&vec![span(&text)]) + tui::width(&rests));
-        let mut line = match (step.done, current) {
-            _ if stale => {
-                let mark = if step.done { "  ✓ " } else { "  ○ " };
-                vec![span(mark).dark_gray(), span(text).dark_gray()]
-            }
-            (true, _) => vec![span("  ✓ ").light_green(), span(text).dark_gray()],
-            (false, true) => vec![span("  ◆ ").light_cyan(), span(text).bold()],
-            (false, false) => vec![span("  ○ ").dark_gray(), span(text)],
-        };
-        if !rests.is_empty() {
-            line.push(span(" ".repeat(pad)));
-            line.extend(rests);
-        }
-        lines.push(tui::truncate(&line, columns));
-    }
-    if end < steps.len() {
-        lines.push(vec![
-            span(format!("  ○ {} more", steps.len() - end)).dark_gray(),
-        ]);
-    }
-    let assumes = plan.assumes();
-    if !assumes.is_empty() {
-        lines.push(Line::new());
-        lines.push(vec![span("  Assumptions").dark_gray().bold()]);
-        for assume in assumes.iter().take(PLAN_ASSUMES) {
-            let assume = tui::fit(&plain(assume), columns.saturating_sub(4));
-            lines.push(vec![span(format!("  · {assume}")).dark_gray()]);
-        }
-        if assumes.len() > PLAN_ASSUMES {
-            lines.push(vec![
-                span(format!("  · {} more", assumes.len() - PLAN_ASSUMES)).dark_gray(),
-            ]);
-        }
-    }
-    lines
-}
-
-/// What goes into the conversation as the plan changes from `old` to
-/// `new`: the steps when it is laid out or they change, the choices made
-/// when they are new, and each step as it is finished, with what it came
-/// to and what it rests on.
-pub fn plan_news(old: &Plan, new: &Plan, columns: usize) -> Vec<Line> {
-    let mut lines = Vec::new();
-    if new.is_empty() {
-        return lines;
-    }
-    let texts = |plan: &Plan| -> Vec<String> {
-        plan.steps().iter().map(|step| step.text.clone()).collect()
-    };
-    // A paragraph under `first`, a prefix, wrapped to the terminal and
-    // dimmed.
-    let under = |lines: &mut Vec<Line>, first: &str, text: &str| {
-        let indent = " ".repeat(tui::width(&vec![span(first)]));
-        for (i, text) in tui::wrap(text, columns.saturating_sub(indent.len()))
-            .into_iter()
-            .enumerate()
-        {
-            let prefix = if i == 0 { first } else { &indent };
-            lines.push(vec![span(format!("{prefix}{text}")).dark_gray()]);
-        }
-    };
-    if texts(old) != texts(new) {
-        lines.push(vec![
-            span("● ").light_cyan(),
-            span(if old.is_empty() {
-                "Plan"
-            } else {
-                "Plan changed"
-            })
-            .bold(),
-        ]);
-        for (i, step) in new
-            .steps()
-            .iter()
-            .enumerate()
-            .filter(|(_, step)| !step.done)
-        {
-            under(&mut lines, &format!("  {}. ", i + 1), &plain(&step.text));
-        }
-        lines.push(Line::new());
-    }
-    if old.assumes() != new.assumes() && !new.assumes().is_empty() {
-        lines.push(vec![span("● ").light_cyan(), span("Assumptions").bold()]);
-        for assume in new.assumes() {
-            under(&mut lines, "  · ", &plain(assume));
-        }
-        lines.push(Line::new());
-    }
-    for step in new.steps().iter().take(new.done()).skip(old.done()) {
-        for (i, text) in tui::wrap(&plain(&step.text), columns.saturating_sub(2))
-            .into_iter()
-            .enumerate()
-        {
-            let mark = if i == 0 {
-                span("✓ ").light_green()
-            } else {
-                span("  ")
-            };
-            lines.push(vec![mark, span(text).bold()]);
-        }
-        if !step.result.is_empty() {
-            under(&mut lines, "  ⎿ ", &step.result);
-        }
-        if !step.changed.is_empty() {
-            let files = match step.changed.len() {
-                1..=3 => step.changed.join(", "),
-                n => format!("{n} files"),
-            };
-            let mut line = vec![span(format!("  ⎿ {files} · ")).dark_gray()];
-            match &step.check {
-                Some(check) => {
-                    line.push(span(tui::fit(&check.command, 60)).dark_gray());
-                    line.push(if check.passed {
-                        span(" ✓").light_green()
-                    } else {
-                        span(" ✗ failed").light_red()
-                    });
-                }
-                None => line.push(span("unchecked").light_yellow()),
-            }
-            lines.push(tui::truncate(&line, columns));
-        }
-        lines.push(Line::new());
-    }
-    lines
-}
-
-/// The bar that says how far along `plan` is: a cell a step, or fewer for
-/// a long plan, filled for the steps done.
-fn bar(plan: &Plan) -> Line {
-    let steps = plan.steps().len();
-    let cells = steps.min(PLAN_BAR);
-    let filled = (plan.done() * cells).checked_div(steps).unwrap_or(0);
-    vec![
-        span("▰".repeat(filled)).light_cyan(),
-        span("▱".repeat(cells - filled)).dark_gray(),
-    ]
-}
-
-/// What a step of the plan rests on, in a few words, to go at the right
-/// of its line: the file it changed, or how many, and a mark for whether
-/// the command run since succeeded. A step done whose change had nothing
-/// run since is unchecked; of the step under way, `current`, that is not
-/// said, since it is not over. Nothing for a step that changed nothing.
-fn rests_on(step: &Step, current: bool) -> Line {
-    let files = match step.changed.as_slice() {
-        [] => return Line::new(),
-        [one] => one.rsplit('/').next().unwrap_or(one).to_string(),
-        many => format!("{} files", many.len()),
-    };
-    let mut line = vec![span(files).dark_gray()];
-    match &step.check {
-        Some(check) if check.passed => line.push(span(" ✓").light_green()),
-        Some(_) => line.push(span(" ✗").light_red()),
-        None if current => {}
-        None => line.push(span(" unchecked").light_yellow()),
-    }
-    line
-}
-
-/// `text` as it reads on a line of the plan: without the backticks a
-/// model puts around names, and on one line.
-fn plain(text: &str) -> String {
-    text.replace('`', "")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 /// One line said in place of a reply.
 pub fn notice(text: impl Into<String>) -> Vec<Line> {
     vec![vec![span(format!("● {}", text.into()))]]
@@ -495,19 +272,15 @@ pub enum Segment {
     Note,
 }
 
-/// A line of a part of the reply, the first one marked with a bullet. A
-/// thought is dimmed, so the reply stands out from it, and so is the note
-/// the model goes on from after a compaction.
+/// A reply aligned with the user's text. Thoughts and compaction notes
+/// are marked and dimmed so the reply stands out from them.
 pub fn reply_line(segment: Segment, (i, text): (usize, &str)) -> Line {
     match segment {
         Segment::Thought | Segment::Note => {
             let bullet = if i == 0 { span("✻ ") } else { span("  ") };
             vec![bullet.dark_gray(), span(text).dark_gray().italic()]
         }
-        Segment::Text => {
-            let bullet = if i == 0 { span("● ") } else { span("  ") };
-            vec![bullet, span(text)]
-        }
+        Segment::Text => vec![span("  "), span(text)],
     }
 }
 
