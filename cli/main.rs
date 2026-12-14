@@ -1,4 +1,5 @@
 mod cmd;
+mod markdown;
 mod opts;
 mod stderr;
 mod tui;

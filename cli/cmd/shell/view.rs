@@ -272,16 +272,11 @@ pub enum Segment {
     Note,
 }
 
-/// A reply aligned with the user's text. Thoughts and compaction notes
-/// are marked and dimmed so the reply stands out from them.
-pub fn reply_line(segment: Segment, (i, text): (usize, &str)) -> Line {
-    match segment {
-        Segment::Thought | Segment::Note => {
-            let bullet = if i == 0 { span("✻ ") } else { span("  ") };
-            vec![bullet.dark_gray(), span(text).dark_gray().italic()]
-        }
-        Segment::Text => vec![span("  "), span(text)],
-    }
+/// A line of a thought or a compaction note, marked and dimmed so the
+/// reply stands out from them.
+pub fn aside_line((i, text): (usize, &str)) -> Line {
+    let bullet = if i == 0 { span("✻ ") } else { span("  ") };
+    vec![bullet.dark_gray(), span(text).dark_gray().italic()]
 }
 
 /// How fast `done` of something went in `elapsed`, per second; nothing

@@ -9,7 +9,7 @@ use dwim::tools::{
 };
 use ratatui::style::Stylize;
 
-use crate::tui::{self, Line, Row, Screen, span};
+use crate::tui::{self, Entry, Line, Row, Screen, span};
 
 const TAIL: usize = 5;
 
@@ -254,7 +254,7 @@ impl Work {
     }
 
     /// Updates the reserved conversation records and the one live work area.
-    pub fn sync(&mut self, screen: &mut Screen, pending: &mut Vec<Line>, stale: bool) {
+    pub fn sync(&mut self, screen: &mut Screen, pending: &mut Vec<Entry>, stale: bool) {
         let mut live = None;
         for (at, task) in self.tasks.iter_mut().enumerate() {
             if !task.visible() {

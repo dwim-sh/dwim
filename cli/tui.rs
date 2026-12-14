@@ -70,6 +70,36 @@ pub fn truncate(line: &Line, columns: usize) -> Line {
     truncated
 }
 
+/// What the conversation holds: a line, or text that lays itself out.
+#[derive(Clone)]
+pub enum Entry {
+    /// A line, wrapped under its own indentation.
+    Line(Line),
+    /// Text laid out for the width it is shown at, and again whenever that
+    /// changes: given the columns there are, it returns its rows.
+    Flow(Rc<dyn Fn(usize) -> Vec<TextRow>>),
+}
+
+impl Entry {
+    /// Whether this is an empty line.
+    pub fn is_blank(&self) -> bool {
+        matches!(self, Entry::Line(line) if line.is_empty())
+    }
+
+    fn rows(&self, columns: usize) -> Vec<TextRow> {
+        match self {
+            Entry::Line(line) => wrap_line(line, columns),
+            Entry::Flow(flow) => flow(columns),
+        }
+    }
+}
+
+impl From<Line> for Entry {
+    fn from(line: Line) -> Self {
+        Entry::Line(line)
+    }
+}
+
 /// A styled piece of text.
 pub fn span(text: impl Into<String>) -> Span<'static> {
     Span::raw(text.into())
@@ -165,12 +195,12 @@ impl Screen {
     }
 
     /// Reserves one place in the conversation for a task's retained work.
-    pub fn block(&mut self, lines: &[Line]) -> usize {
+    pub fn block(&mut self, lines: &[Entry]) -> usize {
         let columns = self.size().0;
         let history = &mut self.renderer.history;
         history.append(lines, columns);
         let id = history.lines.len();
-        history.append(&[Line::new()], columns);
+        history.append(&[Line::new().into()], columns);
         history.replace(id, &[]);
         id
     }
@@ -320,8 +350,8 @@ impl Screen {
     /// and draws the input area with its cursor at the given (row, column).
     pub fn draw(
         &mut self,
-        lines: &[Line],
-        streaming: &[Line],
+        lines: &[Entry],
+        streaming: &[Entry],
         live: &[Line],
         cursor: (usize, usize),
     ) -> io::Result<()> {
@@ -403,7 +433,7 @@ impl<B: Backend> Renderer<B> {
                 top: Some(0),
                 ..History::default()
             };
-            history.append(&[Line::new()], columns);
+            history.append(&[Line::new().into()], columns);
             history
         });
         work.pinned = rows.first().is_some_and(|row| row.action.is_some());
@@ -422,8 +452,8 @@ impl<B: Backend> Renderer<B> {
 
     fn draw(
         &mut self,
-        lines: &[Line],
-        streaming: &[Line],
+        lines: &[Entry],
+        streaming: &[Entry],
         live: &[Line],
         cursor: (usize, usize),
     ) -> Result<(), B::Error> {
@@ -438,7 +468,7 @@ impl<B: Backend> Renderer<B> {
             history.append(lines, columns);
             history.streaming = streaming
                 .iter()
-                .flat_map(|line| wrap_line(line, columns))
+                .flat_map(|entry| entry.rows(columns))
                 .collect();
             let height = live.len().min(area.height as usize);
             let available = area.height as usize - height;
@@ -508,7 +538,7 @@ fn content_area(area: Rect, inset: u16) -> Rect {
 /// Finished conversation text, with mutable task records in reserved slots.
 #[derive(Default)]
 struct History {
-    lines: Vec<Line>,
+    lines: Vec<Entry>,
     rows: Vec<TextRow>,
     streaming: Vec<TextRow>,
     starts: Vec<usize>,
@@ -662,6 +692,7 @@ impl History {
     fn selected_text(&self, selection: &Selection) -> String {
         let (start, end) = selection.ordered();
         let mut text = String::new();
+        let mut first = true;
         for at in start.0..=end.0 {
             let Some(row) = self
                 .rows
@@ -670,12 +701,17 @@ impl History {
             else {
                 break;
             };
-            if at > start.0 && !row.wrapped {
+            if row.ornament {
+                continue;
+            }
+            if !first && !row.wrapped {
                 text.truncate(text.trim_end_matches(' ').len());
                 text.push('\n');
             }
+            first = false;
             if let Some(mut columns) = selection.columns(at) {
-                // Hanging indentation is display padding, not source text.
+                // Margins and hanging indentation are display padding, not
+                // source text.
                 columns.start = columns.start.max(row.indent);
                 text.push_str(&cells(&row.line, columns));
             }
@@ -750,7 +786,7 @@ impl History {
         self.top = (top < bottom).then_some(top);
     }
 
-    fn append(&mut self, lines: &[Line], columns: usize) {
+    fn append(&mut self, lines: &[Entry], columns: usize) {
         let columns = columns.max(1);
         if columns != self.columns {
             self.dirty = Some(0);
@@ -824,6 +860,7 @@ impl History {
                         line: ellipsize(&row.text, left),
                         wrapped: false,
                         indent: 0,
+                        ornament: false,
                     }]
                 } else {
                     wrap_indented(&row.text, left, indent)
@@ -849,7 +886,7 @@ impl History {
             }
         } else {
             let mut column = 0;
-            for line in wrap_line(&self.lines[id], columns) {
+            for line in self.lines[id].rows(columns) {
                 let length = width(&line.line).saturating_sub(line.indent);
                 self.rows.push(line);
                 self.anchors.push(Anchor {
@@ -895,12 +932,19 @@ impl Selection {
     }
 }
 
-/// A displayed row and the padding added when its source line wraps.
+/// A displayed row of an entry.
 #[derive(Clone)]
-struct TextRow {
-    line: Line,
-    wrapped: bool,
-    indent: usize,
+pub struct TextRow {
+    pub line: Line,
+    /// Whether the row goes on from the one before it, wrapped from the
+    /// same line of text: copying joins them.
+    pub wrapped: bool,
+    /// The columns at its start that are padding, not text: a margin, or
+    /// the indentation of a wrapped row. Copying leaves them out.
+    pub indent: usize,
+    /// Whether the row is decoration only, such as a rule: copying leaves
+    /// it out.
+    pub ornament: bool,
 }
 
 /// Keeps the trailing disclosure visible when a result needs shortening.
@@ -931,7 +975,11 @@ fn wrap_line(line: &Line, columns: usize) -> Vec<TextRow> {
     wrap_indented(line, columns, continuation_indent(line, columns))
 }
 
-fn wrap_indented(line: &Line, columns: usize, indent: usize) -> Vec<TextRow> {
+/// Wraps a line into rows at most `columns` wide, breaking after spaces
+/// where possible, each row after the first padded by `indent`. No
+/// character is dropped, and more text at the end of the line only ever
+/// changes the last row.
+pub fn wrap_indented(line: &Line, columns: usize, indent: usize) -> Vec<TextRow> {
     let graphemes: Vec<_> = line
         .iter()
         .flat_map(|span| span.styled_graphemes(Style::default()))
@@ -971,6 +1019,7 @@ fn wrap_indented(line: &Line, columns: usize, indent: usize) -> Vec<TextRow> {
             line: row,
             wrapped: !rows.is_empty(),
             indent: padding,
+            ornament: false,
         });
         if end == graphemes.len() {
             break;
@@ -1301,6 +1350,21 @@ mod tests {
 
     use super::*;
 
+    impl<B: Backend> Renderer<B> {
+        /// Draws as `draw` does, with lines for the entries.
+        fn draw_lines(
+            &mut self,
+            lines: &[Line],
+            streaming: &[Line],
+            live: &[Line],
+            cursor: (usize, usize),
+        ) -> Result<(), B::Error> {
+            let entries =
+                |lines: &[Line]| -> Vec<Entry> { lines.iter().cloned().map(Entry::Line).collect() };
+            self.draw(&entries(lines), &entries(streaming), live, cursor)
+        }
+    }
+
     #[test]
     fn inspection_scrolls_separately_while_the_conversation_keeps_arriving() {
         let mut renderer = Renderer::new(TestBackend::new(20, 8)).unwrap();
@@ -1308,9 +1372,11 @@ mod tests {
             .map(|i| vec![span(format!("message-{i:02}"))])
             .collect();
         let live = vec![vec![span("unfinished draft")]];
-        renderer.draw(&conversation, &[], &live, (0, 5)).unwrap();
+        renderer
+            .draw_lines(&conversation, &[], &live, (0, 5))
+            .unwrap();
         renderer.history.scroll(-10);
-        renderer.draw(&[], &[], &live, (0, 5)).unwrap();
+        renderer.draw_lines(&[], &[], &live, (0, 5)).unwrap();
         let before = buffer_text(renderer.terminal.backend().buffer());
 
         let mut details: Vec<_> = (0..30)
@@ -1319,7 +1385,7 @@ mod tests {
         renderer.set_work(&test_rows(&details), 20, true);
         renderer.work_focused = true;
         renderer
-            .draw(
+            .draw_lines(
                 &[vec![span("arrived")]],
                 &[vec![span("partial")]],
                 &live,
@@ -1338,12 +1404,12 @@ mod tests {
         );
 
         renderer.focused().scroll(5);
-        renderer.draw(&[], &[], &live, (0, 5)).unwrap();
+        renderer.draw_lines(&[], &[], &live, (0, 5)).unwrap();
         details[6] = vec![span("changed detail")];
         renderer.set_work(&test_rows(&details), 20, true);
         renderer.work_focused = true;
         renderer
-            .draw(
+            .draw_lines(
                 &[vec![span("complete")]],
                 &[vec![span("next")]],
                 &live,
@@ -1357,12 +1423,12 @@ mod tests {
 
         renderer.work = None;
         renderer
-            .draw(&[], &[vec![span("next")]], &live, (0, 5))
+            .draw_lines(&[], &[vec![span("next")]], &live, (0, 5))
             .unwrap();
         assert_eq!(buffer_text(renderer.terminal.backend().buffer()), before);
         renderer.history.scroll(isize::MAX);
         renderer
-            .draw(&[], &[vec![span("next")]], &live, (0, 5))
+            .draw_lines(&[], &[vec![span("next")]], &live, (0, 5))
             .unwrap();
         let latest = buffer_text(renderer.terminal.backend().buffer());
         assert!(latest.contains("arrived"));
@@ -1383,23 +1449,23 @@ mod tests {
             vec![span("tail-3")],
         ];
         let live = vec![vec![span("draft")]];
-        renderer.draw(&lines, &[], &live, (0, 2)).unwrap();
+        renderer.draw_lines(&lines, &[], &live, (0, 2)).unwrap();
         renderer.history.top = Some(2);
         renderer.set_work(&test_rows(&vec![vec![span("detail")]; 20]), 8, true);
         renderer.work_focused = true;
-        renderer.draw(&[], &[], &live, (0, 2)).unwrap();
+        renderer.draw_lines(&[], &[], &live, (0, 2)).unwrap();
         renderer.focused().scroll(10);
         renderer.terminal.backend_mut().resize(4, 5);
-        renderer.draw(&[], &[], &live, (0, 2)).unwrap();
+        renderer.draw_lines(&[], &[], &live, (0, 2)).unwrap();
         renderer.set_work(&test_rows(&[vec![span("short")]]), 4, true);
-        renderer.draw(&[], &[], &live, (0, 2)).unwrap();
+        renderer.draw_lines(&[], &[], &live, (0, 2)).unwrap();
         assert!(
             buffer_text(renderer.terminal.backend().buffer())
                 .lines()
                 .any(|line| line.trim() == "t")
         );
         renderer.work = None;
-        renderer.draw(&[], &[], &live, (0, 2)).unwrap();
+        renderer.draw_lines(&[], &[], &live, (0, 2)).unwrap();
         assert!(buffer_text(renderer.terminal.backend().buffer()).starts_with("ijkl\n"));
     }
 
@@ -1410,15 +1476,15 @@ mod tests {
             .map(|i| vec![span(format!("entry-{i:02}"))])
             .collect();
         let live = vec![vec![span("draft")], vec![span("footer")]];
-        renderer.draw(&lines, &[], &live, (0, 3)).unwrap();
+        renderer.draw_lines(&lines, &[], &live, (0, 3)).unwrap();
         assert!(buffer_text(renderer.terminal.backend().buffer()).contains("entry-29"));
 
         renderer.history.scroll(-2);
-        renderer.draw(&[], &[], &live, (0, 3)).unwrap();
+        renderer.draw_lines(&[], &[], &live, (0, 3)).unwrap();
         let before = buffer_text(renderer.terminal.backend().buffer());
         let added = vec![vec![span("entry-30")]];
         renderer
-            .draw(&added, &[vec![span("streaming")]], &live, (0, 3))
+            .draw_lines(&added, &[vec![span("streaming")]], &live, (0, 3))
             .unwrap();
         assert_eq!(buffer_text(renderer.terminal.backend().buffer()), before);
         assert_eq!(
@@ -1428,7 +1494,7 @@ mod tests {
 
         renderer.history.scroll(isize::MAX);
         renderer
-            .draw(&[], &[vec![span("streaming")]], &live, (0, 3))
+            .draw_lines(&[], &[vec![span("streaming")]], &live, (0, 3))
             .unwrap();
         assert!(renderer.history.top.is_none());
         let after = buffer_text(renderer.terminal.backend().buffer());
@@ -1448,17 +1514,17 @@ mod tests {
             vec![span("tail-3")],
         ];
         renderer
-            .draw(&lines, &[], &[vec![span("draft")]], (0, 2))
+            .draw_lines(&lines, &[], &[vec![span("draft")]], (0, 2))
             .unwrap();
         renderer.history.top = Some(2);
         renderer.terminal.backend_mut().resize(4, 5);
         renderer
-            .draw(&[], &[], &[vec![span("edit")]], (0, 2))
+            .draw_lines(&[], &[], &[vec![span("edit")]], (0, 2))
             .unwrap();
         assert!(buffer_text(renderer.terminal.backend().buffer()).starts_with("ijkl\n"));
         renderer.terminal.backend_mut().resize(8, 5);
         renderer
-            .draw(&[], &[], &[vec![span("draft")]], (0, 2))
+            .draw_lines(&[], &[], &[vec![span("draft")]], (0, 2))
             .unwrap();
         assert!(buffer_text(renderer.terminal.backend().buffer()).starts_with("ijklmnop\n"));
     }
@@ -1471,14 +1537,14 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ");
         renderer
-            .draw(&[vec![span("  "), span(text)]], &[], &[], (0, 0))
+            .draw_lines(&[vec![span("  "), span(text)]], &[], &[], (0, 0))
             .unwrap();
         renderer.history.top = Some(10);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&[], &[], &[], (0, 0)).unwrap();
         let before = buffer_text(renderer.terminal.backend().buffer());
         let word = before.split_whitespace().next().unwrap();
         renderer.terminal.backend_mut().resize(14, 6);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&[], &[], &[], (0, 0)).unwrap();
         let after = buffer_text(renderer.terminal.backend().buffer());
         assert!(after.lines().next().unwrap().contains(word));
     }
@@ -1487,11 +1553,13 @@ mod tests {
     fn resizing_the_input_keeps_history_and_removes_old_draft_rows() {
         let mut renderer = Renderer::new(TestBackend::new(20, 8)).unwrap();
         renderer
-            .draw(&[vec![span("saved")]], &[], &[], (0, 0))
+            .draw_lines(&[vec![span("saved")]], &[], &[], (0, 0))
             .unwrap();
         for height in [2, 6, 3, 8, 1] {
             let live = vec![vec![span("draft")]; height];
-            renderer.draw(&[], &[], &live, (height - 1, 3)).unwrap();
+            renderer
+                .draw_lines(&[], &[], &live, (height - 1, 3))
+                .unwrap();
             let backend = renderer.terminal.backend();
             assert_eq!(
                 buffer_text(backend.buffer()).matches("draft").count(),
@@ -1508,13 +1576,13 @@ mod tests {
     fn streaming_lines_are_replaced_and_committed_once() {
         let mut renderer = Renderer::new(TestBackend::new(20, 6)).unwrap();
         renderer
-            .draw(&[], &[vec![span("partial")]], &[], (0, 0))
+            .draw_lines(&[], &[vec![span("partial")]], &[], (0, 0))
             .unwrap();
         renderer
-            .draw(&[], &[vec![span("complete")]], &[], (0, 0))
+            .draw_lines(&[], &[vec![span("complete")]], &[], (0, 0))
             .unwrap();
         renderer
-            .draw(
+            .draw_lines(
                 &[vec![span("complete")]],
                 &[vec![span("next")]],
                 &[],
@@ -1542,9 +1610,9 @@ mod tests {
         }];
         rows.extend(test_rows(&lines));
         renderer.set_work(&rows, 30, true);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&[], &[], &[], (0, 0)).unwrap();
         renderer.work.as_mut().unwrap().scroll(12);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&[], &[], &[], (0, 0)).unwrap();
         let before = buffer_text(renderer.terminal.backend().buffer());
         let mut changed = vec![
             rows[0].clone(),
@@ -1558,7 +1626,7 @@ mod tests {
         ];
         changed.extend(rows.into_iter().skip(1));
         renderer.set_work(&changed, 30, true);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&[], &[], &[], (0, 0)).unwrap();
         assert_eq!(buffer_text(renderer.terminal.backend().buffer()), before);
     }
 
@@ -1572,22 +1640,22 @@ mod tests {
         );
         rows[0].action = Some(1);
         renderer.set_work(&rows, 30, false);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&[], &[], &[], (0, 0)).unwrap();
         renderer.work.as_mut().unwrap().scroll(10);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&[], &[], &[], (0, 0)).unwrap();
         let before = buffer_text(renderer.terminal.backend().buffer());
         assert!(before.contains("output-00"));
         assert!(before.contains("output-11"));
         rows[39].text = vec![span("new output")];
         renderer.set_work(&rows, 30, false);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&[], &[], &[], (0, 0)).unwrap();
         assert_eq!(buffer_text(renderer.terminal.backend().buffer()), before);
         // A plan can expand the tree around an inspected call.
         renderer.set_work(&rows, 30, true);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&[], &[], &[], (0, 0)).unwrap();
         assert_eq!(buffer_text(renderer.terminal.backend().buffer()), before);
         renderer.terminal.backend_mut().resize(24, 14);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&[], &[], &[], (0, 0)).unwrap();
         let resized = buffer_text(renderer.terminal.backend().buffer());
         assert!(resized.contains("output-00"));
         assert!(resized.contains("output-11"));
@@ -1626,17 +1694,17 @@ mod tests {
         rows.extend(output);
         renderer.set_work(&rows, 40, true);
         renderer.work_current = Some(1);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&[], &[], &[], (0, 0)).unwrap();
         let visible = buffer_text(renderer.terminal.backend().buffer());
         assert!(visible.contains("current command"));
         assert!(visible.contains("output-19"));
 
         renderer.work.as_mut().unwrap().scroll(-10);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&[], &[], &[], (0, 0)).unwrap();
         let before = buffer_text(renderer.terminal.backend().buffer());
         rows.last_mut().unwrap().text = vec![span("new output")];
         renderer.set_work(&rows, 40, true);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&[], &[], &[], (0, 0)).unwrap();
         assert_eq!(buffer_text(renderer.terminal.backend().buffer()), before);
     }
 
@@ -1671,12 +1739,12 @@ mod tests {
         output[0].action = Some(1);
         rows.extend(output);
         renderer.set_work(&rows, 80, true);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&[], &[], &[], (0, 0)).unwrap();
         renderer.work.as_mut().unwrap().select(1);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&[], &[], &[], (0, 0)).unwrap();
         assert!(buffer_text(renderer.terminal.backend().buffer()).contains("selected command"));
         renderer.terminal.backend_mut().resize(45, 14);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&[], &[], &[], (0, 0)).unwrap();
         assert!(buffer_text(renderer.terminal.backend().buffer()).contains("selected command"));
     }
 
@@ -1701,15 +1769,15 @@ mod tests {
             },
         );
         renderer.set_work(&rows, 30, true);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&[], &[], &[], (0, 0)).unwrap();
         renderer.work.as_mut().unwrap().scroll(10);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&[], &[], &[], (0, 0)).unwrap();
         let buffer = buffer_text(renderer.terminal.backend().buffer());
         assert_eq!(buffer.matches("command").count(), 1);
         assert!(buffer.contains("output-10"));
         assert_eq!(renderer.work.as_ref().unwrap().context, Some(1));
         renderer.work.as_mut().unwrap().scroll(isize::MIN);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&[], &[], &[], (0, 0)).unwrap();
         let buffer = buffer_text(renderer.terminal.backend().buffer());
         assert_eq!(buffer.matches("command").count(), 1);
         assert_eq!(renderer.work.as_ref().unwrap().context, None);
@@ -1721,17 +1789,17 @@ mod tests {
         let lines: Vec<_> = (0..40)
             .map(|i| vec![span(format!("entry-{i:02}"))])
             .collect();
-        renderer.draw(&lines, &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&lines, &[], &[], (0, 0)).unwrap();
         renderer.history.scroll(-10);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&[], &[], &[], (0, 0)).unwrap();
         let before = buffer_text(renderer.terminal.backend().buffer());
         renderer
             .history
             .replace(1, &test_rows(&vec![vec![span("detail")]; 30]));
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&[], &[], &[], (0, 0)).unwrap();
         assert_eq!(buffer_text(renderer.terminal.backend().buffer()), before);
         renderer.history.replace(1, &[]);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&[], &[], &[], (0, 0)).unwrap();
         assert_eq!(buffer_text(renderer.terminal.backend().buffer()), before);
     }
 
@@ -1757,7 +1825,7 @@ mod tests {
             vec![span("abcdefghijkl")],
             vec![span("end")],
         ];
-        renderer.draw(&lines, &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&lines, &[], &[], (0, 0)).unwrap();
         // From "two" to "end", across "abcdefghijkl" wrapped in two rows.
         let selection = Selection {
             anchor: (3, 2),
@@ -1774,7 +1842,7 @@ mod tests {
         assert_eq!(renderer.history.selected_text(&partial), "ghij");
 
         renderer.history.selection = Some(partial);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&[], &[], &[], (0, 0)).unwrap();
         let buffer = renderer.terminal.backend().buffer();
         let reversed = |x, y| {
             buffer[(x, y)]
@@ -1791,7 +1859,7 @@ mod tests {
         renderer.inset = 2;
         let streaming = [vec![span("  alpha beta gamma delta")]];
         renderer
-            .draw(&[vec![span("before")]], &streaming, &[], (0, 0))
+            .draw_lines(&[vec![span("before")]], &streaming, &[], (0, 0))
             .unwrap();
         let last = renderer.history.total - 1;
         let end = width(&renderer.history.streaming.last().unwrap().line) - 1;
@@ -1802,10 +1870,65 @@ mod tests {
             renderer.history.selected_text(selection),
             "alpha beta gamma delta"
         );
-        renderer.draw(&[], &streaming, &[], (0, 0)).unwrap();
+        renderer.draw_lines(&[], &streaming, &[], (0, 0)).unwrap();
         let buffer = renderer.terminal.backend().buffer();
         assert!(buffer[(4, 1)].modifier.contains(Modifier::REVERSED));
         assert!(!buffer[(1, 1)].modifier.contains(Modifier::REVERSED));
+    }
+
+    /// A reply's Markdown as the shell adds it to the conversation.
+    fn markdown(text: &str) -> Vec<Entry> {
+        let (blocks, _) = crate::markdown::parse(text, true);
+        blocks.into_iter().map(|block| block.entry(2)).collect()
+    }
+
+    #[test]
+    fn copying_a_code_block_gives_its_code_alone() {
+        let mut renderer = Renderer::new(TestBackend::new(24, 12)).unwrap();
+        let reply =
+            "Run **this**:\n```sh\nfor f in *.rs; do\n    wc -l \"$f\"\ndone\n```\nand wait";
+        renderer.draw(&markdown(reply), &[], &[], (0, 0)).unwrap();
+        let rows = renderer.history.rows.len();
+        // From the rule at the head of the code to its last line, margins
+        // and all.
+        let code = Selection {
+            anchor: (1, 0),
+            head: (rows - 2, 23),
+        };
+        assert_eq!(
+            renderer.history.selected_text(&code),
+            "for f in *.rs; do\n    wc -l \"$f\"\ndone"
+        );
+        let all = Selection {
+            anchor: (0, 0),
+            head: (rows - 1, 23),
+        };
+        assert_eq!(
+            renderer.history.selected_text(&all),
+            "Run this:\nfor f in *.rs; do\n    wc -l \"$f\"\ndone\nand wait"
+        );
+    }
+
+    #[test]
+    fn resizing_lays_a_finished_reply_out_again() {
+        let reply = "- an item of a list that is long enough to wrap\n\n\
+                     | name | what it is |\n|---|---|\n| alpha | the first letter of them |\n\n\
+                     ```\ncode stays\n```";
+        let mut renderer = Renderer::new(TestBackend::new(60, 30)).unwrap();
+        renderer.draw(&markdown(reply), &[], &[], (0, 0)).unwrap();
+        let wide = renderer.history.rows.len();
+        for columns in [24, 60] {
+            renderer.terminal.backend_mut().resize(columns, 30);
+            renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+            let rows = &renderer.history.rows;
+            assert!(rows.iter().all(|row| width(&row.line) <= columns as usize));
+            let text = buffer_text(renderer.terminal.backend().buffer());
+            for word in ["wrap", "alpha", "letter", "them", "code stays"] {
+                assert!(text.contains(word), "{word} at {columns} columns:\n{text}");
+            }
+            // The table narrows to fit, and comes back when there is room.
+            assert_eq!(rows.len() == wide, columns == 60);
+        }
     }
 
     #[test]
@@ -1826,7 +1949,7 @@ mod tests {
         renderer.set_work(&rows, 20, true);
         renderer.work.as_mut().unwrap().top = Some(6);
         renderer
-            .draw(&[vec![span("conversation")]], &[], &[], (0, 0))
+            .draw_lines(&[vec![span("conversation")]], &[], &[], (0, 0))
             .unwrap();
         let work = renderer.work.as_mut().unwrap();
         let y = work.area.y as usize;
@@ -1851,10 +1974,10 @@ mod tests {
         let lines: Vec<_> = (0..70_000)
             .map(|i| vec![span(format!("entry-{i}"))])
             .collect();
-        renderer.draw(&lines, &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&lines, &[], &[], (0, 0)).unwrap();
         assert!(buffer_text(renderer.terminal.backend().buffer()).contains("entry-69999"));
         renderer.history.scroll(isize::MIN);
-        renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&[], &[], &[], (0, 0)).unwrap();
         assert!(buffer_text(renderer.terminal.backend().buffer()).starts_with("entry-0\n"));
     }
 
@@ -1862,7 +1985,7 @@ mod tests {
     fn wrapping_keeps_graphemes_and_styles() {
         let mut renderer = Renderer::new(TestBackend::new(4, 4)).unwrap();
         let line = vec![span("ab界").light_red(), span("e\u{301}xyz").bold()];
-        renderer.draw(&[line], &[], &[], (0, 0)).unwrap();
+        renderer.draw_lines(&[line], &[], &[], (0, 0)).unwrap();
         let buffer = renderer.terminal.backend().buffer();
         assert_eq!(buffer[(2, 0)].symbol(), "界");
         assert_eq!(buffer[(0, 1)].symbol(), "e\u{301}");
@@ -1879,7 +2002,7 @@ mod tests {
         let mut renderer = Renderer::new(TestBackend::new(12, 3)).unwrap();
         let live: Vec<_> = (0..10).map(|i| vec![span(format!("row-{i}"))]).collect();
         for row in 0..10 {
-            renderer.draw(&[], &[], &live, (row, 2)).unwrap();
+            renderer.draw_lines(&[], &[], &live, (row, 2)).unwrap();
             let backend = renderer.terminal.backend();
             let cursor = backend.cursor_position();
             assert!(cursor.y < 3);
