@@ -150,12 +150,12 @@ pub fn ready(kind: Kind, model: Model) -> bool {
 }
 
 /// Whether `kind` is a provider of `model`: on this machine the ones with
-/// weights, at Cerebras Qwen3.8-27B, and on the user's own server and at
-/// the other hosts any.
+/// weights, at Cerebras Qwen3.8-27B and the preview Inkling 2 Small, and
+/// on the user's own server and at the other hosts any.
 pub fn runs(kind: Kind, model: Model) -> bool {
     match kind {
         Kind::Local => model.weights().is_some(),
-        Kind::Cerebras => model == Model::Qwen27b,
+        Kind::Cerebras => matches!(model, Model::Qwen27b | Model::InklingSmall),
         Kind::OpenRouter | Kind::Vercel | Kind::Endpoint => true,
     }
 }
@@ -677,6 +677,23 @@ mod tests {
             );
             let text = ask(harness, prompt);
             assert!(text.contains(label), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn inkling_2_small_runs_at_cerebras_and_the_other_models_do_not() {
+        assert!(runs(Kind::Cerebras, Model::Qwen27b));
+        assert!(runs(Kind::Cerebras, Model::InklingSmall));
+        for model in [
+            Model::Qwen35b,
+            Model::Qwen4Max,
+            Model::QwenMax,
+            Model::InklingMini,
+        ] {
+            assert!(
+                !runs(Kind::Cerebras, model),
+                "{model} does not run at Cerebras"
+            );
         }
     }
 
