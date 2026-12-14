@@ -1,0 +1,69 @@
+window.dwim {
+  background: #18191b;
+  color: #e5e5e8;
+  font-family: sans-serif;
+  font-size: 13px;
+}
+window.dwim headerbar {
+  background: #151618;
+  color: #a1a1ab;
+  border-bottom: 1px solid #ffffff12;
+  box-shadow: none;
+  min-height: 48px;
+  padding: 0 8px 0 20px;
+}
+window.dwim headerbar .brand { color: #e5e5e8; font-weight: 600; }
+window.dwim .directory { font-size: 11px; }
+window.dwim .directory image { -gtk-icon-size: 13px; }
+window.dwim textview, window.dwim textview text {
+  background: transparent;
+  color: #e5e5e8;
+}
+window.dwim textview text selection { background: #645887; color: white; }
+window.dwim .user-message {
+  padding: 13px 16px;
+  border-radius: 8px;
+  background: #222326;
+}
+window.dwim .assistant-name { font-size: 12px; font-weight: 600; }
+window.dwim .mark { color: #b4a9e5; }
+window.dwim .welcome { margin-top: 100px; margin-bottom: 60px; }
+window.dwim .welcome .mark { font-size: 24px; margin-bottom: 16px; }
+window.dwim .welcome-title { font-size: 23px; font-weight: 400; }
+window.dwim .muted { color: #a1a1ab; }
+window.dwim .small { font-size: 11px; color: #85858f; }
+window.dwim .completion { font-size: 10px; color: #85858f; }
+window.dwim expander { color: #a1a1ab; font-size: 11px; }
+window.dwim expander title { padding: 3px 0; }
+window.dwim expander arrow { min-width: 12px; min-height: 12px; color: #85858f; }
+window.dwim .thought textview text, window.dwim .note textview text { color: #a1a1ab; }
+window.dwim .tool-list { border-left: 1px solid #ffffff12; padding-left: 17px; margin: 10px 0 6px 6px; }
+window.dwim .tool-output { background: #151618; border-radius: 6px; margin-top: 8px; }
+window.dwim .tool-output text { color: #a1a1ab; }
+window.dwim .activity-summary { font-size: 12px; }
+window.dwim spinner { color: #b4a9e5; min-width: 13px; min-height: 13px; }
+window.dwim .composer {
+  background: #1e1f22;
+  border: 1px solid #ffffff12;
+  border-radius: 9px;
+  padding: 12px 14px 10px;
+}
+window.dwim .composer:focus-within { border-color: #b4a9e580; }
+window.dwim .composer textview { font-size: 12px; }
+window.dwim .placeholder { color: #85858f; font-size: 12px; }
+window.dwim .model, window.dwim .status { color: #85858f; font-size: 10px; }
+window.dwim button.submit {
+  background: #e5e5e8;
+  color: #18191b;
+  border: none;
+  border-radius: 6px;
+  box-shadow: none;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+}
+window.dwim button.submit image { -gtk-icon-size: 14px; }
+window.dwim button.submit:disabled { background: #424348; color: #222326; }
+window.dwim button.submit:hover { background: #fff; }
+window.dwim .hint { color: #85858f; font-size: 9px; }
+window.dwim button.recovery { font-size: 11px; padding: 4px 10px; min-height: 24px; }
