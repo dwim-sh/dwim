@@ -161,8 +161,8 @@ const UNATTENDED: &str = "<system-reminder>No one will read your replies until t
 const STEPS_PROMPT: &str = "You have made many tool calls in this turn without replying, and the tools are off until the user's next message. Reply now with what you have done, what you found, and what remains, in a few sentences.";
 
 /// What ends a thought that runs to the thinking budget before the model
-/// has called a tool in the turn, in the model's voice, as Qwen3's own
-/// thinking budget ends one, but to check rather than to answer: Qwen3's
+/// has called a tool in the turn, in the model's voice, as Qwen's own
+/// thinking budget ends one, but to check rather than to answer: Qwen's
 /// "give the solution based on the thinking directly now" has the model
 /// answer from a thought that, on SWE-bench's django-11797, was most often
 /// recalling how the code works, when a read or a run would have told it.
@@ -243,9 +243,7 @@ fn instructions(model: Model, set: Toolset) -> String {
     let mut instructions = match (set, model) {
         (Toolset::Python, _) => python(),
         (Toolset::Separate, Model::InklingMini | Model::InklingSmall) => INKLING.to_string(),
-        (Toolset::Separate, Model::Qwen27b | Model::Qwen35b | Model::QwenMax | Model::Qwen4Max) => {
-            qwen()
-        }
+        (Toolset::Separate, Model::Qwen35b | Model::Qwen4Max) => qwen(),
     };
     instructions.push_str("\n- Run builds and tests directly, without piping to head or tail or redirecting output to a file: the user watches the output live, and the tool already limits long results. Read the captured output file if you need to inspect more after the command ends.");
     instructions
@@ -2101,8 +2099,8 @@ mod tests {
             "{outputs:?}"
         );
         let fed = fed(&harness);
-        let results = fed.find("<tool_response>").expect("no results were fed");
-        assert_eq!(fed.matches("<tool_response>").count(), 2, "{fed}");
+        let results = fed.find("<|im_start|>tool").expect("no results were fed");
+        assert_eq!(fed.matches("<|im_start|>tool").count(), 2, "{fed}");
         assert!(results < fed.find("what happened?").unwrap(), "{fed}");
         fs::remove_dir_all(dir).unwrap();
     }
@@ -2579,7 +2577,7 @@ mod tests {
             "{told:?}"
         );
         assert_eq!(told[2], "checked\n[exit code 0]");
-        for result in results(Model::Qwen27b) {
+        for result in results(Model::Qwen35b) {
             assert!(!result.contains("<system-reminder>"), "{result}");
         }
     }
@@ -2613,7 +2611,7 @@ mod tests {
         );
 
         let mut plain = harness(&scripts, 100_000, "");
-        plain.set_model(Model::Qwen27b);
+        plain.set_model(Model::Qwen35b);
         send(&mut plain, "go");
         assert!(fed(&plain).contains("# Environment"));
         assert!(!fed(&plain).contains(RULES));
@@ -3141,23 +3139,24 @@ mod tests {
 
     #[test]
     fn opens_the_prompt_with_the_line_for_the_effort() {
-        // As the model's template does: a line for xhigh and for low, and
-        // one for high, ahead of the tools, and none for medium.
+        // A line for xhigh, for high and for low, ahead of the tools, and
+        // none for medium.
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let inkling = Model::InklingMini;
         assert!(
-            system_prompt(dir, Model::Qwen27b, Some(Effort::Medium), Toolset::Separate)
+            system_prompt(dir, inkling, Some(Effort::Medium), Toolset::Separate)
                 .starts_with("# Tools\n")
         );
         // A host writes the line itself, so its prompt is given none.
-        assert!(
-            system_prompt(dir, Model::Qwen27b, None, Toolset::Separate).starts_with("# Tools\n")
-        );
+        for model in [inkling, Model::Qwen35b] {
+            assert!(system_prompt(dir, model, None, Toolset::Separate).starts_with("# Tools\n"));
+        }
         for (effort, word) in [
             (Effort::Xhigh, "xhigh"),
             (Effort::High, "high"),
             (Effort::Low, "low"),
         ] {
-            let prompt = system_prompt(dir, Model::Qwen27b, Some(effort), Toolset::Separate);
+            let prompt = system_prompt(dir, inkling, Some(effort), Toolset::Separate);
             let line = format!("Reasoning effort is set to {word}.");
             assert!(prompt.starts_with(&line), "{prompt}");
             assert!(prompt.contains(".\n\n# Tools\n"));
@@ -3181,14 +3180,14 @@ mod tests {
     #[test]
     fn describes_the_project() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let prompt = system_prompt(dir, Model::Qwen27b, Some(Effort::Medium), Toolset::Separate);
+        let prompt = system_prompt(dir, Model::Qwen35b, None, Toolset::Separate);
         assert!(prompt.starts_with("# Tools\n"));
         assert!(
             prompt.contains("<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\"")
         );
         assert!(prompt.contains("\n{\"type\": \"function\", \"function\": {\"name\": \"read\""));
         assert!(prompt.contains(CALLING));
-        assert!(prompt.contains(&instructions(Model::Qwen27b, Toolset::Separate)));
+        assert!(prompt.contains(&instructions(Model::Qwen35b, Toolset::Separate)));
         // The tools' limits as the tools have them.
         assert!(prompt.contains(&format!("a page of up to {} numbered lines", read::PAGE)));
         assert!(prompt.contains(&format!("running after {} seconds", bash::TIMEOUT)));

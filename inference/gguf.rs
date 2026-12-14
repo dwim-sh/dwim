@@ -462,8 +462,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("test.gguf");
         let meta = [
-            ("general.architecture", Value::Str("qwen35".into())),
-            ("qwen35.block_count", Value::U32(2)),
+            ("general.architecture", Value::Str("qwen4exp".into())),
+            ("qwen4exp.block_count", Value::U32(2)),
             ("list", Value::Array(vec![Value::I32(-1), Value::I32(1)])),
             ("scale", Value::F32(0.5)),
         ];
@@ -479,8 +479,8 @@ mod tests {
         write(&path, &meta, &tensors).unwrap();
 
         let g = Gguf::open(&path).unwrap();
-        assert_eq!(g.str("general.architecture").unwrap(), "qwen35");
-        assert_eq!(g.u32("qwen35.block_count").unwrap(), 2);
+        assert_eq!(g.str("general.architecture").unwrap(), "qwen4exp");
+        assert_eq!(g.u32("qwen4exp.block_count").unwrap(), 2);
         assert_eq!(g.f32("scale").unwrap(), 0.5);
         assert_eq!(g.array("list").unwrap()[0].as_i64(), Some(-1));
         assert!(g.u32("missing").is_err());

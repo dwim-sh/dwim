@@ -34,9 +34,11 @@
 //! in the model, and stays in the file on the host: a token reads the few
 //! rows it hashes to.
 //!
-//! The file stores the value heads of linear attention in llama.cpp's
-//! order, as `qwen35` says, and they are put back the same way. It ends
-//! with a layer that predicts the token after the next, which is not
+//! The file stores the value heads of linear attention in the order
+//! llama.cpp's kernels want, in which value head `h` shares key head
+//! `h % n_k`; they are put back into the checkpoint's order, in which value
+//! head `h` shares key head `h / (n_v / n_k)`, as the loader reads them. It
+//! ends with a layer that predicts the token after the next, which is not
 //! loaded: the model does not draft.
 
 use std::{collections::HashMap, sync::Arc};
@@ -49,10 +51,7 @@ use crate::{
         float::{from_f16, to_bf16},
         quant,
     },
-    inference::{
-        Gguf, LanguageModel, Memory, Result, gguf, quants,
-        qwen35::{rope_table, untile, untiled},
-    },
+    inference::{Gguf, LanguageModel, Memory, Result, gguf, quants},
     model::gguf::Value,
 };
 
@@ -1403,6 +1402,30 @@ fn load_linear<D: Device, F: FnMut(usize, usize)>(
     })
 }
 
+/// The elements of `n_v` heads of `per_head` elements each, in the
+/// checkpoint's grouped order, where head `h` shares key head
+/// `h / (n_v / n_k)`, as indices into the tiled order llama.cpp keeps the
+/// value heads in, where head `j` shares key head `j % n_k`.
+fn untiled(n_k: usize, n_v: usize, per_head: usize) -> Vec<usize> {
+    let rep = n_v / n_k;
+    (0..n_v)
+        .flat_map(|h| {
+            let j = (h % rep) * n_k + h / rep;
+            (0..per_head).map(move |i| j * per_head + i)
+        })
+        .collect()
+}
+
+/// Reorders `n_v` heads of `per_head` elements each from the tiled order
+/// into the checkpoint's grouped order, as [`untiled`] says.
+fn untile<T: Clone>(data: &[T], n_k: usize, n_v: usize, per_head: usize) -> Vec<T> {
+    assert_eq!(data.len(), n_v * per_head);
+    untiled(n_k, n_v, per_head)
+        .into_iter()
+        .map(|i| data[i].clone())
+        .collect()
+}
+
 /// Loads what mixes the table of n-grams in.
 fn load_ngrams<D: Device, F: FnMut(usize, usize)>(
     l: &mut Loader<'_, D, F>,
@@ -2035,6 +2058,23 @@ impl<D: Device> Sequence<D> {
     }
 }
 
+/// The cosines and sines of the angles rotary position embeddings rotate
+/// by, laid out as [`Device::rope`] expects, for positions up to `max_len`
+/// and `rot_dim` rotated elements per head. Each pair of elements rotates at
+/// its own frequency.
+fn rope_table(max_len: usize, rot_dim: usize, theta: f32) -> Vec<f32> {
+    let half = rot_dim / 2;
+    let mut table = Vec::with_capacity(max_len * rot_dim);
+    for pos in 0..max_len {
+        for i in 0..half {
+            let freq = 1.0 / theta.powf((2 * i) as f32 / rot_dim as f32);
+            let (sin, cos) = (pos as f32 * freq).sin_cos();
+            table.extend([cos, sin]);
+        }
+    }
+    table
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -2551,5 +2591,15 @@ mod tests {
         let text = String::from_utf8_lossy(&text);
         eprintln!("completion: {text:?}");
         assert!(text.starts_with(" Paris"), "{text:?}");
+    }
+
+    #[test]
+    fn untiling_puts_value_heads_back_by_key_head() {
+        // Tiled: head j shares key head j % 2; grouped: head h shares h / 3.
+        let tiled: Vec<u32> = vec![0, 1, 0, 1, 0, 1];
+        let grouped = untile(&tiled, 2, 6, 1);
+        assert_eq!(grouped, [0, 0, 0, 1, 1, 1]);
+        let tiled: Vec<u32> = (0..6).collect();
+        assert_eq!(untile(&tiled, 2, 6, 1), [0, 2, 4, 1, 3, 5]);
     }
 }

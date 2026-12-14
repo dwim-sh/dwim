@@ -6,7 +6,7 @@
 //! ```json
 //! {
 //!   "disabled_providers": ["local"],
-//!   "endpoint": { "url": "http://localhost:8080", "model": "Qwen/Qwen3.8-27B" }
+//!   "endpoint": { "url": "http://localhost:8080", "model": "Qwen/Qwen4-35B-A3B" }
 //! }
 //! ```
 
@@ -141,7 +141,7 @@ mod tests {
         let path = dir.join("config.json");
         let server = Address {
             url: "http://localhost:8080".to_string(),
-            model: Some("Qwen/Qwen3.8-27B".to_string()),
+            model: Some("Qwen/Qwen4-35B-A3B".to_string()),
         };
         let mut config = Config::default();
         config.set_endpoint(Some(server.clone()));

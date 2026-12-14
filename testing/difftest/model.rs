@@ -102,10 +102,7 @@ const PIECES: &[usize] = &[1, 2, 7, 8, 9, 31, 32, 33, 64];
 const CONTINUATION: usize = 32;
 
 /// Largest KL divergence of the GPU's next-token distribution from the
-/// CPU's. On an RX 5700 XT under RADV, the GPU is at most 1.1e-5 off.
-const MAX_KL: f64 = 1e-3;
-
-/// The same for Inkling, whose router picks each token's experts: a sum
+/// CPU's for Inkling, whose router picks each token's experts: a sum
 /// that comes out the other way in its last bit rounds a key in the
 /// caches differently, and enough of those tip which expert is the
 /// eighth, after which the two runs are of slightly different networks.
@@ -220,7 +217,6 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<bool> {
     let max_kl = match named {
         Model::InklingMini | Model::InklingSmall => MAX_KL_ROUTED,
         Model::Qwen35b | Model::Qwen4Max => MAX_KL_QWEN4,
-        Model::Qwen27b | Model::QwenMax => MAX_KL,
     };
     let mut gpu = arch::load(gguf, None, Gpu::new()?, 4096, |_, _| {})?;
     let mut agreed = true;

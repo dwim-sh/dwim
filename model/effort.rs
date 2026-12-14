@@ -3,20 +3,12 @@
 use std::str::FromStr;
 
 /// How much the model reasons before it replies, as its chat template
-/// asks for it: Qwen's template opens the system prompt with a line for
-/// an effort of `xhigh`, its default, or `low`, and with none for
-/// `medium`. It has no `high`, which Inkling's has, and is its default:
-/// the line for it here is dwim's own, in the words of the template's
-/// others, and what Qwen makes of it is not measured. Low unless set
-/// (medium for Inkling 2 Mini), for the briefest thoughts the template asks
-/// for, which a thought ended at the thinking budget cuts short the
-/// least. PrismML's
-/// known issues for Bonsai, its ternary build of the model, advise
-/// `medium` instead, as "about as accurate" as `xhigh` when the output is
-/// limited and thinking "noticeably less", and find that `low` "used
-/// about as many tokens as the default `xhigh`"; those figures are not
-/// measured here (huggingface.co/prism-ml/Ternary-Bonsai-2-27B-gguf,
-/// KNOWN_ISSUES.md).
+/// asks for it. The system prompt opens with a line for the effort, and
+/// with none for `medium`: Qwen4's template has lines of its own, and
+/// Inkling's format takes the line here out of the prompt and writes the
+/// effort its own way. Low unless set (medium for Inkling 2 Mini), for
+/// the briefest thoughts the template asks for, which a thought ended at
+/// the thinking budget cuts short the least.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Effort {
     Xhigh,
@@ -36,7 +28,8 @@ impl Effort {
         }
     }
 
-    /// The line the template opens the system prompt with, if any.
+    /// The line the system prompt opens with for the effort, if any, where
+    /// the model's template has none of its own.
     pub const fn instruction(self) -> Option<&'static str> {
         match self {
             Effort::Xhigh => Some(
