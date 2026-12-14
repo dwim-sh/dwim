@@ -778,13 +778,13 @@ fn messages(chat: &Chat) -> (Vec<Value>, Vec<Value>) {
 }
 
 /// A call the model made, as a message carries one, answered to as `id`.
-/// One that cannot be read as a call goes as a call of no tool, with what
-/// was written as its argument, so that its result still has a call to
-/// answer to.
+/// One that cannot be read as a call, or names no tool, goes as a call of
+/// no tool, with what was written as its argument, so that its result
+/// still has a call to answer to: hosts refuse a call with an empty name.
 fn call((written, id): (&String, &String)) -> Value {
     let (name, arguments) = match ToolCall::parse(written) {
-        Ok(call) => (call.name, call.arguments),
-        Err(_) => ("invalid".to_string(), json!({ "written": written })),
+        Ok(call) if !call.name.trim().is_empty() => (call.name, call.arguments),
+        _ => ("invalid".to_string(), json!({ "written": written })),
     };
     json!({
         "id": id,
@@ -1548,5 +1548,28 @@ mod tests {
             assert_eq!(result["tool_call_id"], call["id"]);
         }
         assert_eq!(messages[4]["content"], "fn main() {}");
+    }
+
+    #[test]
+    fn a_call_that_names_no_tool_goes_with_a_name() {
+        let written = r#"{"name": "", "arguments": {"command": "ls"}}"#.to_string();
+        let chat = Chat {
+            system: "Be brief.".to_string(),
+            turns: vec![
+                Turn::User("What is here?".to_string()),
+                Turn::Reply {
+                    text: String::new(),
+                    calls: vec![written.clone()],
+                    thought: String::new(),
+                },
+                Turn::Results(vec!["error: unknown tool".to_string()]),
+            ],
+        };
+        let (messages, _) = messages(&chat);
+        let function = &messages[2]["tool_calls"][0]["function"];
+        assert_eq!(function["name"], "invalid");
+        let arguments: Value =
+            serde_json::from_str(function["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(arguments, json!({ "written": written }));
     }
 }
