@@ -1,5 +1,6 @@
 mod cmd;
 mod config;
+mod markdown;
 mod opts;
 mod session;
 mod stderr;
