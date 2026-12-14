@@ -206,6 +206,13 @@ a reminder to make the change it has found and check it, or to say what it
 still needs to find out.
 .SS The session
 .TP
+.B \-\-gtk
+Open the GTK desktop interface in the current directory. Requires a build
+with the optional gtk feature and GTK 4. Uses the same model options,
+configuration, credentials and transcripts as the terminal interface.
+A prompt on the command line is sent once the model is ready. Enter sends
+a message, Shift+Enter adds a line, and Escape stops the current turn.
+.TP
 .BI \-\-shell " program"
 Run the model's shell commands through
 .I program
