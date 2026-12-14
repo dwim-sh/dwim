@@ -29,7 +29,6 @@ use crossterm::{
         LeaveAlternateScreen,
     },
 };
-use dwim::sys;
 use ratatui::{
     Frame, Terminal,
     backend::{Backend, CrosstermBackend},
@@ -38,6 +37,8 @@ use ratatui::{
     text::{Line as TextLine, Span},
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::sys;
 
 /// A line of styled text.
 pub type Line = Vec<Span<'static>>;
@@ -1878,7 +1879,7 @@ mod tests {
 
     /// A reply's Markdown as the shell adds it to the conversation.
     fn markdown(text: &str) -> Vec<Entry> {
-        let (blocks, _) = crate::markdown::parse(text, true);
+        let (blocks, _) = crate::ui::tui::markdown::parse(text, true);
         blocks.into_iter().map(|block| block.entry(2)).collect()
     }
 

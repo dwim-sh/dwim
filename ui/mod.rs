@@ -4,6 +4,8 @@ pub mod config;
 #[cfg(feature = "gtk")]
 pub mod gtk;
 pub mod session;
+pub mod tui;
+pub mod units;
 pub mod worker;
 
 use std::path::Path;

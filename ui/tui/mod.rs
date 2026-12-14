@@ -3,8 +3,10 @@
 //! stays responsive while it downloads, loads, and generates.
 
 mod activity;
+mod markdown;
 mod picker;
 mod providers;
+pub mod screen;
 mod slash;
 mod view;
 
@@ -24,7 +26,9 @@ use std::{
 use crossterm::event::{
     self, Event as Key, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
-use dwim::{
+use ratatui::{layout::Rect, style::Stylize};
+
+use crate::{
     harness::{self, Event, Transcript},
     model::{Device, Model, Size},
     providers::{
@@ -35,20 +39,15 @@ use dwim::{
     sys::browser,
     tools::plan::Plan,
     ui::{
+        config::{self, Config},
+        session::{self, Settings},
         tilde,
         worker::{Reply, Request, Worker},
     },
 };
-use ratatui::{layout::Rect, style::Stylize};
-
-use crate::{
-    config::{self, Config},
-    markdown,
-    session::{self, Settings},
-    tui::{self, Entry, Input, Line, Screen, span},
-};
 
 use picker::{Logins, Picker, Providers};
+use screen::{Entry, Input, Line, Screen, span};
 use slash::Command;
 use view::Segment;
 
@@ -440,8 +439,8 @@ impl App {
                         }
                     }
                     Key::Paste(text) => match &mut self.key_entry {
-                        Some(entry) => entry.paste(&tui::sanitize(&text)),
-                        None => self.input.insert(&tui::sanitize(&text)),
+                        Some(entry) => entry.paste(&screen::sanitize(&text)),
+                        None => self.input.insert(&screen::sanitize(&text)),
                     },
                     Key::Mouse(mouse) => match mouse.kind {
                         MouseEventKind::ScrollUp => self.scroll(false, mouse.row as usize),
@@ -1231,7 +1230,7 @@ impl App {
     fn echo(&mut self, message: &str) {
         let (columns, _) = self.screen.size();
         self.lines.push(Line::new().into());
-        for (i, line) in tui::wrap(message, columns.saturating_sub(2))
+        for (i, line) in screen::wrap(message, columns.saturating_sub(2))
             .into_iter()
             .enumerate()
         {
@@ -1504,7 +1503,7 @@ impl App {
             self.finish();
             self.segment = segment;
         }
-        let text = tui::sanitize(text);
+        let text = screen::sanitize(text);
         // The model tends to open with blank lines.
         let text = if self.reply.is_empty() {
             text.trim_start()
@@ -1566,7 +1565,7 @@ impl App {
             let entries = blocks.into_iter().map(|block| block.entry(2)).collect();
             return (entries, finished);
         }
-        let lines = tui::wrap(&self.reply, self.reply_width);
+        let lines = screen::wrap(&self.reply, self.reply_width);
         let finished = if done { lines.len() } else { lines.len() - 1 };
         let entries = lines
             .into_iter()
@@ -1669,7 +1668,7 @@ impl App {
         }
         let working = self.working();
         if let Some(message) = &self.redirect {
-            for (i, text) in tui::wrap(message, columns.saturating_sub(4))
+            for (i, text) in screen::wrap(message, columns.saturating_sub(4))
                 .into_iter()
                 .enumerate()
             {
@@ -1831,10 +1830,10 @@ impl App {
             (None, Some(provider)) => format!("{provider}/{}", self.model),
             (None, None) => String::new(),
         };
-        let width = |text: &str| tui::width(&vec![span(text)]);
+        let width = |text: &str| screen::width(&vec![span(text)]);
         if !action.is_empty() {
-            let action = tui::truncate(&vec![span(action)], columns);
-            let action_width = tui::width(&action);
+            let action = screen::truncate(&vec![span(action)], columns);
+            let action_width = screen::width(&action);
             let right = if width(&left) + action_width + width(&right) + 4 <= columns {
                 right
             } else {
@@ -1842,8 +1841,8 @@ impl App {
             };
             let gap = if right.is_empty() { 0 } else { 2 };
             let start = columns - action_width - width(&right) - gap;
-            let mut line = tui::truncate(&vec![span(left).dark_gray()], start.saturating_sub(2));
-            line.push(span(" ".repeat(start - tui::width(&line))));
+            let mut line = screen::truncate(&vec![span(left).dark_gray()], start.saturating_sub(2));
+            line.push(span(" ".repeat(start - screen::width(&line))));
             line.extend(action.into_iter().map(|span| span.light_cyan()));
             if !right.is_empty() {
                 line.push(span(format!("  {right}")).dark_gray());
@@ -1862,7 +1861,7 @@ impl App {
             _ if loading.is_some() => format!("  {right}"),
             _ => left,
         };
-        tui::truncate(&vec![span(line).dark_gray()], columns)
+        screen::truncate(&vec![span(line).dark_gray()], columns)
     }
 
     /// What the model is doing while it's busy: a frame of the spinner,

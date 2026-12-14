@@ -1,16 +1,13 @@
 mod cmd;
-mod markdown;
 mod opts;
 mod stderr;
-mod tui;
-mod units;
 
 use std::error::Error;
 
-use dwim::ui::{config, session};
+use dwim::ui::{config, session, tui};
 
 use crate::{
-    cmd::{bench, download, once, serve, shell},
+    cmd::{bench, download, once, serve},
     config::Config,
     opts::{Command, Opts},
 };
@@ -50,7 +47,7 @@ fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
         Command::Download => download::run(&settings),
         Command::Bench => bench::run(&settings),
         Command::Serve => serve::run(&settings),
-        Command::Shell => shell::run(settings, opts.thinking, opts.transcript.as_deref()),
+        Command::Shell => tui::run(settings, opts.thinking, opts.transcript.as_deref()),
         Command::Gtk(prompt) => {
             #[cfg(feature = "gtk")]
             {

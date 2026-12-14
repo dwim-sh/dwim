@@ -1,8 +1,6 @@
 //! The slash commands: what the user can ask of the shell itself.
 
-use dwim::ui::worker::ServerAction;
-
-use crate::opts;
+use crate::ui::{session::budget, worker::ServerAction};
 
 /// A slash command, as the user types it after the slash.
 pub enum Command {
@@ -46,7 +44,7 @@ impl Command {
             ("thinking-budget", None) => Ok(Command::ThinkingBudget),
             ("thinking-budget", Some(tokens)) => tokens
                 .parse()
-                .map(|tokens| Command::SetThinkingBudget(opts::budget(tokens)))
+                .map(|tokens| Command::SetThinkingBudget(budget(tokens)))
                 .map_err(|_| {
                     "/thinking-budget takes a number of tokens, or 0 for no cap".to_string()
                 }),

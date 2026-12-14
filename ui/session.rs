@@ -70,6 +70,12 @@ impl Settings {
     }
 }
 
+/// A thinking budget as the command line and the `/thinking-budget`
+/// command give it: a number of tokens, or 0 for no limit.
+pub fn budget(tokens: usize) -> Option<usize> {
+    (tokens > 0).then_some(tokens)
+}
+
 /// The session the harness runs on: a conversation at whichever provider
 /// the model runs at.
 pub type Session = Conversation<Any>;

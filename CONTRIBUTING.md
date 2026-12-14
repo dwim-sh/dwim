@@ -21,7 +21,7 @@ development libraries installed, `make install` detects them through
 `pkg-config` and includes the GUI. `make install GTK=0` forces a terminal-only
 build. For development, use `cargo build --features gtk` and run
 `./target/debug/dwim --gtk` in a project directory. The terminal
-interface stays in `cli`; both use the configuration, session setup, and
+interface stays in `ui/tui`; both use the configuration, session setup, and
 model worker in `ui`. Check the GTK build with
 `cargo clippy --features gtk --all-targets -- -D warnings`. Its widget
 tests need a display; run them with

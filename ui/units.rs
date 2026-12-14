@@ -1,7 +1,7 @@
 //! Sizes as the command line shows them, in words: bytes, and the
 //! model's size and its context.
 
-use dwim::model::Size;
+use crate::model::Size;
 
 /// `size` as words: the memory the model takes, and the tokens of context
 /// and the memory they take.

@@ -37,11 +37,15 @@ in one program. One package: `lib.rs` is the library, `cli/` and
 ## Layout
 
 - `cli/` - the `dwim` command: options, and `cmd/`, what it does, a
-  module each: the shell, `once`, `serve`, `bench`, `download`
-- `ui/` - what the interfaces share: `config` (what is kept in
+  module each: `once`, `serve`, `bench`, `download`
+- `ui/` - the interfaces and what they share: `config` (what is kept in
   `config.json`), `session` (the settings a session runs with, and
-  opening it), `worker` (the thread that has the session); and `gtk/`,
-  the desktop interface `dwim --gtk` opens, built with `--features gtk`
+  opening it), `worker` (the thread that has the session), `units`
+  (sizes and counts as text); `tui/`, the terminal shell `dwim` opens
+  (`screen` is its drawing and key handling, `markdown` renders replies,
+  and `picker`, `slash`, `view`, `activity` the shell's parts); and
+  `gtk/`, the desktop interface `dwim --gtk` opens, built with
+  `--features gtk`
 - `harness/` - the agent: system prompt (includes this file), tool loop,
   the plan of the work, compaction, thinking budget, transcript
 - `providers/` - where a session's model runs: `Provider` is a model

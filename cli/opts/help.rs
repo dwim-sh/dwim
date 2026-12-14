@@ -6,10 +6,10 @@ use std::collections::BTreeMap;
 use dwim::{
     inference::Loaded,
     model::{Device, Size},
+    ui::{tui::screen, units},
 };
 
 use super::device;
-use crate::{tui, units};
 
 /// The headings `--help` lists the options under, each with its options by
 /// name. An option under none of them is left out of the help.
@@ -105,7 +105,7 @@ fn layout(output: &str, size: Option<Size>) -> String {
         );
     }
     let mut text = format!("{USAGE}\n\n");
-    for line in tui::wrap(ABOUT, WIDTH) {
+    for line in screen::wrap(ABOUT, WIDTH) {
         text.push_str(line);
         text.push('\n');
     }
@@ -118,7 +118,7 @@ fn layout(output: &str, size: Option<Size>) -> String {
                 continue;
             };
             let label = format!("  {usage}");
-            let mut lines = tui::wrap(description, WIDTH - COLUMN).into_iter();
+            let mut lines = screen::wrap(description, WIDTH - COLUMN).into_iter();
             if label.len() + 2 <= COLUMN {
                 let first = lines.next().unwrap_or("");
                 text.push_str(&format!("{label:<COLUMN$}{first}\n"));

@@ -20,7 +20,7 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
-use crate::tui::{self, Entry, Line, TextRow, span};
+use super::screen::{self, Entry, Line, TextRow, span};
 
 /// A piece of a reply that is laid out by itself.
 #[derive(Clone, Debug, PartialEq)]
@@ -111,9 +111,9 @@ pub fn layout(block: &Block, width: usize) -> Vec<TextRow> {
         Block::Blank => vec![row(Line::new(), 0)],
         Block::Text { lead, hang, body } => {
             // Deep nesting in a narrow terminal leaves half of it for text.
-            let lead = tui::truncate(lead, width / 2);
-            let hang = tui::truncate(hang, width / 2);
-            let room = width - tui::width(&lead).max(tui::width(&hang));
+            let lead = screen::truncate(lead, width / 2);
+            let hang = screen::truncate(hang, width / 2);
+            let room = width - screen::width(&lead).max(screen::width(&hang));
             let mut rows = Vec::new();
             for (i, line) in wrap(body, room).into_iter().enumerate() {
                 let prefix = if i == 0 { &lead } else { &hang };
@@ -122,7 +122,7 @@ pub fn layout(block: &Block, width: usize) -> Vec<TextRow> {
                 rows.push(TextRow {
                     line: text,
                     wrapped: i > 0,
-                    indent: if i == 0 { 0 } else { tui::width(&hang) },
+                    indent: if i == 0 { 0 } else { screen::width(&hang) },
                     ornament: false,
                 });
             }
@@ -138,7 +138,7 @@ pub fn layout(block: &Block, width: usize) -> Vec<TextRow> {
             let room = width - indent;
             text.push_str(&"─".repeat(room.saturating_sub(text.width())));
             let mut line = vec![span(" ".repeat(indent))];
-            line.extend(tui::truncate(&vec![dim(text)], room));
+            line.extend(screen::truncate(&vec![dim(text)], room));
             vec![TextRow {
                 line,
                 wrapped: false,
@@ -215,7 +215,7 @@ fn table(indent: usize, aligns: &[Align], rows: &[Vec<Line>], width: usize) -> V
         .map(|column| {
             rows.iter()
                 .filter_map(|row| row.get(column))
-                .map(tui::width)
+                .map(screen::width)
                 .max()
                 .unwrap_or(0)
                 .max(1)
@@ -258,7 +258,7 @@ fn table(indent: usize, aligns: &[Align], rows: &[Vec<Line>], width: usize) -> V
             let mut line = vec![span(" ".repeat(indent))];
             for (column, cell) in cells.iter().enumerate() {
                 let text = cell.get(part).cloned().unwrap_or_default();
-                let space = widths[column].saturating_sub(tui::width(&text));
+                let space = widths[column].saturating_sub(screen::width(&text));
                 let align = aligns.get(column).copied().unwrap_or(Align::Left);
                 let before = match align {
                     Align::Left => 0,
@@ -925,7 +925,7 @@ fn emphasize(pieces: &mut [Piece]) {
 
 /// Wraps a line into lines at most `width` wide.
 fn wrap(line: &Line, width: usize) -> Vec<Line> {
-    tui::wrap_indented(line, width.max(1), 0)
+    screen::wrap_indented(line, width.max(1), 0)
         .into_iter()
         .map(|row| row.line)
         .collect()
