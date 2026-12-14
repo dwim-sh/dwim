@@ -40,8 +40,9 @@ use ratatui::{layout::Rect, style::Stylize};
 
 use crate::{
     config::{self, Config},
+    markdown,
     session::{self, Settings},
-    tui::{self, Input, Line, Screen, span},
+    tui::{self, Entry, Input, Line, Screen, span},
 };
 
 use picker::{Logins, Picker, Providers};
@@ -372,7 +373,8 @@ struct App {
     loading: Duration,
     stats: harness::Stats,
     /// The part of the reply being generated, which part it is, the width
-    /// it is wrapped at, and how many of its lines are in the history.
+    /// a thought or a note is wrapped at, and how many of the part's
+    /// entries are in the history.
     reply: String,
     segment: Segment,
     reply_width: usize,
@@ -404,7 +406,7 @@ struct App {
     unheeded: bool,
     /// Lines waiting to join the conversation, and whether the last line
     /// added to it was blank.
-    lines: Vec<Line>,
+    lines: Vec<Entry>,
     blank: bool,
     worker: Worker,
 }
@@ -1079,10 +1081,13 @@ impl App {
             Ok(Some(path)) => self.signed_in_to(&openrouter::HOST, &path),
             Ok(None) => {}
             Err(e) => {
-                self.lines.push(vec![
-                    span("● ").light_red(),
-                    span(format!("error: signing in to OpenRouter: {e}")),
-                ]);
+                self.lines.push(
+                    vec![
+                        span("● ").light_red(),
+                        span(format!("error: signing in to OpenRouter: {e}")),
+                    ]
+                    .into(),
+                );
             }
         }
         true
@@ -1227,7 +1232,7 @@ impl App {
     /// Prints a message from the user into the conversation.
     fn echo(&mut self, message: &str) {
         let (columns, _) = self.screen.size();
-        self.lines.push(Line::new());
+        self.lines.push(Line::new().into());
         for (i, line) in tui::wrap(message, columns.saturating_sub(2))
             .into_iter()
             .enumerate()
@@ -1237,9 +1242,9 @@ impl App {
             } else {
                 span("  ")
             };
-            self.lines.push(vec![prompt, span(line)]);
+            self.lines.push(vec![prompt, span(line)].into());
         }
-        self.lines.push(Line::new());
+        self.lines.push(Line::new().into());
     }
 
     /// Asks the model's thread for `request`, a turn, starting a reply.
@@ -1289,28 +1294,28 @@ impl App {
                         self.start(Request::Message(message));
                     }
                     _ if self.interrupted => {
-                        self.lines.push(vec![span("  ⎿ Interrupted").dark_gray()]);
+                        self.lines
+                            .push(vec![span("  ⎿ Interrupted").dark_gray()].into());
                     }
                     _ => {}
                 }
             }
             Reply::Notice(text) => {
                 self.finish();
-                self.lines.push(vec![span(format!("● {text}")).dark_gray()]);
+                self.lines
+                    .push(vec![span(format!("● {text}")).dark_gray()].into());
             }
             Reply::ThinkingBudget(tokens) => {
                 self.thinking_budget = tokens;
                 self.finish();
-                self.lines.push(vec![
-                    span(format!("● {}", view::budget_set(tokens))).dark_gray(),
-                ]);
+                self.lines
+                    .push(vec![span(format!("● {}", view::budget_set(tokens))).dark_gray()].into());
             }
             Reply::Auto(auto) => {
                 self.auto = auto;
                 self.finish();
-                self.lines.push(vec![
-                    span(format!("● {}", view::auto_notice(auto))).dark_gray(),
-                ]);
+                self.lines
+                    .push(vec![span(format!("● {}", view::auto_notice(auto))).dark_gray()].into());
             }
             Reply::Model {
                 model,
@@ -1330,7 +1335,7 @@ impl App {
                 }
                 self.finish();
                 self.lines
-                    .push(vec![span(format!("● {notice}")).dark_gray()]);
+                    .push(vec![span(format!("● {notice}")).dark_gray()].into());
             }
             Reply::Error(e) => {
                 if self.work.active() {
@@ -1338,12 +1343,12 @@ impl App {
                 }
                 self.finish();
                 self.lines
-                    .push(vec![span("● ").light_red(), span(format!("error: {e}"))]);
+                    .push(vec![span("● ").light_red(), span(format!("error: {e}"))].into());
             }
             Reply::Unopened(e) => {
                 self.finish();
                 self.lines
-                    .push(vec![span("● ").light_red(), span(format!("error: {e}"))]);
+                    .push(vec![span("● ").light_red(), span(format!("error: {e}"))].into());
                 self.provider = None;
                 self.device_name = None;
                 self.size = None;
@@ -1430,12 +1435,12 @@ impl App {
             self.finish();
             if event == Event::Compacting {
                 self.lines
-                    .push(vec![span("● ").dark_gray(), span(notice).dark_gray()]);
+                    .push(vec![span("● ").dark_gray(), span(notice).dark_gray()].into());
                 self.status = Status::Reading(Instant::now());
             } else {
                 self.lines
-                    .push(vec![span(format!("  ⎿ {notice}")).dark_gray()]);
-                self.lines.push(Line::new());
+                    .push(vec![span(format!("  ⎿ {notice}")).dark_gray()].into());
+                self.lines.push(Line::new().into());
                 if let Event::Compacted { .. } = event {
                     self.status = Status::Reading(Instant::now());
                 }
@@ -1524,38 +1529,53 @@ impl App {
         self.reply.truncate(self.reply.trim_end().len());
         self.commit(true);
         if self.committed > 0 {
-            self.lines.push(Line::new());
+            self.lines.push(Line::new().into());
         }
         self.reply.clear();
         self.committed = 0;
     }
 
-    /// Prints the lines of the reply that are finished: all of them once the
-    /// reply is done, and otherwise all but the last, which may still grow.
-    /// Blank lines are held back until something follows them.
+    /// Prints what is finished of the part of the reply being generated:
+    /// all of it once the reply is done, and otherwise what more text
+    /// cannot change. Blank lines are held back until something follows
+    /// them.
     fn commit(&mut self, done: bool) {
         if self.segment == Segment::Thought && !self.verbose {
             return;
         }
-        let lines = tui::wrap(&self.reply, self.reply_width);
-        let end = if done { lines.len() } else { lines.len() - 1 };
-        let end = lines[..end]
+        let (entries, finished) = self.entries(done);
+        let end = entries[..finished]
             .iter()
-            .rposition(|line| !line.is_empty())
+            .rposition(|entry| !entry.is_blank())
             .map_or(0, |i| i + 1);
         if end > self.committed {
-            let segment = self.segment;
             let committed = self.committed;
-            self.lines.extend(
-                lines
-                    .into_iter()
-                    .enumerate()
-                    .take(end)
-                    .skip(committed)
-                    .map(|line| view::reply_line(segment, line)),
-            );
+            self.lines
+                .extend(entries.into_iter().take(end).skip(committed));
             self.committed = end;
         }
+    }
+
+    /// The part of the reply being generated as entries of the
+    /// conversation, and how many of them are finished. The reply itself
+    /// is Markdown, whose blocks lay themselves out: one is finished when
+    /// the text after it cannot change it, which the parser says. A
+    /// thought or a note is plain text wrapped in lines, finished but for
+    /// the last, which may still grow.
+    fn entries(&self, done: bool) -> (Vec<Entry>, usize) {
+        if self.segment == Segment::Text {
+            let (blocks, finished) = markdown::parse(&self.reply, done);
+            let entries = blocks.into_iter().map(|block| block.entry(2)).collect();
+            return (entries, finished);
+        }
+        let lines = tui::wrap(&self.reply, self.reply_width);
+        let finished = if done { lines.len() } else { lines.len() - 1 };
+        let entries = lines
+            .into_iter()
+            .enumerate()
+            .map(|line| view::aside_line(line).into())
+            .collect();
+        (entries, finished)
     }
 
     /// Runs a slash command that the shell answers by itself, printing
@@ -1621,7 +1641,7 @@ impl App {
 
     /// Adds finished lines to the conversation.
     fn say(&mut self, lines: &[Line]) {
-        self.lines.extend_from_slice(lines);
+        self.lines.extend(lines.iter().cloned().map(Entry::Line));
     }
 
     fn draw(&mut self) -> Result<(), Box<dyn Error>> {
@@ -1630,29 +1650,22 @@ impl App {
         self.sync_work();
         let mut streaming = Vec::new();
 
-        // The line of the reply still being generated. An empty reply has no
-        // line yet: after its thought, the model writes blank lines, or a
+        // What is not finished of the reply being generated. An empty reply
+        // has nothing yet: after its thought, the model writes blank lines, or a
         // tool call, which is shown only once it is complete, and a bullet
         // alone would stand for either.
         if matches!(self.status, Status::Generating { .. })
             && (self.segment == Segment::Text || self.verbose)
             && !self.reply.is_empty()
         {
-            let lines = tui::wrap(&self.reply, self.reply_width);
-            let segment = self.segment;
-            streaming.extend(
-                lines
-                    .into_iter()
-                    .enumerate()
-                    .skip(self.committed)
-                    .map(|line| view::reply_line(segment, line)),
-            );
+            let (entries, _) = self.entries(false);
+            streaming.extend(entries.into_iter().skip(self.committed));
         }
         let mut live = Vec::new();
         // A blank line between the conversation and the input box, unless
         // the conversation already ends in one: the message a reply is to,
         // and a tool's output, do.
-        let blank = self.lines.last().map_or(self.blank, Line::is_empty);
+        let blank = self.lines.last().map_or(self.blank, Entry::is_blank);
         if self.work.live() || !streaming.is_empty() || !blank {
             live.push(Line::new());
         }
@@ -1711,7 +1724,7 @@ impl App {
             live.push(vec![span(keys).dark_gray()]);
             let lines = std::mem::take(&mut self.lines);
             if let Some(last) = lines.last() {
-                self.blank = last.is_empty();
+                self.blank = last.is_blank();
             }
             self.screen.draw(&lines, &streaming, &live, cursor)?;
             return Ok(());
@@ -1753,7 +1766,7 @@ impl App {
 
         let lines = std::mem::take(&mut self.lines);
         if let Some(last) = lines.last() {
-            self.blank = last.is_empty();
+            self.blank = last.is_blank();
         }
         self.screen.draw(&lines, &streaming, &live, cursor)?;
         Ok(())
