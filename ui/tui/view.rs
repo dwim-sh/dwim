@@ -3,17 +3,17 @@
 
 use std::{fmt::Write, time::Duration};
 
-use dwim::{
-    model::{Device, Model, OnDisk, Size},
-    providers::{Kind, hosted::Host},
-    ui::tilde,
-};
 use ratatui::style::Stylize;
 
 use crate::{
-    cmd::shell::slash::COMMANDS,
-    tui::{self, Line, span},
-    units,
+    model::{Device, Model, OnDisk, Size},
+    providers::{Kind, hosted::Host},
+    ui::{tilde, units},
+};
+
+use super::{
+    screen::{self, Line, span},
+    slash::COMMANDS,
 };
 
 /// What the `/help` command says: the commands, and the keys.
@@ -244,7 +244,7 @@ pub fn report(
     let mut lines = vec![header];
     let mut first = true;
     for detail in details {
-        for text in tui::wrap(&detail, columns.saturating_sub(4)) {
+        for text in screen::wrap(&detail, columns.saturating_sub(4)) {
             let prefix = if first { "  ⎿ " } else { "    " };
             first = false;
             lines.push(vec![span(format!("{prefix}{text}")).dark_gray()]);

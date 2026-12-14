@@ -10,7 +10,10 @@ use dwim::{
     tools::Toolset,
 };
 
-use crate::{config::Config, session::Settings};
+use crate::{
+    config::Config,
+    session::{self, Settings},
+};
 
 /// A coding agent at the command line
 #[derive(FromArgs)]
@@ -163,7 +166,7 @@ impl Opts {
             device: self.device,
             context: self.context,
             sessions: self.sessions,
-            thinking_budget: budget(self.thinking_budget),
+            thinking_budget: session::budget(self.thinking_budget),
             steering: self.steering_off.unwrap_or_else(|| config.steering()),
             effort: self
                 .reasoning_effort
@@ -213,12 +216,6 @@ pub enum Command {
     Shell,
     /// Answer a prompt without the shell.
     Once(String),
-}
-
-/// A thinking budget as the command line and the `/thinking-budget`
-/// command give it: a number of tokens, or 0 for no limit.
-pub fn budget(tokens: usize) -> Option<usize> {
-    (tokens > 0).then_some(tokens)
 }
 
 /// A device as `--device` takes it.

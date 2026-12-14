@@ -11,14 +11,15 @@
 //! And the sign-in picker the `/login` command opens: the hosts, each with
 //! whether there is a key to it.
 
-use dwim::{
-    model::Model,
-    providers::{Kind, hosted::Host},
-};
 use ratatui::style::Stylize;
 use unicode_width::UnicodeWidthStr;
 
-use crate::tui::{Line, span};
+use crate::{
+    model::Model,
+    providers::{Kind, hosted::Host},
+};
+
+use super::screen::{Line, span};
 
 /// The providers and the models to pick from, and which the cursor is on.
 pub struct Picker {

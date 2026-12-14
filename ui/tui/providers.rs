@@ -2,7 +2,7 @@
 //! models each runs; for `/provider`, whether each is disabled; and for
 //! `/login`, the hosts and the keys to them.
 
-use dwim::{
+use crate::{
     model::Model,
     providers::{
         Kind, cerebras, endpoint,
@@ -10,13 +10,13 @@ use dwim::{
         openrouter, vercel,
     },
     sys::memory,
+    ui::{
+        config::Config,
+        session::{self, ready, runs},
+    },
 };
 
-use crate::{
-    cmd::shell::picker::{Account, Choice, Group},
-    config::Config,
-    session::{self, ready, runs},
-};
+use super::picker::{Account, Choice, Group};
 
 /// The providers a model can run at, each with the models it runs, for
 /// the model picker, and whether there are more that it cannot: one that
@@ -135,7 +135,7 @@ fn server_account() -> Account {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd::shell::picker::Picker;
+    use crate::ui::tui::picker::Picker;
 
     #[test]
     fn the_users_own_server_offers_the_model_it_serves_alone() {

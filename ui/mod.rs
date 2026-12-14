@@ -2,6 +2,8 @@
 
 pub mod config;
 pub mod session;
+pub mod tui;
+pub mod units;
 pub mod worker;
 
 use std::path::Path;

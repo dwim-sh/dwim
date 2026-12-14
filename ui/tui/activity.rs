@@ -3,13 +3,14 @@
 
 use std::{collections::BTreeMap, time::Instant};
 
-use dwim::tools::{
+use ratatui::style::Stylize;
+
+use crate::tools::{
     bash::Progress,
     plan::{Plan, Step},
 };
-use ratatui::style::Stylize;
 
-use crate::tui::{self, Entry, Line, Row, Screen, span};
+use super::screen::{self, Entry, Line, Row, Screen, span};
 
 const TAIL: usize = 5;
 
@@ -572,7 +573,7 @@ impl Task {
                 .lines()
                 .chain(step.changed.iter().map(String::as_str))
             {
-                rows.push(note(view.node, offset, 4, &tui::sanitize(line)));
+                rows.push(note(view.node, offset, 4, &screen::sanitize(line)));
                 offset += 1;
             }
             if let Some(check) = &step.check {
@@ -617,7 +618,7 @@ struct Tool {
 
 impl Tool {
     fn new(id: usize, step: Option<usize>, name: &str, detail: &str, open: bool) -> Self {
-        let detail = tui::sanitize(detail).replace('\n', " ");
+        let detail = screen::sanitize(detail).replace('\n', " ");
         let title = match name {
             "bash" => format!("$ {detail}"),
             "job" if !detail.is_empty() => detail,
@@ -641,7 +642,7 @@ impl Tool {
     }
 
     fn finish(&mut self, output: &str) {
-        self.output = tui::sanitize(output);
+        self.output = screen::sanitize(output);
         (self.status, self.failed) = outcome(&self.name, &self.output);
         self.running = false;
         if let Some(after) = output.split("goes on as job ").nth(1) {
@@ -690,7 +691,7 @@ impl Tool {
                 }
             } else {
                 for (i, line) in self.log.lines.iter().enumerate() {
-                    let text = tui::sanitize(&String::from_utf8_lossy(&line.bytes));
+                    let text = screen::sanitize(&String::from_utf8_lossy(&line.bytes));
                     rows.push(output_line(self.id, i + 1, indent, &text, line.stderr));
                 }
                 if !self.running {
@@ -812,7 +813,7 @@ fn allocate(next: &mut usize) -> usize {
 }
 
 fn plain(text: &str) -> String {
-    tui::sanitize(text)
+    screen::sanitize(text)
         .replace('`', "")
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -851,7 +852,7 @@ fn heading(id: usize, indent: usize, open: bool, text: Line) -> Row {
 }
 
 fn note(id: usize, offset: usize, indent: usize, text: &str) -> Row {
-    let text = span(format!("{}{}", " ".repeat(indent), tui::sanitize(text)));
+    let text = span(format!("{}{}", " ".repeat(indent), screen::sanitize(text)));
     Row {
         key: (id, offset),
         text: vec![text.dark_gray()],
@@ -924,7 +925,7 @@ mod tests {
     fn a_fast_exploration_call_keeps_its_preview_until_the_next_call_or_plan() {
         let mut work = Work::default();
         work.begin(false);
-        work.call("grep", "follow|scroll cli/tui.rs", false);
+        work.call("grep", "follow|scroll ui/tui/screen.rs", false);
         let first = work.tasks[0].tools[0].id;
         work.output("117: scroll\n135: follow\n214: append");
         let shown = |work: &Work, id| {
@@ -934,7 +935,7 @@ mod tests {
                 .any(|row| row.key.0 == id && row.key.1 > 0)
         };
         assert!(shown(&work, first));
-        work.call("read", "cli/tui.rs", false);
+        work.call("read", "ui/tui/screen.rs", false);
         assert!(!shown(&work, first));
         let second = work.tasks[0].tools[1].id;
         work.output("file content");
