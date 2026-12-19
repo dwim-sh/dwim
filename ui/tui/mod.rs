@@ -31,7 +31,7 @@ use crossterm::event::{
 use ratatui::{layout::Rect, style::Stylize, text::Span};
 
 use crate::{
-    harness::{self, Event, Transcript},
+    harness::{self, Event, Journal, Past, Saved, Transcript, journal},
     model::{Device, Model, Size},
     providers::{
         Kind, endpoint,
@@ -62,13 +62,20 @@ const TICK: Duration = Duration::from_millis(80);
 /// Runs the shell until the user quits, showing thinking and expanding
 /// new tool entries if `verbose` is set, or once /verbose is used, and
 /// keeping a transcript of the session in `transcript`, or a new file in
-/// the user's state directory.
+/// the user's state directory. The session goes on with `resumed`, the
+/// conversation of an earlier one, if there is one.
 pub fn run(
     settings: Settings,
     verbose: bool,
     transcript: Option<&Path>,
+    resumed: Option<Saved>,
 ) -> Result<(), Box<dyn Error>> {
     let log = Transcript::open(transcript)?;
+    // The journal goes beside the transcript, under the session's name,
+    // unless the transcript is a file the options name.
+    let beside = log.path().filter(|_| transcript.is_none());
+    let journal = Journal::open(beside, resumed);
+    let kept = journal.path().map(Path::to_path_buf);
     let transcript = log.path().map(Path::to_path_buf);
     let model = settings.model;
     let provider = session::provider(settings.provider, model)?;
@@ -77,7 +84,7 @@ pub fn run(
     let thinking_budget = settings.thinking_budget;
     let served = settings.served.as_ref().and_then(|served| served.model);
     let shell = settings.shell.clone();
-    let worker = Worker::spawn(settings, log);
+    let worker = Worker::spawn(settings, log, journal);
     let cwd = env::current_dir().unwrap_or_default();
     // The terminal is titled with the directory's name, which tells one
     // session from another on a row of tabs.
@@ -168,6 +175,12 @@ pub fn run(
     app.into_worker().finish(ready);
     if let Some(path) = transcript {
         println!("Transcript in {}", tilde(&path));
+    }
+    // A session nothing was said in leaves nothing to go on with.
+    if let Some(path) = kept
+        && path.metadata().is_ok_and(|file| file.len() > 0)
+    {
+        println!("Resume with dwim --resume {}", journal::session(&path));
     }
     result
 }
@@ -1427,6 +1440,7 @@ impl App {
                 self.ready = true;
                 self.status = Status::Idle;
             }
+            Reply::Past(past) => self.show_past(past),
             Reply::Reopened => self.status = Status::Reading(Instant::now()),
             Reply::Event(event) => self.event(event),
             Reply::Done(stats) => {
@@ -1519,6 +1533,35 @@ impl App {
             Reply::Failed(e) => return Err(e.into()),
         }
         Ok(())
+    }
+
+    /// Shows the conversation the session goes on with as it would have
+    /// come: each message, the reply to it, and the work between them,
+    /// folded. The messages can be recalled, as if sent from here.
+    fn show_past(&mut self, past: Vec<Past>) {
+        let status = mem::replace(&mut self.status, Status::Idle);
+        self.work.begin(false);
+        for item in past {
+            match item {
+                Past::Said(message) => {
+                    self.finish();
+                    self.work.finish(false);
+                    self.echo(&message);
+                    if self.history.last() != Some(&message) {
+                        self.history.push(message);
+                    }
+                    self.work.begin(false);
+                }
+                Past::Event(event) => self.event(event),
+            }
+        }
+        self.finish();
+        self.work.finish(false);
+        self.sync_work();
+        self.say(&view::notice(
+            "Resumed · the conversation goes on from here".to_string(),
+        ));
+        self.status = status;
     }
 
     /// Shows what the server is doing while the session waits on it.

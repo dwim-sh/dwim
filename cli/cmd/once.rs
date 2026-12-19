@@ -24,7 +24,7 @@ use std::{
 };
 
 use dwim::{
-    harness::{Event, Transcript},
+    harness::{Event, Journal, Saved, Transcript},
     ui::report::{Report, Reporter, State},
 };
 
@@ -41,6 +41,7 @@ pub fn run(
     prompt: &str,
     stats: bool,
     transcript: Option<&Path>,
+    resumed: Option<Saved>,
 ) -> Result<(), Box<dyn Error>> {
     let mut reporter = io::stderr().is_terminal().then(Reporter::without_bar);
     let mut tell = |state: State, message: &str| {
@@ -54,7 +55,7 @@ pub fn run(
         }
     };
     tell(State::Working, prompt);
-    let result = answer(settings, prompt, stats, transcript);
+    let result = answer(settings, prompt, stats, transcript, resumed);
     match &result {
         Ok(()) => tell(State::Done, prompt),
         Err(e) => tell(State::Error, &e.to_string()),
@@ -65,18 +66,21 @@ pub fn run(
 /// Answers `prompt` with the model, running the tools it calls, and returns
 /// once it replies with text alone, keeping a transcript of it in
 /// `transcript`, or a new file in the user's state directory; then reports
-/// where the time went, if `stats` asks for it.
+/// where the time went, if `stats` asks for it. The prompt follows
+/// `resumed`, the conversation of an earlier session, if there is one.
 fn answer(
     settings: &Settings,
     prompt: &str,
     stats: bool,
     transcript: Option<&Path>,
+    resumed: Option<Saved>,
 ) -> Result<(), Box<dyn Error>> {
     let started = Instant::now();
     let log = Transcript::open(transcript)?;
+    let journal = Journal::open(log.path().filter(|_| transcript.is_none()), resumed);
     let transcript = log.path().map(Path::to_path_buf);
     let mut stderr = Stderr::new();
-    let mut loaded = session::load(settings, log, move |status| stderr.report(&status))?;
+    let mut loaded = session::load(settings, log, journal, move |status| stderr.report(&status))?;
     if let Some(path) = transcript {
         eprintln!("transcript in {}", path.display());
     }

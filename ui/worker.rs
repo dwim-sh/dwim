@@ -14,7 +14,7 @@ use std::{
 };
 
 use crate::{
-    harness::{self, Event, Harness, Transcript},
+    harness::{self, Event, Harness, Journal, Past, Transcript},
     model::Model,
     providers::{
         Kind,
@@ -45,9 +45,11 @@ pub struct Worker {
 }
 
 impl Worker {
-    /// Starts the thread, which loads the model as `settings` have it and
-    /// keeps the session in `transcript`.
-    pub fn spawn(settings: Settings, transcript: Transcript) -> Self {
+    /// Starts the thread, which loads the model as `settings` have it,
+    /// keeps the session in `transcript` and its conversation in
+    /// `journal`, and goes on with the conversation the journal takes up,
+    /// if it does.
+    pub fn spawn(settings: Settings, transcript: Transcript, journal: Journal) -> Self {
         let (requests, requests_rx) = mpsc::channel();
         let (replies_tx, replies) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -56,7 +58,14 @@ impl Worker {
             let stop = stop.clone();
             move || {
                 let _done = done;
-                if let Err(e) = work(settings, transcript, requests_rx, &replies_tx, &stop) {
+                if let Err(e) = work(
+                    settings,
+                    transcript,
+                    journal,
+                    requests_rx,
+                    &replies_tx,
+                    &stop,
+                ) {
                     let _ = replies_tx.send(Reply::Failed(e.to_string()));
                 }
             }
@@ -139,6 +148,8 @@ pub enum ServerAction {
 pub enum Reply {
     /// What the server is doing while the session waits on it.
     Status(session::Status),
+    /// The conversation the session goes on with, as another left it.
+    Past(Vec<Past>),
     /// The model is ready for a message, and how long loading it took.
     Ready(Duration),
     /// The session is open on the server again, and goes on with what was
@@ -176,6 +187,7 @@ pub enum Reply {
 fn work(
     mut settings: Settings,
     transcript: Transcript,
+    journal: Journal,
     requests: Receiver<Request>,
     replies: &Sender<Reply>,
     stop: &AtomicBool,
@@ -184,7 +196,11 @@ fn work(
     let Some((session, system)) = open(&mut settings, &requests, replies)? else {
         return Ok(());
     };
-    let mut harness = session::harness(&settings, session, system, transcript)?;
+    let mut harness = session::harness(&settings, session, system, transcript, journal)?;
+    let past = harness.past();
+    if !past.is_empty() {
+        let _ = replies.send(Reply::Past(past));
+    }
     let _ = replies.send(Reply::Ready(loading.elapsed()));
     // Whether the session's server was stopped, so the next request that
     // needs the model opens it on another.

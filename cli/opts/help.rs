@@ -36,6 +36,8 @@ const GROUPS: &[(&str, &[&str])] = &[
     (
         "The session:",
         &[
+            "--continue",
+            "--resume",
             "--shell",
             "--stats",
             "--thinking",

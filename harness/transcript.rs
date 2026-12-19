@@ -82,12 +82,10 @@ impl Transcript {
                 ))
             });
         }
-        let file = Path::new("dwim")
-            .join("projects")
-            .join(project(&env::current_dir()?))
-            .join(Self::name());
-        let dirs = sys::dirs::state().into_iter().chain([env::temp_dir()]);
-        Ok(Self::create_first(dirs.map(|dir| dir.join(&file))))
+        let name = name();
+        Ok(Self::create_first(
+            folders()?.into_iter().map(|folder| folder.join(&name)),
+        ))
     }
 
     /// A transcript written to the first of `paths` that can be, with a
@@ -127,14 +125,6 @@ impl Transcript {
             start: Instant::now(),
             pending: None,
         }
-    }
-
-    /// A file name for the transcript of a session starting now in this
-    /// process: the time in UTC and the process ID, such as
-    /// `2026-10-01T093012-4242.jsonl`.
-    fn name() -> String {
-        let (date, time) = now();
-        format!("{date}T{}-{}.jsonl", time.replace(':', ""), process::id())
     }
 
     /// The file the transcript is written to, if there is one.
@@ -190,6 +180,13 @@ impl Transcript {
             "user",
             json!({ "text": message, "ahead": ahead, "tokens": tokens }),
         );
+    }
+
+    /// Records that the session goes on with another's conversation: how
+    /// many turns of it were read into the context, and the tokens they
+    /// took with the system prompt.
+    pub fn resumed(&mut self, turns: usize, tokens: usize) {
+        self.write("resumed", json!({ "turns": turns, "tokens": tokens }));
     }
 
     /// Gathers a piece of streamed text of `kind`: `thought`, `text`, or
@@ -411,6 +408,29 @@ impl Drop for Transcript {
     fn drop(&mut self) {
         self.flush();
     }
+}
+
+/// The folders the transcripts of sessions in the working directory go
+/// in, the one to try first first: the working directory's folder of the
+/// user's state directory, and the same folder of the temporary directory.
+pub fn folders() -> io::Result<Vec<PathBuf>> {
+    let folder = Path::new("dwim")
+        .join("projects")
+        .join(project(&env::current_dir()?));
+    Ok(sys::dirs::state()
+        .into_iter()
+        .chain([env::temp_dir()])
+        .map(|dir| dir.join(&folder))
+        .collect())
+}
+
+/// A file name for the transcript of a session starting now in this
+/// process: the time in UTC and the process ID, such as
+/// `2026-10-01T093012-4242.jsonl`. Without what it ends with, it is the
+/// session's name.
+pub fn name() -> String {
+    let (date, time) = now();
+    format!("{date}T{}-{}.jsonl", time.replace(':', ""), process::id())
 }
 
 /// A record as a line of JSON, timed from `start`.
