@@ -1,11 +1,12 @@
+<h1 align="center"><img src=".github/assets/hero.png" width="40" align="center" alt="dwim logo: a small robot sitting cross-legged, eyes closed, at peace"> dwim</h1>
+
+<p align="center"><b>A coding agent you control.</b></p>
+
+<p align="center">
+  <img src="https://dwim.sh/demo.gif" width="720" alt="A dwim session: the user types The tests fail. Fix slugify., the model reads the project, runs the tests and plans the fix in two steps, and replies that both tests pass now and what the bug in slugify.py was">
+</p>
+
 <div align="center">
-  <img src=".github/assets/hero.png" width="200" alt="dwim logo: a small robot sitting cross-legged, eyes closed, at peace">
-
-# dwim
-
-*Do what I mean.*
-
-**A coding agent you control.**
 
 The harness and local inference engine, in one Rust program. Local by
 default — no API key and nothing leaves your machine. Cloud on demand to
@@ -24,7 +25,7 @@ run inference via provider when you need it.
 > run it in a secure environment such as a sandbox, and keep the code you
 > ask it to work on committed or backed up.
 
-## Installation
+## Getting started
 
 To install the latest release:
 
@@ -50,6 +51,20 @@ Hugging Face cache, where `hf download` and other tools would put it, and
 used from there if one of them already did. `dwim --download` fetches it
 ahead of time.
 
+Run `dwim` in a project directory to start an interactive shell: type what you
+want, and the model reads files, runs commands, and answers.
+
+```console
+dwim
+```
+
+Or give the prompt on the command line — dwim answers it and exits, the reply
+on stdout and everything else on stderr, so it can be redirected to a file:
+
+```console
+dwim "Explain this codebase to me in one sentence." > summary.txt
+```
+
 ## Features
 
 - **Runs on your machine by default.** Inkling-2-Mini, 26B parameters
@@ -66,55 +81,53 @@ ahead of time.
 - **Doesn't ask before running commands.** Run it in a sandbox, such as a
   container or a virtual machine.
 
-## Using dwim
+## Cheat sheet
 
-Run `dwim` in a project directory. It opens a shell: type what you want, and
-the model reads files, runs commands, and answers.
-Page Up/Down or the mouse wheel scroll through the conversation while the
-input stays at the bottom. Ctrl+End returns to the latest output.
-Drag with the mouse to select text and copy it to the clipboard.
-Work appears in one area above the input. Before there are steps, it shows
-the current command. Once there are steps, the current step leads and its
-command appears underneath. Running shell commands stay yellow and show
-their last five output lines. Finished calls fold, including failed
-attempts; their exit status and output remain available in details.
-During exploration, the latest call's preview stays visible while the
-model reads its result. Replies always appear, with verbose mode off too.
-The current state—thinking, running a tool, or writing a reply—stays on
-one line above the input, outside the scrollable work details.
+**Keys**
 
-Press Ctrl+O, click “Ctrl+O details”, or type `/details` to expand the work.
-Open a step to see its calls, and a call to read its retained output.
-Ctrl+T opens the current command directly; Up/Down selects rows and Enter
-expands or folds them. Esc closes details before interrupting work. Your
-draft stays intact. `/verbose` shows or hides thinking.
+| Key | What it does |
+| --- | --- |
+| Ctrl+O | Expand or fold the work, its steps and calls |
+| Ctrl+T | Open the current command |
+| Esc | Close details, then interrupt work |
+| Ctrl+C | Interrupt work, stop a `!` command, or clear a line |
+| Ctrl+D | Exit, on an empty line |
+| Enter | Send the message |
+| Up/Down | Recall an earlier message, or select a row with details open |
 
-A line starting with `!` runs the rest of it as a shell command, without
-the model: `! ls -la` shows what the command printed once it is over, and
-the last lines it printed while it runs. The command runs in the directory
-the agent works in, through the same shell as the model's commands. Ctrl+C
-stops the command started last, the way it interrupts the model.
+**Commands**
 
-At an empty prompt, `!` switches to shell mode: every line you type is then
-a shell command, not a message to the model. Shell mode is marked by a
-yellow prompt, a `● Shell mode` line over the input box, and a footer that
-says `shell · ! exits`. Type `!` again at an empty prompt to switch back.
+| Command | What it does |
+| --- | --- |
+| `/model` | Pick the model and where it runs |
+| `/provider` | Enable or disable the providers |
+| `/login` | Sign in to a provider, or sign out |
+| `/verbose` | Show or hide thinking |
+| `/compact` | Compact the conversation now |
+| `/details` | Expand the work (`/steps` is an alias) |
+| `/auto on` | Go on by itself until it is done |
+| `/help` | List the commands and keys |
 
-Finished work folds into one record in the conversation. Its steps and
-output remain available when you start another task. If you are inspecting
-output when it finishes, the view stays open until you close it.
+**Flags**
 
-<div align="center">
-  <img src="https://dwim.sh/demo.gif" width="720" alt="A dwim session: the user types The tests fail. Fix slugify., the model reads the project, runs the tests and plans the fix in two steps, and replies that both tests pass now and what the bug in slugify.py was">
-</div>
+| Flag | What it does |
+| --- | --- |
+| `--model` | Which of the four models runs |
+| `--provider` | Where it runs: local, OpenRouter, Vercel's AI Gateway, Cerebras, or your own server |
+| `--device` | `gpu` (default), `cpu`, or the GPU through `cuda`, `vulkan` or `metal` |
+| `--context` | Tokens of conversation each session has room for |
+| `--download` | Download the model and print its path, then exit |
+| `--bench` | Time the model and print tokens a second |
+| `--serve` | Run the server in the foreground |
+| `--time-limit` | Seconds the work has |
+| `--tools` | `separate` (default), or `python` |
+| `--stats` | Print where the time went, for a one-shot prompt |
 
-To ask one thing and exit, give the prompt on the command line:
-
-```console
-dwim "Explain this codebase to me in one sentence."
-```
-
-The [docs](https://dwim.sh/docs/) have the rest.
+A line starting with `!` runs the rest of it as a shell command: `! ls -la`.
+At an empty prompt, `!` switches to shell mode, where every line is a shell
+command. Ctrl+C stops the command started last. The
+[manual](https://dwim.sh/docs/manual.html) has everything else: every key,
+every command, every file the shell keeps.
 
 ## Benchmarks
 
