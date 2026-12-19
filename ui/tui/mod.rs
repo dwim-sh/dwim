@@ -10,6 +10,7 @@ pub mod screen;
 mod shell;
 mod slash;
 mod view;
+mod welcome;
 
 use std::{
     env,
@@ -54,6 +55,7 @@ use screen::{Entry, Input, Line, Screen, span};
 use shell::Jobs;
 use slash::Command;
 use view::Segment;
+use welcome::{Entered, Fetched, Step, Welcome};
 
 /// How often the screen is redrawn while the model is busy, to animate the
 /// spinner.
@@ -62,7 +64,10 @@ const TICK: Duration = Duration::from_millis(80);
 /// Runs the shell until the user quits, showing thinking and expanding
 /// new tool entries if `verbose` is set, or once /verbose is used, and
 /// keeping a transcript of the session in `transcript`, or a new file in
-/// the user's state directory.
+/// the user's state directory. The first time dwim is used, with no
+/// provider named on the command line, the shell opens on a welcome in
+/// place of the screen, which asks where the model is to run, and loads
+/// none until it is told.
 pub fn run(
     settings: Settings,
     verbose: bool,
@@ -71,13 +76,18 @@ pub fn run(
     let log = Transcript::open(transcript)?;
     let transcript = log.path().map(Path::to_path_buf);
     let model = settings.model;
-    let provider = session::provider(settings.provider, model)?;
+    let first_run = settings.provider.is_none() && session::first_run();
+    let provider = if first_run {
+        None
+    } else {
+        session::provider(settings.provider, model)?
+    };
     let context = settings.context.unwrap_or(hosted::CONTEXT);
     let device = settings.device;
     let thinking_budget = settings.thinking_budget;
     let served = settings.served.as_ref().and_then(|served| served.model);
     let shell = settings.shell.clone();
-    let worker = Worker::spawn(settings, log);
+    let worker = Worker::spawn(settings, log, first_run);
     let cwd = env::current_dir().unwrap_or_default();
     // The terminal is titled with the directory's name, which tells one
     // session from another on a row of tabs.
@@ -103,6 +113,10 @@ pub fn run(
         logins: None,
         key_entry: None,
         signin: None,
+        welcome: None,
+        said: None,
+        fetching: None,
+        first_run,
         history: Vec::new(),
         recalled: None,
         status: match provider {
@@ -137,7 +151,9 @@ pub fn run(
         shell,
         worker,
     };
-    if provider.is_none() {
+    if first_run {
+        app.welcome = Some(providers::welcome(|kind| app.model_at(kind)));
+    } else if provider.is_none() {
         let config = Config::load()?;
         let (columns, _) = app.screen.size();
         let lines = view::nowhere(
@@ -202,6 +218,25 @@ impl KeyEntry {
         }
     }
 
+    /// What is asked for: where the server answers, or where a key to the
+    /// host is made.
+    fn hint(&self) -> String {
+        if self.address {
+            return "Where it answers the chat completions API, as http://localhost:8080"
+                .to_string();
+        }
+        match self.host.kind {
+            Kind::Endpoint => {
+                "Paste the key the server takes, or enter to go on without one".to_string()
+            }
+            Kind::Vercel => {
+                "Paste a key made in the Vercel dashboard, under AI Gateway".to_string()
+            }
+            Kind::Cerebras => "Paste a key made in the Cerebras cloud console".to_string(),
+            Kind::OpenRouter | Kind::Local => "Paste a key made in its settings".to_string(),
+        }
+    }
+
     /// The entry as rows, and which of them the cursor is on: whose key
     /// it is, where one is made, and the key so far, hidden but for how
     /// it starts and ends, with how long it is, and what was wrong with
@@ -212,10 +247,7 @@ impl KeyEntry {
             let mut rows = vec![
                 vec![span("  Your server").bold()],
                 Line::new(),
-                vec![
-                    span("  Where it answers the chat completions API, as http://localhost:8080")
-                        .dark_gray(),
-                ],
+                vec![span(format!("  {}", self.hint())).dark_gray()],
                 Line::new(),
                 vec![span(format!("  › {}", self.key))],
             ];
@@ -225,11 +257,6 @@ impl KeyEntry {
             }
             return (rows, 4);
         }
-        let where_made = match self.host.kind {
-            Kind::Vercel => "the Vercel dashboard, under AI Gateway",
-            Kind::Cerebras => "the Cerebras cloud console",
-            Kind::OpenRouter | Kind::Local | Kind::Endpoint => "its settings",
-        };
         // A key long enough to hide most of shows how it starts as well,
         // which is where a host's keys are alike.
         let length = self.key.chars().count();
@@ -241,16 +268,10 @@ impl KeyEntry {
         if length > 0 {
             key.push(span(format!("  {length} characters")).dark_gray());
         }
-        let hint = match self.host.kind {
-            Kind::Endpoint => {
-                "  Paste the key the server takes, or enter to go on without one".to_string()
-            }
-            _ => format!("  Paste a key made in {where_made}"),
-        };
         let mut rows = vec![
             vec![span(format!("  Key to {}", self.host.name)).bold()],
             Line::new(),
-            vec![span(hint).dark_gray()],
+            vec![span(format!("  {}", self.hint())).dark_gray()],
             Line::new(),
             key,
         ];
@@ -314,6 +335,18 @@ impl Drop for Signin {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
     }
+}
+
+/// A download of a model's weights under way, started from the welcome.
+struct Fetching {
+    model: Model,
+    /// When it started, and how many bytes of the weights were here by
+    /// its first report, which tell how fast it goes.
+    since: Instant,
+    first: Option<u64>,
+    /// How the download goes, or why it failed: hung up on once it is
+    /// over.
+    progress: Receiver<Result<session::Status, String>>,
 }
 
 /// What the model is doing.
@@ -390,6 +423,17 @@ struct App {
     /// The sign-in to OpenRouter under way, shown in place of the input
     /// box.
     signin: Option<Signin>,
+    /// The welcome of the first run, while it is open in place of the
+    /// screen: a sign-in it started is shown in it.
+    welcome: Option<Welcome>,
+    /// The last thing said while the welcome hides the conversation,
+    /// shown in it until the next key.
+    said: Option<Line>,
+    /// The download of weights the welcome started, while it goes on.
+    fetching: Option<Fetching>,
+    /// Whether dwim is used for the first time, and no provider is picked
+    /// yet: the first one picked is kept, as `/model`'s pick is.
+    first_run: bool,
     /// Messages sent so far, and which one is recalled into the input.
     history: Vec<String>,
     recalled: Option<usize>,
@@ -468,7 +512,12 @@ impl App {
     fn run(&mut self) -> Result<(), Box<dyn Error>> {
         let mut dirty = true;
         loop {
-            if dirty || !matches!(self.status, Status::Idle) || self.signin.is_some() {
+            if dirty
+                || !matches!(self.status, Status::Idle)
+                || self.signin.is_some()
+                || self.fetching.is_some()
+                || self.welcome.is_some()
+            {
                 self.draw()?;
                 dirty = false;
             }
@@ -493,6 +542,7 @@ impl App {
                             && key.modifiers.contains(KeyModifiers::CONTROL)
                             && matches!(key.code, KeyCode::Char('c' | 'C'));
                         self.screen.clear_selection();
+                        self.said = None;
                         if !copied && self.key(key) {
                             return Ok(());
                         }
@@ -545,6 +595,7 @@ impl App {
             }
             dirty |= progress || self.shell_jobs.any();
             dirty |= self.signed_in();
+            dirty |= self.fetched();
         }
     }
 
@@ -556,6 +607,8 @@ impl App {
             providers.step(down);
         } else if let Some(logins) = &mut self.logins {
             logins.step(down);
+        } else if let Some(welcome) = &mut self.welcome {
+            welcome.step(down);
         } else {
             self.screen.scroll_at(row, if down { 3 } else { -3 });
         }
@@ -597,6 +650,10 @@ impl App {
                 self.signin = None;
                 self.say(&view::notice("Sign-in to OpenRouter cancelled"));
             }
+            return false;
+        }
+        if self.welcome.is_some() {
+            self.pick_first(key);
             return false;
         }
         if ctrl && key.code == KeyCode::Char('o') {
@@ -936,29 +993,203 @@ impl App {
             KeyCode::Enter => {
                 let host = logins.account().host;
                 self.logins = None;
-                match host.kind {
-                    Kind::OpenRouter => self.sign_in(),
-                    Kind::Endpoint => {
-                        let kept = self.config().and_then(|config| config.endpoint());
-                        self.key_entry = Some(KeyEntry {
-                            host,
-                            key: kept.map(|address| address.url).unwrap_or_default(),
-                            refused: None,
-                            address: true,
-                        });
-                    }
-                    _ => {
-                        self.key_entry = Some(KeyEntry {
-                            host,
-                            key: String::new(),
-                            refused: None,
-                            address: false,
-                        })
-                    }
-                }
+                self.sign_in_at(host);
             }
             _ => {}
         }
+    }
+
+    /// Starts signing in to `host`: in the browser for OpenRouter, by
+    /// taking the address of the user's own server, and with a key made
+    /// at the host for the others.
+    fn sign_in_at(&mut self, host: &'static Host) {
+        match host.kind {
+            Kind::OpenRouter => self.sign_in(),
+            Kind::Endpoint => {
+                let kept = self.config().and_then(|config| config.endpoint());
+                self.key_entry = Some(KeyEntry {
+                    host,
+                    key: kept.map(|address| address.url).unwrap_or_default(),
+                    refused: None,
+                    address: true,
+                });
+            }
+            _ => {
+                self.key_entry = Some(KeyEntry {
+                    host,
+                    key: String::new(),
+                    refused: None,
+                    address: false,
+                })
+            }
+        }
+    }
+
+    /// Handles a key press while the welcome of the first run is open:
+    /// left and right move over the places a model can run, down drops
+    /// the hosts of the cloud down to pick one of, and esc closes the
+    /// welcome, which leaves the provider for `/model` or `/login` to
+    /// pick. Enter starts
+    /// on the place the cursor is on: after downloading the weights, if
+    /// it is this machine and they are not here, or after signing in, if
+    /// it is a host there is no key to or the server has no address yet.
+    fn pick_first(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(welcome) = &mut self.welcome else {
+            return;
+        };
+        match key.code {
+            KeyCode::Left => welcome.turn(false),
+            KeyCode::Right | KeyCode::Tab => welcome.turn(true),
+            KeyCode::Up => welcome.step(false),
+            KeyCode::Down => welcome.step(true),
+            KeyCode::Char('p') if ctrl => welcome.step(false),
+            KeyCode::Char('n') if ctrl => welcome.step(true),
+            KeyCode::Esc if welcome.close() => {}
+            KeyCode::Esc => self.leave_welcome(),
+            KeyCode::Char('c') if ctrl => self.leave_welcome(),
+            KeyCode::Enter => match welcome.entered() {
+                Entered::Nothing => {}
+                Entered::Download(model) => self.fetch(model),
+                Entered::Start(provider, model) => match provider.host() {
+                    Some(host) if !session::ready(provider, model) => {
+                        self.sign_in_at(host);
+                        // Where such a server most often answers, to
+                        // keep or to type over.
+                        if let Some(entry) = &mut self.key_entry
+                            && entry.address
+                            && entry.key.is_empty()
+                        {
+                            entry.key = "http://localhost:8080".to_string();
+                        }
+                    }
+                    _ => {
+                        self.welcome = None;
+                        self.switch(provider, model);
+                    }
+                },
+            },
+            _ => {}
+        }
+    }
+
+    /// Closes the welcome with no provider picked: the shell says how to
+    /// pick one later, as it does wherever there is no model. A download
+    /// of weights under way goes on, which is said.
+    fn leave_welcome(&mut self) {
+        self.welcome = None;
+        if self.fetching.is_some() {
+            self.say(&view::notice(
+                "The weights go on downloading · /model picks where to start",
+            ));
+        }
+    }
+
+    /// Starts downloading the weights of `model`, on a thread of its own,
+    /// unless a download is under way already.
+    fn fetch(&mut self, model: Model) {
+        let Some(weights) = model.weights() else {
+            return;
+        };
+        if self.fetching.is_some() {
+            return;
+        }
+        let (sender, progress) = mpsc::channel();
+        thread::spawn(move || {
+            let on_status = {
+                let sender = sender.clone();
+                move |status| {
+                    let _ = sender.send(Ok(status));
+                }
+            };
+            if let Err(e) = session::fetch_model(model, on_status) {
+                let _ = sender.send(Err(e.to_string()));
+            }
+        });
+        self.fetching = Some(Fetching {
+            model,
+            since: Instant::now(),
+            first: None,
+            progress,
+        });
+        if let Some(welcome) = &mut self.welcome {
+            welcome.set_weights(Fetched::Downloading {
+                done: 0,
+                total: weights.size(),
+                left: None,
+            });
+        }
+    }
+
+    /// Takes in what the download of weights under way has reported, if
+    /// one is: the welcome shows how far it is, and why it failed if it
+    /// did. Once the weights are here, the session starts on them, if the
+    /// welcome is still on this machine with no sign-in under way;
+    /// elsewhere they are shown as ready, and with the welcome closed,
+    /// how the download ended is said instead. Returns whether the
+    /// download reported anything.
+    fn fetched(&mut self) -> bool {
+        let Some(fetching) = &mut self.fetching else {
+            return false;
+        };
+        let model = fetching.model;
+        let Some(files) = model.weights() else {
+            self.fetching = None;
+            return true;
+        };
+        let mut weights = None;
+        let over = loop {
+            match fetching.progress.try_recv() {
+                Ok(Ok(session::Status::Downloading { file, done, .. })) => {
+                    // The files before the one under way are here.
+                    let before = files.files.iter().take_while(|other| other.name != file);
+                    let done = before.map(|file| file.size).sum::<u64>() + done;
+                    let total = files.size();
+                    let first = *fetching.first.get_or_insert(done);
+                    let rate =
+                        view::rate(done.saturating_sub(first) as f64, fetching.since.elapsed());
+                    let left = rate.map(|rate| (total.saturating_sub(done) as f64 / rate) as u64);
+                    weights = Some(Fetched::Downloading { done, total, left });
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => break Some(Err(e)),
+                Err(TryRecvError::Empty) => break None,
+                Err(TryRecvError::Disconnected) => break Some(Ok(())),
+            }
+        };
+        match over {
+            None => {
+                let reported = weights.is_some();
+                if let (Some(welcome), Some(weights)) = (&mut self.welcome, weights) {
+                    welcome.set_weights(weights);
+                }
+                return reported;
+            }
+            Some(Ok(())) => {
+                self.fetching = None;
+                let stepping = self.key_entry.is_some() || self.signin.is_some();
+                match &mut self.welcome {
+                    Some(welcome) if welcome.on_machine() && !stepping => {
+                        self.welcome = None;
+                        self.switch(Kind::Local, model);
+                    }
+                    Some(welcome) => welcome.set_weights(providers::fetched(files)),
+                    None => self.say(&view::notice(format!(
+                        "The weights of {model} are downloaded"
+                    ))),
+                }
+            }
+            Some(Err(e)) => {
+                self.fetching = None;
+                match &mut self.welcome {
+                    Some(welcome) => welcome.set_weights(Fetched::Failed(e)),
+                    None => self.say(&view::notice(format!(
+                        "The weights of {model} are not downloaded: {e}"
+                    ))),
+                }
+            }
+        }
+        true
     }
 
     /// Forgets the key to `host` kept from signing in, if one is `kept`,
@@ -1489,6 +1720,13 @@ impl App {
                 self.model = model;
                 self.provider = Some(provider);
                 self.served = served;
+                self.welcome = None;
+                // The first provider picked is where the sessions to
+                // come start, whichever way it was picked.
+                if self.first_run {
+                    self.first_run = false;
+                    self.keep_model(provider, model);
+                }
                 // Picked while the model was loading: the pick loads now.
                 if !self.ready {
                     self.status = Status::Switching(Instant::now());
@@ -1831,6 +2069,10 @@ impl App {
         let (columns, rows) = self.screen.size();
         self.details_button = None;
         self.sync_work();
+        if self.welcome.is_some() {
+            return self.draw_welcome(columns, rows);
+        }
+        self.screen.show_cursor(true);
         let mut streaming = Vec::new();
 
         // What is not finished of the reply being generated. An empty reply
@@ -2024,6 +2266,50 @@ impl App {
     /// it.
     fn doing_what(&self) -> String {
         self.doing().map(|(_, verb, _)| verb).unwrap_or_default()
+    }
+
+    /// Draws the welcome of the first run in place of the screen, `columns`
+    /// by `rows`, with the sign-in under way in it, if one is. The
+    /// conversation is behind the welcome, so the last thing said
+    /// meanwhile is shown in it too, as a failed sign-in is. The cursor
+    /// is hidden unless something is being typed.
+    fn draw_welcome(&mut self, columns: usize, rows: usize) -> Result<(), Box<dyn Error>> {
+        let lines = std::mem::take(&mut self.lines);
+        if let Some(last) = lines.last() {
+            self.blank = last.is_blank();
+        }
+        let said = lines.iter().rev().find_map(|entry| match entry {
+            Entry::Line(line) if !line.is_empty() => Some(line.clone()),
+            _ => None,
+        });
+        if said.is_some() {
+            self.said = said;
+        }
+        let step = match (&self.key_entry, &self.signin) {
+            (Some(entry), _) if entry.address => Step::Address {
+                text: &entry.key,
+                refused: entry.refused.as_deref(),
+            },
+            (Some(entry), _) => Step::Key {
+                hint: entry.hint(),
+                typed: entry.key.chars().count(),
+                refused: entry.refused.as_deref(),
+            },
+            (None, Some(signin)) => Step::Browser {
+                since: signin.since,
+                url: &signin.url,
+                opened: signin.opened,
+            },
+            (None, None) => Step::Pick,
+        };
+        let Some(welcome) = &self.welcome else {
+            return Ok(());
+        };
+        let (live, cursor) = welcome.rows(columns, rows, &step, self.said.as_ref());
+        self.screen.show_cursor(cursor.is_some());
+        self.screen
+            .draw(&lines, &[], &live, cursor.unwrap_or_default())?;
+        Ok(())
     }
 
     /// The line over the input box: what the model is doing, with a

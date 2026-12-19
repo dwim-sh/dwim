@@ -251,7 +251,11 @@ mod tests {
             ("git", "ce013625030ba8dba906f756967f9e9ca394464a"),
         ] {
             let (dir, partial, blob) = downloaded(name, "hello\n");
-            let file = File { name, digest };
+            let file = File {
+                name,
+                digest,
+                size: 6,
+            };
             let accepted = accept(&file, &partial, &blob);
             let kept = fs::read_to_string(&blob);
             fs::remove_dir_all(&dir).unwrap();
@@ -267,6 +271,7 @@ mod tests {
         let file = File {
             name: "model.gguf",
             digest: "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+            size: 6,
         };
         let error = accept(&file, &partial, &blob).unwrap_err().to_string();
         let (left, kept) = (partial.exists(), blob.exists());

@@ -38,10 +38,12 @@ pub const INKLING_MINI: Weights = Weights {
         File {
             name: FILE,
             digest: "e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3",
+            size: 17_629_760_736,
         },
         File {
             name: DRAFTER,
             digest: "2ec78510da837e8fc3be54a14757a0c5fbd2d8d9e85a0d92853fafdf674f3773",
+            size: 402_278_560,
         },
     ],
 };

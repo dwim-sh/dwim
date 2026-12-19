@@ -52,7 +52,9 @@ used from there if one of them already did. `dwim --download` fetches it
 ahead of time.
 
 Run `dwim` in a project directory to start an interactive shell: type what you
-want, and the model reads files, runs commands, and answers.
+want, and the model reads files, runs commands, and answers. The first time, it
+asks where the model should run: on this machine, at a cloud provider, or
+on your own server.
 
 ```console
 dwim
