@@ -1,5 +1,6 @@
 //! Downloading the model's files into the Hugging Face cache, resuming what
-//! an interrupted run left.
+//! an interrupted run left, and taking a file only if it is the one pinned:
+//! its content has the digest the model's weights name it by.
 
 use std::{
     fs::{self, OpenOptions},
@@ -8,6 +9,8 @@ use std::{
     thread,
     time::Duration,
 };
+
+use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
 
 use crate::{
     inference::Result,
@@ -71,7 +74,7 @@ pub fn fetch(weights: &Weights, dir: &Path, mut progress: impl FnMut(Download)) 
 /// interrupted download never looks like a finished one. A partial file
 /// another run is still writing is waited for; one nobody is writing is
 /// picked up where it left off, which matters for a model of several
-/// gigabytes on a slow link.
+/// gigabytes on a slow link. It is renamed only if it is the file pinned.
 fn download(
     weights: &Weights,
     file: &File,
@@ -118,8 +121,59 @@ fn download(
         }
     }
     result?;
-    fs::rename(&partial, blob)?;
+    accept(file, &partial, blob)
+}
+
+/// Makes `partial`, the whole of what was downloaded for `file`, the blob
+/// at `blob`, if its content has the digest the file is pinned by. A file
+/// is complete by its length long before it is known to be the right one:
+/// a download cut and resumed from another server's copy, a partial file
+/// something else wrote to, or a server that sends another file, all have
+/// the length asked for. What does not have the digest is removed, since
+/// resuming it could only end the same way, and the next run downloads the
+/// file from its start.
+fn accept(file: &File, partial: &Path, blob: &Path) -> Result<()> {
+    let found = digest(partial, file.digest)?;
+    if found != file.digest {
+        let _ = fs::remove_file(partial);
+        return Err(format!(
+            "{}: what was downloaded is not the file dwim runs: its digest is {found}, not {}. \
+             It was removed: run again to download it from the start",
+            file.name, file.digest
+        )
+        .into());
+    }
+    fs::rename(partial, blob)?;
     Ok(())
+}
+
+/// The digest of the file at `path` of the kind `pinned` is, in hex: the
+/// SHA-256 of its content, as a file in LFS storage is named, or where
+/// `pinned` is as long as a SHA-1, the git blob SHA-1, which is of the
+/// content after a header with its length.
+fn digest(path: &Path, pinned: &str) -> Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut context = if pinned.len() == 40 {
+        let mut context = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
+        context.update(format!("blob {}\0", file.metadata()?.len()).as_bytes());
+        context
+    } else {
+        Context::new(&SHA256)
+    };
+    let mut buf = vec![0; 1 << 20];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        context.update(&buf[..n]);
+    }
+    let digest = context.finish();
+    Ok(digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 /// Writes the body of a response to `partial` from `done` bytes in, which
@@ -168,4 +222,61 @@ fn save(
         total: Some(done),
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    /// A directory of the test's own with `content` downloaded into it as
+    /// a partial file, and where its blob would go.
+    fn downloaded(name: &str, content: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("dwim-fetch-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (partial, blob) = (dir.join("blob.incomplete"), dir.join("blob"));
+        fs::write(&partial, content).unwrap();
+        (dir, partial, blob)
+    }
+
+    #[test]
+    fn takes_a_download_with_the_pinned_digest() {
+        // `printf 'hello\n' | sha256sum`, and `| git hash-object --stdin`.
+        for (name, digest) in [
+            (
+                "lfs",
+                "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+            ),
+            ("git", "ce013625030ba8dba906f756967f9e9ca394464a"),
+        ] {
+            let (dir, partial, blob) = downloaded(name, "hello\n");
+            let file = File { name, digest };
+            let accepted = accept(&file, &partial, &blob);
+            let kept = fs::read_to_string(&blob);
+            fs::remove_dir_all(&dir).unwrap();
+
+            assert!(accepted.is_ok(), "{name}: {:?}", accepted.err());
+            assert_eq!(kept.unwrap(), "hello\n");
+        }
+    }
+
+    #[test]
+    fn refuses_a_download_of_the_right_length_with_other_content() {
+        let (dir, partial, blob) = downloaded("other", "jello\n");
+        let file = File {
+            name: "model.gguf",
+            digest: "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+        };
+        let error = accept(&file, &partial, &blob).unwrap_err().to_string();
+        let (left, kept) = (partial.exists(), blob.exists());
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert!(error.contains("model.gguf"), "{error}");
+        assert!(
+            !kept,
+            "the blob was made of a file that is not the one pinned"
+        );
+        assert!(!left, "the partial file was left to be resumed");
+    }
 }
