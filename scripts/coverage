@@ -12,6 +12,8 @@
 #   scripts/coverage test [ARGS...]        the tests (cargo test)
 #   scripts/coverage compaction [ARGS...]  the compaction difftest against
 #                                          its Lean spec
+#   scripts/coverage read [ARGS...]        the read difftest against its
+#                                          Lean spec
 #
 # Arguments are passed to the command, e.g.
 # `scripts/coverage compaction --random --cases 100`.
@@ -23,6 +25,7 @@ usage() {
 usage: scripts/coverage <subject> [ARGS...]
   test        the tests (cargo test)
   compaction  the compaction difftest against its Lean spec
+  read        the read difftest against its Lean spec
 EOF
     exit 2
 }
@@ -33,7 +36,7 @@ if [ $# -eq 0 ]; then
 fi
 shift
 case "$subject" in
-    test|compaction) ;;
+    test|compaction|read) ;;
     *) usage ;;
 esac
 
@@ -79,7 +82,7 @@ case "$subject" in
         )
         cargo test "$@" || subject_code=$?
         ;;
-    compaction)
+    compaction|read)
         cargo run --quiet --bin difftest "$subject" "$@" || subject_code=$?
         executables=("${target_dir}/debug/difftest")
         ;;

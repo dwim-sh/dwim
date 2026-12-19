@@ -44,7 +44,7 @@ help:
 	@echo '  check     - Check the format, lints, tests, Lean specs, and the code'
 	@echo '              against the specs with difftest'
 	@echo '  specs     - Check the Lean specs: examples and proofs'
-	@echo '  coverage-<subject> - Line coverage of a test (test, compaction)'
+	@echo '  coverage-<subject> - Line coverage of a test (test, compaction, read)'
 	@echo '  site      - Build the Lean specs as a web site'
 	@echo '  clean     - Remove build artifacts'
 
@@ -76,7 +76,7 @@ test:
 # the other Cargo commands build, and Lean builds alongside Rust. Honor an
 # explicit make -j; otherwise use the machine's CPUs for a plain make check.
 check:
-	$(Q)$(MAKE) --no-print-directory $(if $(filter -j%,$(MAKEFLAGS)),,-j$(CHECK_JOBS)) fmt clippy test difftest-compaction
+	$(Q)$(MAKE) --no-print-directory $(if $(filter -j%,$(MAKEFLAGS)),,-j$(CHECK_JOBS)) fmt clippy test difftest-compaction difftest-read
 
 fmt:
 	$(call msg,FMT,dwim)
@@ -92,8 +92,9 @@ specs:
 
 # `make difftest-SUBJECT` checks one subject against its reference, as
 # `difftest SUBJECT` does: `make difftest-compaction` checks the code of
-# compaction against its Lean spec.
-difftest-compaction: specs
+# compaction against its Lean spec, and `make difftest-read` that of the
+# `read` tool against its own.
+difftest-compaction difftest-read: specs
 
 difftest-%:
 	$(call msg,DIFFTEST,$*)
@@ -101,7 +102,8 @@ difftest-%:
 
 # `make coverage-SUBJECT` runs a test under line coverage, as `scripts/coverage`
 # does: `make coverage-test` runs the tests, `make coverage-compaction` the
-# compaction difftest. Arguments are passed to the command, e.g.
+# compaction difftest, `make coverage-read` the read one. Arguments are
+# passed to the command, e.g.
 # `make coverage-compaction COVERAGE_ARGS="--random"`.
 coverage-%:
 	$(call msg,COVERAGE,$*)

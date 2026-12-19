@@ -110,7 +110,7 @@ fn run(dir: &Path, arguments: &Value) -> Result<String, String> {
 /// each where given, or the error the model is shown for one that is not
 /// a number. More lines than a page is a page, and lines asked for without
 /// a start are from the first.
-fn range(arguments: &Value) -> Result<(Option<u64>, Option<usize>), String> {
+pub fn range(arguments: &Value) -> Result<(Option<u64>, Option<usize>), String> {
     let start = optional_number(arguments, "start", "a line number")?.map(|start| start.max(1));
     let lines = match optional_number(arguments, "lines", "a number of lines, 1 or more")? {
         None => None,
@@ -131,7 +131,7 @@ pub fn shown_line(line: &[u8]) -> (String, bool) {
 /// The page of `file` from line `start`: its lines, each after its number
 /// and a tab, up to `most` of them or [`BYTES`] in all, then a line of
 /// where the page sits in the file and where the next page starts.
-fn page(mut file: impl BufRead, path: &str, start: u64, most: usize) -> io::Result<String> {
+pub fn page(mut file: impl BufRead, path: &str, start: u64, most: usize) -> io::Result<String> {
     let mut text = String::new();
     let mut line = Vec::new();
     let (mut lines, mut shown, mut cut) = (0, 0, 0);

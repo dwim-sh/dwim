@@ -108,16 +108,20 @@ DWIM_TEST_ENDPOINT=http://localhost:8000/v1 \
 their examples and their proofs, and runs `difftest compaction`, which checks
 compaction's code against its spec on generated conversations: where
 the tail starts, which of the user's messages the briefing carries,
-where the briefing says the transcript is, and the budgets. It needs
-`lake` from a Lean toolchain. It uses the machine's CPU count unless `make -jN`
+where the briefing says the transcript is, and the budgets; and
+`difftest read`, which checks the `read` tool's code against its spec on
+generated files: the lines a page holds, each under its number and as it
+is shown, and what its note says of the file's total, the lines cut and
+where the next page starts. It needs `lake` from a Lean toolchain. It uses the machine's CPU count unless `make -jN`
 or `CHECK_JOBS=N` sets the number of concurrent build jobs. Nextest also uses
 the CPU count; `NEXTEST_TEST_THREADS=N` sets how many tests run at once.
-`make check` runs the same 10,000 cases
+`make check` runs the same 10,000 cases of each
 every time; to look for new ones, run it from a random seed, with as
 many cases as you like:
 
 ```
 cargo run --release --bin difftest compaction --random --cases 1000000
+cargo run --release --bin difftest read --random --cases 100000
 ```
 
 A case that disagrees is shrunk to the smallest that still does, and

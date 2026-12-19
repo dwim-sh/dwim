@@ -13,12 +13,13 @@ in one program. One package: `lib.rs` is the library, `cli/` and
   examples and their proofs. It needs `lake` from a Lean toolchain.
 - **Code against the specs**: `make difftest-compaction` runs
   `difftest compaction`, which checks compaction's code against its Lean
-  spec on generated cases; `--random --cases N` looks for new ones.
+  spec on generated cases, and `make difftest-read` the `read` tool's
+  against its own; `--random --cases N` looks for new ones.
 - **All of the above**: `make check`
 - **Spec site**: `make site` renders the Lean specs as a web site and
   prints where it is.
-- **Line coverage**: `make coverage-test` and `make coverage-compaction`
-  run the tests or the compaction difftest built with
+- **Line coverage**: `make coverage-test`, `make coverage-compaction`
+  and `make coverage-read` run the tests or a difftest built with
   `-Cinstrument-coverage`, and write a report to `.coverage/<subject>/`.
   It needs `rustup component add llvm-tools-preview`.
 - **Real model**, if the weights are in the cache:
