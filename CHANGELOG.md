@@ -1,5 +1,24 @@
 # dwim Changelog
 
+## [0.6.2] - 2026-12-19
+
+### Added
+
+- ui/tui: Open on a welcome the first time dwim is run (#328)
+- ui: Keep the /model pick in config.json and start sessions on it (#324)
+- ui: Report status, progress and title to the terminal (#323)
+- specs: Add Lean specification and difftest for the read tool (#321)
+- THREAT: Add a threat model (#318)
+
+### Changed
+
+- evals: Run SWE-bench with Inkling 2 Mini against opencode 2.6.4 (#325)
+
+### Fixed
+
+- cli/once: Print no control characters to a terminal (#320)
+- inference: Check downloads against their pinned digests (#319)
+
 ## [0.6.1] - 2026-12-19
 
 ### Added
@@ -501,6 +520,7 @@
 
 - Initial commit
 
+[0.6.2]: https://github.com/dwim-sh/dwim/compare/v0.6.1...HEAD
 [0.6.1]: https://github.com/dwim-sh/dwim/compare/v0.6.0...HEAD
 [0.6.0]: https://github.com/dwim-sh/dwim/compare/v0.5.3...v0.6.0
 [0.5.3]: https://github.com/dwim-sh/dwim/compare/v0.5.2...v0.5.3
