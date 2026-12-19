@@ -62,6 +62,12 @@ pub fn key() -> Option<String> {
     hosted::key::find(&HOST)
 }
 
+/// Whether there is a key to OpenRouter, which the user is never asked about,
+/// as they may be when it is read.
+pub fn has_key() -> bool {
+    hosted::key::has(&HOST)
+}
+
 /// Adds to a request what OpenRouter is asked in its own way: to say what
 /// the reply used and cost, to sample from the likeliest tokens only, or
 /// from all of them where the model's are not cut, which a `top_k` of

@@ -130,14 +130,38 @@ def required(args):
 def key(provider):
     """Puts the key to `provider` in the environment, which agent.py gives
     the containers, from where `dwim` keeps it if the environment has none:
-    `dwim` in a container does not have the file it is kept in."""
+    `dwim` in a container has neither the keyring nor the file it is kept
+    in."""
     if os.environ.get(KEYS[provider], "").strip():
         return
+    kept = kept_by_system(provider) or kept_in_file(provider)
+    if not kept:
+        sys.exit(f"no key to {provider}: set {KEYS[provider]}, or sign in with /login in dwim")
+    os.environ[KEYS[provider]] = kept
+
+
+def kept_by_system(provider):
+    """The key to `provider` where the system keeps secrets, if it is there:
+    the login keychain on macOS, which asks whether `security` may have it,
+    and the keyring on Linux, read with `secret-tool`."""
+    if platform.system() == "Darwin":
+        command = ["security", "find-generic-password", "-s", "dwim", "-a", provider, "-w"]
+    else:
+        command = ["secret-tool", "lookup", "service", "dwim", "account", provider]
+    try:
+        return subprocess.run(command, capture_output=True, text=True).stdout.strip()
+    except FileNotFoundError:
+        return ""
+
+
+def kept_in_file(provider):
+    """The key to `provider` in the file `dwim` keeps it in where the system
+    keeps no secrets, if it is there."""
     config = pathlib.Path.home() / ("Library/Application Support" if platform.system() == "Darwin" else ".config")
     try:
-        os.environ[KEYS[provider]] = (pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or config) / "dwim" / f"{provider}.key").read_text().strip()
+        return (pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or config) / "dwim" / f"{provider}.key").read_text().strip()
     except FileNotFoundError:
-        sys.exit(f"no key to {provider}: set {KEYS[provider]}, or sign in with /login in dwim")
+        return ""
 
 
 def program(args):
