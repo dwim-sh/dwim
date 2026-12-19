@@ -7,6 +7,7 @@ mod markdown;
 mod picker;
 mod providers;
 pub mod screen;
+mod shell;
 mod slash;
 mod view;
 
@@ -26,7 +27,7 @@ use std::{
 use crossterm::event::{
     self, Event as Key, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
 };
-use ratatui::{layout::Rect, style::Stylize};
+use ratatui::{layout::Rect, style::Stylize, text::Span};
 
 use crate::{
     harness::{self, Event, Transcript},
@@ -48,6 +49,7 @@ use crate::{
 
 use picker::{Logins, Picker, Providers};
 use screen::{Entry, Input, Line, Screen, span};
+use shell::Jobs;
 use slash::Command;
 use view::Segment;
 
@@ -72,6 +74,7 @@ pub fn run(
     let device = settings.device;
     let thinking_budget = settings.thinking_budget;
     let served = settings.served.as_ref().and_then(|served| served.model);
+    let shell = settings.shell.clone();
     let worker = Worker::spawn(settings, log);
 
     let mut app = App {
@@ -117,6 +120,9 @@ pub fn run(
         unheeded: false,
         lines: Vec::new(),
         blank: false,
+        shell_jobs: Jobs::new(),
+        shell_mode: false,
+        shell,
         worker,
     };
     if provider.is_none() {
@@ -131,6 +137,18 @@ pub fn run(
     }
     let result = app.run();
     let transcript = app.transcript.clone();
+    // A command still running is stopped, with what it started, so that it
+    // does not go on behind the shell that was quit.
+    app.shell_jobs.stop_all();
+    for _ in 0..40 {
+        // Drain what the commands report as they are stopped, and wait
+        // for them, so they do not go on behind the shell that quit.
+        app.shell_jobs.poll();
+        if !app.shell_jobs.any() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
     // With no more messages to answer, and the turn in progress stopped,
     // the model's thread ends the transcript; while the model is still
     // loading, there is no transcript to end.
@@ -409,6 +427,15 @@ struct App {
     /// added to it was blank.
     lines: Vec<Entry>,
     blank: bool,
+    /// Direct shell commands in flight, as `!` lines or shell mode runs
+    /// them.
+    shell_jobs: Jobs,
+    /// Whether shell mode is on, as `!` at an empty prompt toggles it:
+    /// every line the user types is then a command, not a message to the
+    /// model.
+    shell_mode: bool,
+    /// The program direct commands run through, as the model's do.
+    shell: Option<PathBuf>,
     worker: Worker,
 }
 
@@ -480,6 +507,11 @@ impl App {
                 }
                 dirty = true;
             }
+            let (progress, finished) = self.shell_jobs.poll();
+            for (command, result, shell) in finished {
+                self.say_command(&command, &result, shell);
+            }
+            dirty |= progress || self.shell_jobs.any();
             dirty |= self.signed_in();
         }
     }
@@ -567,9 +599,23 @@ impl App {
             }
             return false;
         }
+        // A `!` at an empty prompt switches to shell mode, and back out of
+        // it: every line typed next is a command, not a message to the
+        // model. The `!` is not typed into the draft.
+        if !ctrl && key.code == KeyCode::Char('!') && self.input.text().trim().is_empty() {
+            self.shell_mode = !self.shell_mode;
+            return false;
+        }
         match key.code {
             KeyCode::Char('c') if ctrl => {
-                if matches!(
+                if self.shell_mode && self.shell_jobs.any() {
+                    // Shell mode: the foreground command is stopped, the
+                    // way the model's command is when the turn is
+                    // interrupted. One press stops the most recent one.
+                    if let Some(job) = self.shell_jobs.active().last() {
+                        self.shell_jobs.stop(job.id);
+                    }
+                } else if matches!(
                     self.status,
                     Status::Reading(_)
                         | Status::Running(_)
@@ -577,6 +623,13 @@ impl App {
                         | Status::Generating { .. }
                 ) {
                     self.interrupt();
+                } else if self.shell_jobs.any() {
+                    // A direct command is stopped, with what it started,
+                    // the way the model's command is when the turn is
+                    // interrupted. One press stops the most recent one.
+                    if let Some(job) = self.shell_jobs.active().last() {
+                        self.shell_jobs.stop(job.id);
+                    }
                 } else if !self.input.is_empty() {
                     self.input.take();
                 } else {
@@ -600,6 +653,9 @@ impl App {
                 self.input.insert("\n")
             }
             KeyCode::Char('j') if ctrl => self.input.insert("\n"),
+            // In shell mode, Enter runs the draft as a command, with or
+            // without the model working: prompts are UNIX commands.
+            KeyCode::Enter if self.shell_mode => self.submit(),
             KeyCode::Enter if matches!(self.input.text().trim(), "/details" | "/steps") => {
                 self.input.take();
                 self.toggle_details();
@@ -608,6 +664,9 @@ impl App {
                 self.input.take();
                 self.toggle_verbose();
             }
+            // A direct command runs while the model works, and does not
+            // change its course.
+            KeyCode::Enter if self.input.text().trim().starts_with('!') => self.submit(),
             KeyCode::Enter
                 if !busy || (!self.ready && self.input.text().trim().starts_with('/')) =>
             {
@@ -615,7 +674,11 @@ impl App {
             }
             // While the model works, a message changes its course: the
             // model is stopped to take it in, and goes on from the plan.
-            KeyCode::Enter if self.working() && !self.input.text().trim().starts_with('/') => {
+            KeyCode::Enter
+                if self.working()
+                    && !self.input.text().trim().starts_with('/')
+                    && !self.input.text().trim().starts_with('!') =>
+            {
                 self.change_course()
             }
             KeyCode::Enter => {}
@@ -1163,6 +1226,35 @@ impl App {
         if message.is_empty() {
             return;
         }
+        // Shell mode runs the whole draft as a command, like the model's
+        // bash tool runs it, without the model. In either mode a leading
+        // `!` is a kindness, not a requirement.
+        let shell_mode = self.shell_mode;
+        if shell_mode || message.starts_with('!') {
+            let command = message
+                .strip_prefix('!')
+                .unwrap_or(&message)
+                .trim()
+                .to_string();
+            if command.is_empty() {
+                return;
+            }
+            self.screen.follow_conversation();
+            self.input.take();
+            self.recalled = None;
+            // The history holds the message as it was echoed: the command,
+            // in shell mode, or the line with its prefix otherwise.
+            let echoed = if shell_mode { &command } else { &message };
+            if self.history.last() != Some(echoed) {
+                self.history.push(echoed.clone());
+            }
+            // The echo shows the command as the user sees it typed: the
+            // bare command in shell mode, the line with its prefix otherwise.
+            self.echo_direct(echoed, shell_mode);
+            self.shell_jobs
+                .start(&command, &self.cwd, self.shell.clone(), shell_mode);
+            return;
+        }
         self.screen.follow_conversation();
         self.input.take();
         self.recalled = None;
@@ -1228,17 +1320,28 @@ impl App {
 
     /// Prints a message from the user into the conversation.
     fn echo(&mut self, message: &str) {
+        self.echo_with(message, span("› ").green());
+    }
+
+    /// Prints a direct command into the conversation, like a message, but
+    /// with the prompt colored in shell mode.
+    fn echo_direct(&mut self, message: &str, shell_mode: bool) {
+        let prompt = if shell_mode {
+            span("› ").yellow()
+        } else {
+            span("› ").green()
+        };
+        self.echo_with(message, prompt);
+    }
+
+    fn echo_with(&mut self, message: &str, prompt: Span<'static>) {
         let (columns, _) = self.screen.size();
         self.lines.push(Line::new().into());
         for (i, line) in screen::wrap(message, columns.saturating_sub(2))
             .into_iter()
             .enumerate()
         {
-            let prompt = if i == 0 {
-                span("› ").green()
-            } else {
-                span("  ")
-            };
+            let prompt = if i == 0 { prompt.clone() } else { span("  ") };
             self.lines.push(vec![prompt, span(line)].into());
         }
         self.lines.push(Line::new().into());
@@ -1641,6 +1744,27 @@ impl App {
         self.lines.extend(lines.iter().cloned().map(Entry::Line));
     }
 
+    /// Prints what a direct command printed, as the command itself, and
+    /// how it ended, once it is over. In shell mode the header is
+    /// colored, the line is shown without the `!` prefix.
+    fn say_command(&mut self, command: &str, result: &Result<String, String>, shell: bool) {
+        let (columns, _) = self.screen.size();
+        let header = if shell {
+            vec![span("● "), span(command).yellow().bold()]
+        } else {
+            vec![span("● "), span(format!("! {command}")).bold()]
+        };
+        let details = match result {
+            Ok(output) => output
+                .lines()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>(),
+            Err(error) => vec![error.clone()],
+        };
+        let lines = view::report(header, details, columns);
+        self.say(&lines);
+    }
+
     fn draw(&mut self) -> Result<(), Box<dyn Error>> {
         let (columns, rows) = self.screen.size();
         self.details_button = None;
@@ -1678,6 +1802,20 @@ impl App {
             live.push(vec![
                 span("  ⎿ stopping the model to take this in").dark_gray(),
             ]);
+            live.push(Line::new());
+        }
+        // The commands the user started directly, with the last lines they
+        // have printed, like a tool's output as it streams.
+        for job in self.shell_jobs.active() {
+            let head = if job.shell {
+                job.command.clone()
+            } else {
+                format!("! {}", job.command)
+            };
+            live.push(vec![span("● ").dark_gray(), span(head).dark_gray()]);
+            for text in job.tail() {
+                live.push(vec![span(format!("  {text}")).dark_gray()]);
+            }
             live.push(Line::new());
         }
         if let Some(status) = self.status() {
@@ -1739,10 +1877,13 @@ impl App {
         let cursor = (live.len() + row - first, 2 + column);
         for (i, line) in text.into_iter().enumerate().skip(first).take(height) {
             let prompt = match i {
+                0 if self.shell_mode => span("› ").yellow(),
                 0 => span("› ").green(),
                 _ => span("  "),
             };
-            let content = if self.input.is_empty() && self.provider.is_none() {
+            let content = if self.input.is_empty() && self.shell_mode {
+                span("Run a command…").dark_gray()
+            } else if self.input.is_empty() && self.provider.is_none() {
                 span("Type /login to connect a model").dark_gray()
             } else if self.input.is_empty() && working {
                 span("Add a thought…").dark_gray()
@@ -1771,8 +1912,15 @@ impl App {
 
     /// The line over the input box: what the model is doing, with a
     /// spinner, while it's busy. While the model loads, which the footer
-    /// tells of, it says what can be done meanwhile instead.
+    /// tells of, it says what can be done meanwhile instead. In shell
+    /// mode, it says what the mode is and how to leave it.
     fn status(&self) -> Option<Line> {
+        if self.shell_mode {
+            return Some(vec![
+                span("● Shell mode").bold().yellow(),
+                span(" · type a command · ! at an empty prompt exits").dark_gray(),
+            ]);
+        }
         if !self.ready {
             let doing = match self.status {
                 Status::Downloading { .. } => "downloading",
@@ -1818,17 +1966,25 @@ impl App {
         } else {
             tilde(&self.cwd)
         };
-        let loading = match self.doing() {
-            Some((frame, verb, details)) if !self.ready => {
-                let details: Vec<&str> = details.split_whitespace().collect();
-                Some(format!("{frame} {verb} {}", details.join(" ")))
+        let loading = if !self.shell_mode {
+            match self.doing() {
+                Some((frame, verb, details)) if !self.ready => {
+                    let details: Vec<&str> = details.split_whitespace().collect();
+                    Some(format!("{frame} {verb} {}", details.join(" ")))
+                }
+                _ => None,
             }
-            _ => None,
+        } else {
+            None
         };
-        let right = match (&loading, self.provider) {
-            (Some(loading), _) => loading.clone(),
-            (None, Some(provider)) => format!("{provider}/{}", self.model),
-            (None, None) => String::new(),
+        let right = if self.shell_mode {
+            "shell · ! exits".to_string()
+        } else {
+            match (&loading, self.provider) {
+                (Some(loading), _) => loading.clone(),
+                (None, Some(provider)) => format!("{provider}/{}", self.model),
+                (None, None) => String::new(),
+            }
         };
         let width = |text: &str| screen::width(&vec![span(text)]);
         if !action.is_empty() {
@@ -1845,7 +2001,12 @@ impl App {
             line.push(span(" ".repeat(start - screen::width(&line))));
             line.extend(action.into_iter().map(|span| span.light_cyan()));
             if !right.is_empty() {
-                line.push(span(format!("  {right}")).dark_gray());
+                let styled = if self.shell_mode {
+                    span(format!("  {right}")).yellow()
+                } else {
+                    span(format!("  {right}")).dark_gray()
+                };
+                line.push(styled);
             }
             self.details_button = Some(Rect::new(
                 (self.screen.left() + start) as u16,
@@ -1854,6 +2015,17 @@ impl App {
                 1,
             ));
             return line;
+        }
+        if self.shell_mode {
+            let pad = columns.saturating_sub(width(&left) + width(&right) + 2);
+            let mut line: Line = vec![span(left.clone()).dark_gray()];
+            if pad >= 2 {
+                line.push(span(" ".repeat(pad)));
+                line.push(span(right.clone()).yellow());
+            } else {
+                line.push(span(right.clone()).yellow());
+            }
+            return screen::truncate(&line, columns);
         }
         let line = match columns.checked_sub(width(&left) + width(&right)) {
             _ if right.is_empty() => left,

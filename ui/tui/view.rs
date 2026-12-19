@@ -29,6 +29,8 @@ pub fn help(columns: usize) -> Vec<Line> {
         .map(|(name, what)| format!("{name:<width$}{what}"))
         .collect();
     lines.push("enter while it works changes its course · esc interrupts".to_string());
+    lines.push("! prefix runs a command without the model · ctrl+c stops it".to_string());
+    lines.push("empty prompt + ! switches to shell mode · in shell mode, prompts are commands · ! again exits".to_string());
     lines.push("ctrl+o opens work details · ctrl+t opens the current command".to_string());
     lines.push("click a row to expand · ↑↓ selects · enter opens or closes".to_string());
     lines.push("esc closes details before stopping · /verbose shows thinking".to_string());
