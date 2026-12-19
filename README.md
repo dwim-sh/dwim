@@ -103,6 +103,40 @@ dwim "Explain this codebase to me in one sentence."
 
 The [docs](https://dwim.sh/docs/) have the rest.
 
+### Linux desktop interface
+
+Build with GTK 4 development libraries installed (`libgtk-4-dev` on
+Debian/Ubuntu, `gtk4-devel` on Fedora):
+
+```console
+make install
+dwim --gtk
+```
+
+`make install` detects GTK through `pkg-config` and includes the desktop
+interface when it is available. Use `make install GTK=0` for a terminal-only
+build. To run directly from the checkout, use `cargo build --features gtk`
+and `./target/debug/dwim --gtk`.
+
+Run it in the working directory. Each window keeps one session in that
+directory, shown in its title bar. The conversation has streamed replies,
+expandable thinking, grouped tool output, and the model's plan. Enter
+sends a message, Shift+Enter adds a line, and Escape stops the current
+turn. You can draft the next message while the model works. If the context
+fills, a Compact session button makes room to continue the same session.
+
+The GUI uses the same configuration, provider credentials, and model
+server as the terminal interface. The usual options work, including
+`--model`, `--provider`, `--thinking`, and `--transcript`. A prompt after
+`--gtk` starts the conversation once the model is ready. Use `/login` in
+the terminal interface to configure a provider, or set its API key in the
+environment before launching the GUI.
+
+`cargo build` keeps GTK optional, and `dwim` still opens the TUI.
+
+To install the GTK build with Cargo, use
+`cargo install --features gtk --path .`.
+
 ## Benchmarks
 
 <img src=".github/assets/swebench.svg" width="46%" align="right" alt="SWE-bench Verified Mini, issues resolved of 50: dwim 32, OpenCode 26. Both with Qwen3.8-27B at Vercel's AI Gateway, 600 seconds an issue.">

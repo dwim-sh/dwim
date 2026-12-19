@@ -16,6 +16,17 @@ make install             # a release build and the manual page, in ~/.local
 `make install PREFIX=/usr/local` installs system-wide, which may need `sudo`;
 `make uninstall` removes what `make install` put there.
 
+The optional Linux desktop interface lives in `ui/gtk`. With GTK 4
+development libraries installed, `make install` detects them through
+`pkg-config` and includes the GUI. `make install GTK=0` forces a terminal-only
+build. For development, use `cargo build --features gtk` and run
+`./target/debug/dwim --gtk` in a project directory. The terminal
+interface stays in `cli`; both use the configuration, session setup, and
+model worker in `ui`. Check the GTK build with
+`cargo clippy --features gtk --all-targets -- -D warnings`. Its widget
+tests need a display; run them with
+`xvfb-run -a cargo test --features gtk ui::gtk` on a headless Linux machine.
+
 Running the model on a GPU needs Metal on macOS, and elsewhere an NVIDIA
 driver with the CUDA toolkit's NVRTC library, or a Vulkan 1.1 driver with
 `VK_KHR_push_descriptor`. CUDA is tried first where there is a driver, and

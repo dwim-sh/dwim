@@ -1,13 +1,13 @@
 mod cmd;
-mod config;
 mod markdown;
 mod opts;
-mod session;
 mod stderr;
 mod tui;
 mod units;
 
 use std::error::Error;
+
+use dwim::ui::{config, session};
 
 use crate::{
     cmd::{bench, download, once, serve, shell},
@@ -25,7 +25,8 @@ fn main() {
 
 fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
     let command = opts.command();
-    let session = matches!(command, Command::Shell | Command::Once(_));
+    let session = matches!(command, Command::Shell | Command::Once(_))
+        || (cfg!(feature = "gtk") && matches!(command, Command::Gtk(_)));
     let config = if session {
         Config::load()?
     } else {
@@ -50,6 +51,22 @@ fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
         Command::Bench => bench::run(&settings),
         Command::Serve => serve::run(&settings),
         Command::Shell => shell::run(settings, opts.thinking, opts.transcript.as_deref()),
+        Command::Gtk(prompt) => {
+            #[cfg(feature = "gtk")]
+            {
+                dwim::ui::gtk::run(settings, opts.thinking, opts.transcript.as_deref(), &prompt)
+            }
+            #[cfg(not(feature = "gtk"))]
+            {
+                let _ = prompt;
+                let executable = std::env::current_exe()
+                    .map_or_else(|_| "dwim".to_string(), |path| path.display().to_string());
+                Err(format!(
+                    "{executable} was built without GTK support: rebuild with cargo build --features gtk, or run the GTK-enabled binary"
+                )
+                .into())
+            }
+        }
         Command::Once(prompt) => {
             once::run(&settings, &prompt, opts.stats, opts.transcript.as_deref())
         }

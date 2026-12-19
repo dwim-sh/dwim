@@ -32,3 +32,14 @@ jobs:
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo build --locked
       - run: cargo test --locked -- --nocapture
+
+  gtk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev xvfb
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --features gtk --all-targets -- -D warnings
+      - run: cargo build --locked --features gtk
+      - run: xvfb-run -a cargo test --locked --features gtk ui::gtk

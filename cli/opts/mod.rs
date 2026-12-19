@@ -76,6 +76,10 @@ pub struct Opts {
     #[argh(switch)]
     pub thinking: bool,
 
+    /// open the GTK interface (requires a build with --features gtk)
+    #[argh(switch)]
+    pub gtk: bool,
+
     /// most tokens the model may think at a time before it is made to act,
     /// or 0 for no limit (default: 2048)
     #[argh(
@@ -191,6 +195,8 @@ impl Opts {
             Command::Bench
         } else if self.serve {
             Command::Serve
+        } else if self.gtk {
+            Command::Gtk(prompt.to_string())
         } else if prompt.is_empty() {
             Command::Shell
         } else {
@@ -211,6 +217,8 @@ pub enum Command {
     Serve,
     /// Start an interactive session.
     Shell,
+    /// Start the graphical interface, optionally with an initial prompt.
+    Gtk(String),
     /// Answer a prompt without the shell.
     Once(String),
 }
