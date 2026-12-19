@@ -464,6 +464,41 @@ routine step updates add no conversation entries.
 .B /verbose
 Show or hide thinking, and start new calls expanded while enabled.
 .PP
+A line starting with a bang runs a shell command directly, without the
+agent:
+.TP
+.B ! ls -la
+Runs
+.B ls -la
+in the directory the agent works in, through the shell program the model's
+commands run through (see
+.B \-\-shell
+). The command is not sent to the model and does not change the course of
+the work under way: the model keeps working while it runs. What the command
+printed is shown when it is over, and the last lines it printed show while
+it runs. Ctrl+C stops the command started last, with what it started, the
+way it interrupts the model; with no command running, it interrupts the
+model, and otherwise clears the line, or exits when the line is empty.
+.PP
+At an empty prompt, a bang switches to shell mode:
+.TP
+.B !
+Runs every line you type next as a shell command, not a message to the
+model, the same machinery as the model's bash tool. While the mode is on,
+the prompt in the input box is colored, the line over the input says
+.B Shell mode
+with how to leave, the footer says
+.B shell
+and
+.B ! exits
+, and the echo and the report of a command say the
+colored prompt as well. Type
+.B !
+at an empty prompt again to switch back. While the model works, a line
+typed in shell mode is still a command, not a message, and the model keeps
+working. Ctrl+C stops the command started last; with no command running,
+it has the same meaning as in normal mode.
+.PP
 A message entered while the model works changes its course: the model is
 stopped, and gets the message with the plan as it stands, the steps done
 kept. It changes the steps to come to fit, and goes on.

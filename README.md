@@ -87,6 +87,17 @@ Ctrl+T opens the current command directly; Up/Down selects rows and Enter
 expands or folds them. Esc closes details before interrupting work. Your
 draft stays intact. `/verbose` shows or hides thinking.
 
+A line starting with `!` runs the rest of it as a shell command, without
+the model: `! ls -la` shows what the command printed once it is over, and
+the last lines it printed while it runs. The command runs in the directory
+the agent works in, through the same shell as the model's commands. Ctrl+C
+stops the command started last, the way it interrupts the model.
+
+At an empty prompt, `!` switches to shell mode: every line you type is then
+a shell command, not a message to the model. Shell mode is marked by a
+yellow prompt, a `● Shell mode` line over the input box, and a footer that
+says `shell · ! exits`. Type `!` again at an empty prompt to switch back.
+
 Finished work folds into one record in the conversation. Its steps and
 output remain available when you start another task. If you are inspecting
 output when it finishes, the view stays open until you close it.
