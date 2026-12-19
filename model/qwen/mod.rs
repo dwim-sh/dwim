@@ -32,10 +32,12 @@ pub const QWEN4_35B: Weights = Weights {
         File {
             name: FILE,
             digest: "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",
+            size: 24_719_106_144,
         },
         File {
             name: "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
             digest: "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+            size: 11_520_258_240,
         },
     ],
 };
