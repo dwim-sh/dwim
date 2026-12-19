@@ -40,7 +40,8 @@ in one program. One package: `lib.rs` is the library, `cli/` and
   module each: `once`, `serve`, `bench`, `download`
 - `ui/` - the interfaces and what they share: `config` (what is kept in
   `config.json`), `session` (the settings a session runs with, and
-  opening it), `worker` (the thread that has the session), `units`
+  opening it), `worker` (the thread that has the session), `report`
+  (what the terminal is told dwim is doing), `units`
   (sizes and counts as text); and `tui/`, the terminal shell `dwim` opens
   (`screen` is its drawing and key handling, `markdown` renders replies,
   and `picker`, `slash`, `view`, `activity` the shell's parts)

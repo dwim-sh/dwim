@@ -14,6 +14,7 @@ mod view;
 use std::{
     env,
     error::Error,
+    mem,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -41,6 +42,7 @@ use crate::{
     tools::plan::Plan,
     ui::{
         config::{self, Config},
+        report::{Need, Report, State},
         session::{self, Settings},
         tilde,
         worker::{Reply, Request, Worker},
@@ -76,9 +78,16 @@ pub fn run(
     let served = settings.served.as_ref().and_then(|served| served.model);
     let shell = settings.shell.clone();
     let worker = Worker::spawn(settings, log);
+    let cwd = env::current_dir().unwrap_or_default();
+    // The terminal is titled with the directory's name, which tells one
+    // session from another on a row of tabs.
+    let place = match cwd.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => tilde(&cwd),
+    };
 
     let mut app = App {
-        screen: Screen::new()?,
+        screen: Screen::new(&format!("dwim · {place}"))?,
         model,
         provider,
         served,
@@ -87,7 +96,7 @@ pub fn run(
         device_name: None,
         size: None,
         transcript,
-        cwd: env::current_dir().unwrap_or_default(),
+        cwd,
         input: Input::default(),
         picker: None,
         providers: None,
@@ -118,6 +127,9 @@ pub fn run(
         work: activity::Work::default(),
         redirect: None,
         unheeded: false,
+        message: String::new(),
+        answering: false,
+        unseen: None,
         lines: Vec::new(),
         blank: false,
         shell_jobs: Jobs::new(),
@@ -423,6 +435,14 @@ struct App {
     /// whether the message was taken in: the model may go on with the step
     /// it was at as if there were none.
     unheeded: bool,
+    /// The message the model is answering, or the one it last answered,
+    /// and whether the turn under way answers a message rather than doing
+    /// what a command asks.
+    message: String,
+    answering: bool,
+    /// How the last turn ended, done or with an error, until the user is
+    /// back at the keyboard: what the terminal is told meanwhile.
+    unseen: Option<Report>,
     /// Lines waiting to join the conversation, and whether the last line
     /// added to it was blank.
     lines: Vec<Entry>,
@@ -452,8 +472,20 @@ impl App {
                 self.draw()?;
                 dirty = false;
             }
+            self.screen.report(&self.report());
             if event::poll(TICK)? {
-                match event::read()? {
+                let input = event::read()?;
+                // A key, a paste, or a click is the user back at the
+                // keyboard, who has seen how the last turn ended.
+                if match &input {
+                    Key::Key(key) => key.kind != KeyEventKind::Release,
+                    Key::Paste(_) => true,
+                    Key::Mouse(mouse) => mouse.kind != MouseEventKind::Moved,
+                    _ => false,
+                } {
+                    self.unseen = None;
+                }
+                match input {
                     Key::Key(key) if key.kind != KeyEventKind::Release => {
                         // Dragging already copied the text. Ctrl+C after
                         // that only clears the highlight, without quitting.
@@ -1364,6 +1396,12 @@ impl App {
         self.committed = 0;
         self.interrupted = false;
         self.unheeded = matches!(request, Request::Message(_));
+        self.answering = false;
+        if let Request::Message(message) = &request {
+            self.message = message.clone();
+            self.answering = true;
+        }
+        self.unseen = None;
         self.status = Status::Reading(Instant::now());
         self.worker.send(request);
     }
@@ -1385,6 +1423,7 @@ impl App {
                 self.work.finish(self.interrupted);
                 self.unheeded = false;
                 self.status = Status::Idle;
+                let answered = mem::take(&mut self.answering) && !self.interrupted;
                 // What the user wrote while the model worked is the next
                 // message, which the model was stopped for.
                 match self.redirect.take() {
@@ -1396,6 +1435,14 @@ impl App {
                     _ if self.interrupted => {
                         self.lines
                             .push(vec![span("  ⎿ Interrupted").dark_gray()].into());
+                    }
+                    // The reply is there to read, unless the turn failed.
+                    _ if answered && self.unseen.is_none() => {
+                        self.unseen = Some(Report {
+                            state: State::Done,
+                            progress: None,
+                            message: self.message.clone(),
+                        });
                     }
                     _ => {}
                 }
@@ -1444,11 +1491,13 @@ impl App {
                 self.finish();
                 self.lines
                     .push(vec![span("● ").light_red(), span(format!("error: {e}"))].into());
+                self.unseen = Some(failed(e));
             }
             Reply::Unopened(e) => {
                 self.finish();
                 self.lines
                     .push(vec![span("● ").light_red(), span(format!("error: {e}"))].into());
+                self.unseen = Some(failed(e));
                 self.provider = None;
                 self.device_name = None;
                 self.size = None;
@@ -1910,6 +1959,60 @@ impl App {
         Ok(())
     }
 
+    /// What the terminal is told the shell is doing: waiting on a sign-in,
+    /// at work, with the step of the plan under way or the message being
+    /// answered, and how far along that is where there is a measure of
+    /// it, or at rest, with how the last turn ended until the user has
+    /// seen it.
+    fn report(&self) -> Report {
+        if self.signin.is_some() {
+            return Report {
+                state: State::Blocked(Need::Auth),
+                progress: None,
+                message: "Sign in to OpenRouter in the browser".to_string(),
+            };
+        }
+        let percent =
+            |done: u64, total: u64| (total > 0).then(|| (done.min(total) * 100 / total) as u8);
+        let (message, progress) = match &self.status {
+            Status::Idle => match self.shell_jobs.active().first() {
+                Some(job) => (format!("! {}", job.command), None),
+                None => return self.unseen.clone().unwrap_or_default(),
+            },
+            Status::Downloading { done, total, .. } => (
+                self.doing_what(),
+                total.and_then(|total| percent(*done, total)),
+            ),
+            Status::Starting { done, total, .. } => {
+                (self.doing_what(), percent(*done as u64, *total as u64))
+            }
+            Status::Prompting { read, total, .. } => {
+                (self.doing_what(), percent(*read as u64, *total as u64))
+            }
+            _ if !self.working() || !self.answering => (self.doing_what(), None),
+            // The plan is from before the message until the model has
+            // taken the message in.
+            _ => match self.plan.under_way() {
+                Some(step) if !self.unheeded => (
+                    self.plan.steps()[step].text.clone(),
+                    percent(self.plan.done() as u64, self.plan.steps().len() as u64),
+                ),
+                _ => (self.message.clone(), None),
+            },
+        };
+        Report {
+            state: State::Working,
+            progress,
+            message,
+        }
+    }
+
+    /// What the model is doing while it's busy, as the status line puts
+    /// it.
+    fn doing_what(&self) -> String {
+        self.doing().map(|(_, verb, _)| verb).unwrap_or_default()
+    }
+
     /// The line over the input box: what the model is doing, with a
     /// spinner, while it's busy. While the model loads, which the footer
     /// tells of, it says what can be done meanwhile instead. In shell
@@ -2099,6 +2202,15 @@ impl App {
             ),
         };
         Some((frame(since), verb.to_string(), details))
+    }
+}
+
+/// What the terminal is told of a turn that failed with `error`.
+fn failed(error: String) -> Report {
+    Report {
+        state: State::Error,
+        progress: None,
+        message: error,
     }
 }
 
