@@ -46,8 +46,10 @@ pub struct Worker {
 
 impl Worker {
     /// Starts the thread, which loads the model as `settings` have it and
-    /// keeps the session in `transcript`.
-    pub fn spawn(settings: Settings, transcript: Transcript) -> Self {
+    /// keeps the session in `transcript`. If `unpicked` is set, where the
+    /// model runs is the user's to pick first, and the thread loads
+    /// nothing until a [`Request::Model`] says where.
+    pub fn spawn(settings: Settings, transcript: Transcript, unpicked: bool) -> Self {
         let (requests, requests_rx) = mpsc::channel();
         let (replies_tx, replies) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -56,7 +58,15 @@ impl Worker {
             let stop = stop.clone();
             move || {
                 let _done = done;
-                if let Err(e) = work(settings, transcript, requests_rx, &replies_tx, &stop) {
+                let worked = work(
+                    settings,
+                    transcript,
+                    unpicked,
+                    requests_rx,
+                    &replies_tx,
+                    &stop,
+                );
+                if let Err(e) = worked {
                     let _ = replies_tx.send(Reply::Failed(e.to_string()));
                 }
             }
@@ -172,16 +182,18 @@ pub enum Reply {
 
 /// Loads the model as `settings` have it and answers messages until the UI
 /// hangs up, keeping the session in `transcript`. While the model loads,
-/// another can be picked, and is loaded instead.
+/// another can be picked, and is loaded instead. If `unpicked` is set,
+/// none is loaded until one is picked.
 fn work(
     mut settings: Settings,
     transcript: Transcript,
+    unpicked: bool,
     requests: Receiver<Request>,
     replies: &Sender<Reply>,
     stop: &AtomicBool,
 ) -> Result<(), Box<dyn Error>> {
     let loading = Instant::now();
-    let Some((session, system)) = open(&mut settings, &requests, replies)? else {
+    let Some((session, system)) = open(&mut settings, unpicked, &requests, replies)? else {
         return Ok(());
     };
     let mut harness = session::harness(&settings, session, system, transcript)?;
@@ -270,16 +282,21 @@ fn work(
 /// Opens the session where `settings` have the model, and its system
 /// prompt, without keeping the shell waiting: a model picked meanwhile
 /// changes `settings`, and the session is opened there instead, the one
-/// being opened left to itself. Where the model has nowhere to run, or
-/// the session cannot be opened, nothing is opened until one is picked.
-/// Nothing if the shell hangs up first.
+/// being opened left to itself. Where the model has nowhere to run, the
+/// session cannot be opened, or where it runs is `unpicked`, nothing is
+/// opened until one is picked. Nothing if the shell hangs up first.
 fn open(
     settings: &mut Settings,
+    unpicked: bool,
     requests: &Receiver<Request>,
     replies: &Sender<Reply>,
 ) -> Result<Option<(Session, String)>, Box<dyn Error>> {
-    let mut opening = session::provider(settings.provider, settings.model)?
-        .map(|_| Opening::start(settings, replies));
+    let mut opening = if unpicked {
+        None
+    } else {
+        session::provider(settings.provider, settings.model)?
+            .map(|_| Opening::start(settings, replies))
+    };
     loop {
         if let Some(open) = &opening {
             match open.opened.try_recv() {

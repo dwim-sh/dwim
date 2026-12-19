@@ -364,6 +364,12 @@ impl Screen {
         }
     }
 
+    /// Shows the cursor where it is drawn, or hides it, as where nothing
+    /// is typed.
+    pub fn show_cursor(&mut self, shown: bool) {
+        self.renderer.cursorless = !shown;
+    }
+
     /// Adds finished lines to history, shows the streaming reply after them,
     /// and draws the input area with its cursor at the given (row, column).
     pub fn draw(
@@ -414,6 +420,8 @@ struct Renderer<B: Backend> {
     work_expanded: bool,
     work_current: Option<usize>,
     inset: u16,
+    /// Whether the cursor is hidden, as where nothing is typed.
+    cursorless: bool,
 }
 
 impl<B: Backend> Renderer<B> {
@@ -427,6 +435,7 @@ impl<B: Backend> Renderer<B> {
             work_expanded: false,
             work_current: None,
             inset: 0,
+            cursorless: false,
         })
     }
 
@@ -480,6 +489,7 @@ impl<B: Backend> Renderer<B> {
         let work_area = &mut self.work_area;
         let work_current = self.work_current;
         let inset = self.inset;
+        let cursorless = self.cursorless;
         self.terminal.draw(|frame| {
             let area = content_area(frame.area(), inset);
             let columns = area.width.max(1) as usize;
@@ -535,6 +545,7 @@ impl<B: Backend> Renderer<B> {
             }
             if height > 0
                 && area.width > 0
+                && !cursorless
                 && history.selected.is_none()
                 && work.as_ref().is_none_or(|work| work.selected.is_none())
             {

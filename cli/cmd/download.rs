@@ -11,7 +11,7 @@ use crate::{
 /// prints the path of its weights.
 pub fn run(settings: &Settings) -> Result<(), Box<dyn Error>> {
     let mut stderr = Stderr::new();
-    let dir = session::fetch_model(settings, |loading| stderr.report(&loading))?;
+    let dir = session::fetch_model(settings.model, |loading| stderr.report(&loading))?;
     if let Some(weights) = settings.model.weights() {
         println!("{}", weights.path(&dir).display());
     }

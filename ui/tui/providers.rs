@@ -3,7 +3,7 @@
 //! `/login`, the hosts and the keys to them.
 
 use crate::{
-    model::Model,
+    model::{Model, OnDisk, Weights},
     providers::{
         Kind, cerebras, endpoint,
         hosted::{self, Host},
@@ -16,7 +16,10 @@ use crate::{
     },
 };
 
-use super::picker::{Account, Choice, Group};
+use super::{
+    picker::{Account, Choice, Group},
+    welcome::{Fetched, Offer, Standing, Welcome},
+};
 
 /// The providers a model can run at, each with the models it runs, for
 /// the model picker, and whether there are more that it cannot: one that
@@ -75,6 +78,53 @@ pub fn provider_choices(config: &Config) -> Vec<Choice> {
             disabled: config.disabled(kind),
         })
         .collect()
+}
+
+/// The welcome of the first run: this machine, the hosts in the order a
+/// model is run at the first there is a key to, and the user's own
+/// server, each with the model `model_at` says would run there, and how
+/// things stand: on this machine whether it has the memory for the
+/// model, and how much of the model's weights are downloaded; at a host
+/// whether there is a key to it; at the server whether its address is
+/// kept.
+pub fn welcome(model_at: impl Fn(Kind) -> Model) -> Welcome {
+    let offer = |kind: Kind| {
+        let model = model_at(kind);
+        let standing = match (kind, kind.host()) {
+            (Kind::Endpoint, _) if session::server_address().is_some() => Standing::Ready,
+            (Kind::Endpoint, _) => Standing::Wanted,
+            (_, None) => match (memory::check(), model.weights()) {
+                (Err(e), _) => Standing::Unsupported(e.to_string()),
+                (Ok(()), None) => {
+                    Standing::Unsupported(format!("{model} does not run on this machine"))
+                }
+                (Ok(()), Some(weights)) => Standing::Weights(fetched(weights)),
+            },
+            (_, Some(host)) if hosted::key::find(host).is_some() => Standing::Ready,
+            (_, Some(_)) => Standing::Wanted,
+        };
+        Offer {
+            provider: kind,
+            name: label(kind),
+            model,
+            standing,
+        }
+    };
+    let hosts = [Kind::OpenRouter, Kind::Vercel, Kind::Cerebras];
+    Welcome::new(
+        offer(Kind::Local),
+        hosts.into_iter().map(offer).collect(),
+        offer(Kind::Endpoint),
+    )
+}
+
+/// How much of `weights` is downloaded.
+pub fn fetched(weights: &Weights) -> Fetched {
+    match weights.dir().map(|dir| weights.on_disk(&dir)) {
+        Some(OnDisk { files, of, .. }) if files == of => Fetched::Here,
+        Some(OnDisk { files, .. }) if files > 0 => Fetched::Partial,
+        _ => Fetched::Missing(weights.size()),
+    }
 }
 
 /// The providers in the order the pickers show them: this machine, then
