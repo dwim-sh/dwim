@@ -103,7 +103,7 @@ output remain available when you start another task. If you are inspecting
 output when it finishes, the view stays open until you close it.
 
 <div align="center">
-  <img src="https://dwim.sh/demo.gif" width="720" alt="A dwim session: the user types Hello!, the model thinks, and replies that it is in the dwim project and asks what to work on">
+  <img src="https://dwim.sh/demo.gif" width="720" alt="A dwim session: the user types The tests fail. Fix slugify., the model reads the project, runs the tests and plans the fix in two steps, and replies that both tests pass now and what the bug in slugify.py was">
 </div>
 
 To ask one thing and exit, give the prompt on the command line:
