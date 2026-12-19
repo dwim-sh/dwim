@@ -1,5 +1,5 @@
 name = "specs"
-defaultTargets = ["Dwim"]
+defaultTargets = ["Dwim", "compaction-oracle", "read-oracle"]
 
 [[lean_lib]]
 name = "Dwim"
@@ -7,3 +7,7 @@ name = "Dwim"
 [[lean_exe]]
 name = "compaction-oracle"
 root = "CompactionOracle"
+
+[[lean_exe]]
+name = "read-oracle"
+root = "ReadOracle"
