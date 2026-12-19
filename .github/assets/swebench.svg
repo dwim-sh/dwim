@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 404 146" width="404" height="146" role="img" aria-labelledby="title desc">
   <title id="title">SWE-bench Verified Mini: issues resolved, of 50</title>
-  <desc id="desc">dwim resolved 32 of 50 issues and OpenCode 26, both with Qwen3.8-27B at Vercel's AI Gateway, with 600 seconds an issue.</desc>
+  <desc id="desc">dwim resolved 32 of 50 issues and OpenCode 33, both with Inkling 2 Mini at OpenRouter, with 600 seconds an issue.</desc>
   <style>
     text   { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
     .head  { font-size: 14px; font-weight: 600; fill: #1f2328; }
@@ -27,9 +27,9 @@
 
   <text class="name" x="0" y="86">OpenCode</text>
   <rect class="track" x="84" y="70" width="286" height="22" rx="3"/>
-  <rect class="other" x="84" y="70" width="149" height="22" rx="3"/>
-  <text class="value" x="378" y="86">26</text>
+  <rect class="other" x="84" y="70" width="189" height="22" rx="3"/>
+  <text class="value" x="378" y="86">33</text>
 
-  <text class="note" x="0" y="120">Both with Qwen3.8-27B at Vercel's AI Gateway,</text>
+  <text class="note" x="0" y="120">Both with Inkling 2 Mini at OpenRouter,</text>
   <text class="note" x="0" y="136">600 seconds an issue.</text>
 </svg>

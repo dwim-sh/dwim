@@ -327,7 +327,7 @@ def manifest(args, agent):
     described = "gold"
     if agent:
         version = subprocess.run([agent, "--version"], capture_output=True, text=True).stdout.strip()
-        described = {"name": args.agent, "version": version.removeprefix("dwim ")}
+        described = {"name": args.agent, "version": version.removeprefix("dwim ").removeprefix("opencode v")}
         if args.agent == "dwim":
             source = (".", ":(exclude)evals")
             described["commit"] = git("log", "-1", "--format=%H", "--", *source, cwd=ROOT).strip()
@@ -517,7 +517,7 @@ def command(args, agent, shell, out, task):
             "OPENCODE_CONFIG_CONTENT": json.dumps(OPENCODE),
             "OPENCODE_DISABLE_CLAUDE_CODE": "1",
         }
-        return [agent, "run", "--pure", "--print-logs", "--format", "json", "--model", args.model, *args.agent_args, task], environment, True
+        return [agent, "run", "--standalone", "--auto", "--print-logs", "--format", "json", "--model", args.model, *args.agent_args, task], environment, True
     transcript = str(out / "transcript.jsonl")
     return [agent, "--model", args.model, "--shell", str(shell), "--transcript", transcript, *args.agent_args, task], {}, False
 
