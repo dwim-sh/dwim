@@ -66,10 +66,48 @@ use crate::{
 pub const IDLE: Duration = Duration::from_secs(10 * 60);
 
 /// Where the server listens: in the user's runtime directory, or the
-/// temporary directory where there is none, named for the user.
-pub fn socket_path() -> PathBuf {
-    let dir = sys::dirs::runtime().unwrap_or_else(env::temp_dir);
-    dir.join(format!("dwim-{}.sock", sys::user::id()))
+/// temporary directory where there is none, named for the user. See
+/// [`socket_path_in`] for when that is not where it is, and when there is
+/// nowhere.
+pub fn socket_path() -> io::Result<PathBuf> {
+    socket_path_in(&sys::dirs::runtime().unwrap_or_else(env::temp_dir))
+}
+
+/// Where the server listens, given the directory `dir` for it: always in a
+/// directory that is the user's alone.
+///
+/// A session runs the tool calls of whatever answers at the socket, and
+/// sends it the conversation, and the protocol has nothing to tell one
+/// server from another by. So the socket is only ever in a directory
+/// nobody else can put a socket in, or open one in: `dir` itself where it
+/// is the user's alone, as a runtime directory is, and macOS's temporary
+/// directory; and otherwise a directory of dwim's own in it, made the
+/// user's alone. `/tmp` is where that matters: there, anyone could listen
+/// at the socket's name before the user's server did, and be taken for it.
+///
+/// Fails if that directory of dwim's own is there and is not the user's
+/// alone: someone else made it, and what is in it is theirs.
+fn socket_path_in(dir: &Path) -> io::Result<PathBuf> {
+    let uid = sys::user::id();
+    let dir = if sys::fs::is_private_dir(dir) {
+        dir.to_path_buf()
+    } else {
+        // Not a name `bash` takes for a dead process's output directory.
+        let own = dir.join(format!("dwim-server-{uid}"));
+        sys::fs::create_private_dir(&own)?;
+        if !sys::fs::is_private_dir(&own) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} is not yours alone, so a dwim server listening there could be anyone's: \
+                     remove it, or set XDG_RUNTIME_DIR to a directory only you can use",
+                    own.display()
+                ),
+            ));
+        }
+        own
+    };
+    Ok(dir.join(format!("dwim-{uid}.sock")))
 }
 
 /// Which build of dwim this is: its version, and the size and the
@@ -1257,5 +1295,69 @@ mod tests {
             .unwrap();
         drop(session);
         handle.join().unwrap();
+    }
+
+    /// A directory of the test's own with `mode`, as the runtime or the
+    /// temporary directory the socket is to go in.
+    fn directory(name: &str, mode: u32) -> PathBuf {
+        let dir = env::temp_dir().join(format!("dwim-test-{name}-{}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        sys::fs::set_mode(&dir, mode).unwrap();
+        dir
+    }
+
+    #[test]
+    fn listens_in_a_directory_that_is_the_users_alone_as_it_is() {
+        let dir = directory("private", 0o700);
+        let path = socket_path_in(&dir);
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(path.unwrap().parent(), Some(dir.as_path()));
+    }
+
+    #[test]
+    fn listens_in_a_directory_of_its_own_where_others_can_write() {
+        let dir = directory("shared", 0o1777);
+        let path = socket_path_in(&dir);
+        let own = path.as_ref().ok().and_then(|path| path.parent());
+        let private = own.is_some_and(sys::fs::is_private_dir);
+        let inside = own.and_then(Path::parent) == Some(dir.as_path());
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert!(
+            inside,
+            "{path:?} is not in a directory in {}",
+            dir.display()
+        );
+        assert!(private, "{path:?} is where others can put a socket");
+    }
+
+    #[test]
+    fn refuses_a_directory_of_its_own_that_someone_else_could_have_made() {
+        // Another user's directory cannot be made here, so one others can
+        // write to stands for it: neither is the user's alone.
+        let dir = directory("planted", 0o1777);
+        let own = socket_path_in(&dir).unwrap();
+        let own = own.parent().unwrap();
+        sys::fs::set_mode(own, 0o777).unwrap();
+        let path = socket_path_in(&dir);
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert!(path.is_err(), "took {path:?} for a place to listen");
+    }
+
+    #[test]
+    fn refuses_a_link_to_a_directory_where_its_own_would_be() {
+        let dir = directory("linked", 0o1777);
+        let elsewhere = directory("elsewhere", 0o700);
+        let own = socket_path_in(&dir).unwrap();
+        let own = own.parent().unwrap();
+        fs::remove_dir(own).unwrap();
+        sys::fs::symlink(&elsewhere, own).unwrap();
+        let path = socket_path_in(&dir);
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&elsewhere).unwrap();
+
+        assert!(path.is_err(), "followed a link to {path:?}");
     }
 }

@@ -634,7 +634,16 @@ instead.
 .I $XDG_RUNTIME_DIR/dwim-<uid>.sock
 The socket the server listens on, in the temporary directory where there
 is no runtime directory, as on macOS. A session connects to it, and starts
-a server when nothing answers.
+a server when nothing answers. A session runs the commands of whatever
+answers there, so the socket is only ever in a directory that is yours
+alone: where the runtime or the temporary directory is one others can
+write to, as
+.I /tmp
+is, the socket is in
+.I dwim\-server\-<uid>/
+there, which
+.B dwim
+makes yours alone, and refuses to use if someone else made it first.
 .TP
 .I ~/.local/state/dwim/server.log
 Where a server that a session started writes what it reports: how
