@@ -80,7 +80,9 @@ Model to run, by name. There are two families, each with a model that
 runs on this machine and a larger one that takes more memory than a
 machine has, or has no weights to download, and runs only at a host:
 .B inkling2\-mini
-(default) and
+(default, until
+.B /model
+picks another) and
 .BR inkling2\-small ;
 .B qwen4\-35b\-a3b
 and
@@ -118,7 +120,12 @@ or
 at your own chat completions server, such as llama.cpp's or vLLM's, at
 the address given to
 .BR /login .
-Without the option, the model runs there where the server's address is
+Without the option or
+.BR \-\-model ,
+the model
+.B /model
+last picked runs where it was picked, if it still can.
+Otherwise the model runs at your own server where its address is
 given, else on this machine where it can, and
 where it cannot, at OpenRouter if there is a key to it, or else at
 Vercel's AI Gateway if there is a key to that, passing over a provider
@@ -349,6 +356,16 @@ up and down move over the models, left and right change the provider,
 enter picks, esc cancels.
 Picking another model, or another provider, moves the conversation
 there.
+The pick is kept in
+.IR config.json ,
+and
+.B dwim
+starts on it from then on unless
+.B \-\-model
+or
+.B \-\-provider
+says otherwise; a pick whose provider is disabled since, or has no key
+any more, is passed over.
 A model the provider does not run is shown, but cannot be picked.
 Only the providers a model can run at are shown, this machine first and
 then the others by name: one that is disabled, or has no key, or this
@@ -548,7 +565,15 @@ downloads the model again on the next run. The cache is in the same place
 on every system.
 .TP
 .I ~/.config/dwim/config.json
-The configuration, which lists the providers disabled with
+The configuration, which has the model last picked with
+.B /model
+and where it runs, by the names
+.B \-\-model
+and
+.B \-\-provider
+take, as in
+.BR "{ \(dqmodel\(dq: { \(dqname\(dq: \(dqinkling2\-mini\(dq, \(dqprovider\(dq: \(dqopenrouter\(dq } }" ,
+the providers disabled with
 .BR /provider ,
 by the names
 .B \-\-provider

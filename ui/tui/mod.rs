@@ -739,7 +739,8 @@ impl App {
     /// change the provider, up and down move over the models it runs,
     /// enter picks, and esc closes the picker. Picking the model the
     /// session is on, where it runs, shows it; picking another, or another
-    /// provider of it, moves the conversation there.
+    /// provider of it, moves the conversation there. Either way the pick
+    /// is kept, for the sessions to come to start on.
     fn pick(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let Some(picker) = &mut self.picker else {
@@ -757,18 +758,30 @@ impl App {
             KeyCode::Enter => {
                 let picked = picker.picked();
                 self.picker = None;
-                match picked {
-                    Some((provider, model))
-                        if Some(provider) == self.provider && model == self.model =>
-                    {
-                        let lines = self.model_listing();
-                        self.say(&lines);
-                    }
-                    Some((provider, model)) => self.switch(provider, model),
-                    None => {}
+                let Some((provider, model)) = picked else {
+                    return;
+                };
+                self.keep_model(provider, model);
+                if Some(provider) == self.provider && model == self.model {
+                    let lines = self.model_listing();
+                    self.say(&lines);
+                } else {
+                    self.switch(provider, model);
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Keeps `model` at `provider` in the configuration, as what the
+    /// sessions to come start on, and says why if it cannot be kept.
+    fn keep_model(&mut self, provider: Kind, model: Model) {
+        let saved = Config::load().and_then(|mut config| {
+            config.set_model(provider, model);
+            config.save()
+        });
+        if let Err(e) = saved {
+            self.say(&view::notice(format!("The pick is not kept: {e}")));
         }
     }
 

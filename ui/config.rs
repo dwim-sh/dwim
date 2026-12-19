@@ -1,10 +1,12 @@
-//! What the `dwim` command keeps from one run to the next: the providers
-//! that are disabled, and where the user's own server is. It is a JSON
-//! file in the user's configuration directory, written by the shell's
-//! `/provider` and `/login` and fit to edit by hand:
+//! What the `dwim` command keeps from one run to the next: the model
+//! picked and where it runs, the providers that are disabled, and where
+//! the user's own server is. It is a JSON file in the user's
+//! configuration directory, written by the shell's `/model`, `/provider`
+//! and `/login` and fit to edit by hand:
 //!
 //! ```json
 //! {
+//!   "model": { "name": "inkling2-mini", "provider": "openrouter" },
 //!   "disabled_providers": ["local"],
 //!   "endpoint": { "url": "http://localhost:8080", "model": "Qwen/Qwen4-35B-A3B" }
 //! }
@@ -22,6 +24,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     harness::Steering,
+    model::Model,
     providers::{Kind, endpoint::Address},
     sys,
 };
@@ -29,6 +32,9 @@ use crate::{
 /// The configuration, as the file has it.
 #[derive(Default, Deserialize, Serialize)]
 pub struct Config {
+    /// The model `/model` last picked, which a session starts on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<Picked>,
     /// The providers that are disabled, by the names `--provider` takes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     disabled_providers: Vec<String>,
@@ -59,6 +65,21 @@ impl Config {
             Err(e) => return Err(format!("{}: {e}", path.display()).into()),
         };
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()).into())
+    }
+
+    /// The model `/model` last picked and the provider it was picked at,
+    /// if this version of dwim knows both by name.
+    pub fn model(&self) -> Option<(Kind, Model)> {
+        let picked = self.model.as_ref()?;
+        Some((picked.provider.parse().ok()?, picked.name.parse().ok()?))
+    }
+
+    /// Keeps `model` at `provider` as what a session starts on.
+    pub fn set_model(&mut self, provider: Kind, model: Model) {
+        self.model = Some(Picked {
+            name: model.name().to_string(),
+            provider: provider.to_string(),
+        });
     }
 
     /// Whether `provider` is disabled: a model runs there only when the
@@ -119,6 +140,14 @@ impl Config {
     }
 }
 
+/// A model and where it runs, by the names `--model` and `--provider`
+/// take.
+#[derive(Deserialize, Serialize)]
+struct Picked {
+    name: String,
+    provider: String,
+}
+
 #[derive(Deserialize, Serialize)]
 struct Endpoint {
     url: String,
@@ -156,6 +185,35 @@ mod tests {
 
         assert_eq!(config.endpoint(), Some(server));
         assert!(config.disabled(Kind::Local));
+    }
+
+    #[test]
+    fn the_model_picked_is_kept_when_a_provider_is_disabled() {
+        let dir = std::env::temp_dir().join(format!("dwim-picked-{}", std::process::id()));
+        let path = dir.join("config.json");
+        let mut config = Config::default();
+        config.set_model(Kind::OpenRouter, Model::InklingSmall);
+        config.write(&path).unwrap();
+
+        let mut config = Config::read(&path).unwrap();
+        config.set_disabled(Kind::Local, true);
+        config.write(&path).unwrap();
+        let config = Config::read(&path).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(
+            config.model(),
+            Some((Kind::OpenRouter, Model::InklingSmall))
+        );
+    }
+
+    #[test]
+    fn a_model_picked_that_this_version_does_not_know_is_no_pick() {
+        let config: Config =
+            serde_json::from_str(r#"{"model": {"name": "inkling9", "provider": "openrouter"}}"#)
+                .unwrap();
+
+        assert_eq!(config.model(), None);
     }
 
     #[test]

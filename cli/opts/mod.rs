@@ -18,11 +18,12 @@ use crate::{
 /// A coding agent at the command line
 #[derive(FromArgs)]
 pub struct Opts {
-    /// model to run: inkling2-mini (default) or qwen4-35b-a3b, on this
-    /// machine, at OpenRouter or at Vercel, or the larger of each
-    /// family, inkling2-small or qwen4-max, at OpenRouter or Vercel,
-    /// and inkling2-small at Cerebras too (default at your own server:
-    /// the one it serves)
+    /// model to run: inkling2-mini or qwen4-35b-a3b, on this machine, at
+    /// OpenRouter or at Vercel, or the larger of each family,
+    /// inkling2-small or qwen4-max, at OpenRouter or Vercel, and
+    /// inkling2-small at Cerebras too (default: the one /model last
+    /// picked, else inkling2-mini, and at your own server the one it
+    /// serves)
     #[argh(option)]
     pub model: Option<Model>,
 
@@ -30,9 +31,9 @@ pub struct Opts {
     /// key in OPENROUTER_API_KEY, vercel, Vercel's AI Gateway, with the
     /// key in AI_GATEWAY_API_KEY, cerebras, with the key in
     /// CEREBRAS_API_KEY, or endpoint, your own server, whose address
-    /// /login takes (default: endpoint where its address is kept, else
-    /// local where the model runs here, and a host there is a key to where
-    /// it does not)
+    /// /login takes (default: where /model last picked, else endpoint
+    /// where its address is kept, else local where the model runs here,
+    /// and a host there is a key to where it does not)
     #[argh(option)]
     pub provider: Option<Kind>,
 
@@ -157,12 +158,21 @@ impl Opts {
         }
     }
 
-    /// How the model runs, as the options set it.
+    /// How the model runs, as the options set it: the model `/model` last
+    /// picked, where it picked it, if they name neither a model nor a
+    /// provider.
     pub fn settings(&self, config: &Config) -> Settings {
-        let model = self.model.unwrap_or_default();
+        let kept = match (self.model, self.provider) {
+            (None, None) => session::kept(config),
+            _ => None,
+        };
+        let model = self
+            .model
+            .or(kept.map(|(_, model)| model))
+            .unwrap_or_default();
         Settings {
             model,
-            provider: self.provider,
+            provider: self.provider.or(kept.map(|(provider, _)| provider)),
             device: self.device,
             context: self.context,
             sessions: self.sessions,
@@ -274,6 +284,22 @@ mod tests {
         assert_eq!(
             settings(&["--steering-off", ""]).steering,
             Steering::default()
+        );
+    }
+
+    #[test]
+    fn a_model_or_provider_on_the_command_line_wins_over_the_one_kept() {
+        let config: Config =
+            serde_json::from_str(r#"{"model": {"name": "qwen4-max", "provider": "vercel"}}"#)
+                .unwrap();
+        let settings = |args: &[&str]| Opts::from_args(&["dwim"], args).unwrap().settings(&config);
+
+        let named = settings(&["--model", "inkling2-mini"]);
+        assert_eq!((named.model, named.provider), (Model::InklingMini, None));
+        let placed = settings(&["--provider", "local"]);
+        assert_eq!(
+            (placed.model, placed.provider),
+            (Model::default(), Some(Kind::Local))
         );
     }
 
