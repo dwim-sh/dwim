@@ -88,8 +88,8 @@ pub struct Ready {
     pub loading: Duration,
 }
 
-/// Where `model` runs: at `provider` if the command line named one, and
-/// otherwise at the user's own server if `/login` kept its address, or
+/// Where `model` runs: at `provider` if the command line named one, or
+/// `/model` picked one that is kept, and otherwise at the user's own server if `/login` kept its address, or
 /// else on this machine if it can, or at a host there is a key to:
 /// OpenRouter, or else Vercel's AI Gateway, or else Cerebras, leaving out
 /// the providers the configuration disables. Nowhere, if the command line
@@ -128,6 +128,16 @@ pub fn provider(provider: Option<Kind>, model: Model) -> Result<Option<Kind>, Bo
                 .find(|&kind| !config.disabled(kind) && ready(kind, model)))
         }
     }
+}
+
+/// The model `/model` last picked and where it runs, as `config` keeps
+/// them, which a session starts on when the command line names neither:
+/// nothing if the provider is disabled since, or the model can no longer
+/// run there, as at a host signed out of.
+pub fn kept(config: &Config) -> Option<(Kind, Model)> {
+    config
+        .model()
+        .filter(|&(kind, model)| !config.disabled(kind) && ready(kind, model))
 }
 
 /// The providers, in the order a model is run at the first that can run
@@ -585,6 +595,15 @@ mod tests {
     use crate::harness::Event;
 
     use super::*;
+
+    #[test]
+    fn a_session_does_not_start_on_the_model_kept_at_a_provider_disabled_since() {
+        let mut config = Config::default();
+        config.set_model(Kind::OpenRouter, Model::InklingSmall);
+        config.set_disabled(Kind::OpenRouter, true);
+
+        assert_eq!(kept(&config), None);
+    }
 
     #[test]
     fn a_session_at_the_users_server_asks_for_the_model_it_runs_as_the_server_named_it() {
