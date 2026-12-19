@@ -23,18 +23,50 @@ use std::{
     time::Instant,
 };
 
-use dwim::harness::{Event, Transcript};
+use dwim::{
+    harness::{Event, Transcript},
+    ui::report::{Report, Reporter, State},
+};
 
 use crate::{
     session::{self, Settings},
     stderr::Stderr,
 };
 
+/// Answers `prompt` as [`answer`] does, and tells the terminal standard
+/// error is, if it is one, that the model is at work on it, and then how
+/// that ended, which the terminal goes on showing once dwim has exited.
+pub fn run(
+    settings: &Settings,
+    prompt: &str,
+    stats: bool,
+    transcript: Option<&Path>,
+) -> Result<(), Box<dyn Error>> {
+    let mut reporter = io::stderr().is_terminal().then(Reporter::without_bar);
+    let mut tell = |state: State, message: &str| {
+        if let Some(reporter) = &mut reporter {
+            let report = Report {
+                state,
+                progress: None,
+                message: message.to_string(),
+            };
+            eprint!("{}", reporter.tell(&report));
+        }
+    };
+    tell(State::Working, prompt);
+    let result = answer(settings, prompt, stats, transcript);
+    match &result {
+        Ok(()) => tell(State::Done, prompt),
+        Err(e) => tell(State::Error, &e.to_string()),
+    }
+    result
+}
+
 /// Answers `prompt` with the model, running the tools it calls, and returns
 /// once it replies with text alone, keeping a transcript of it in
 /// `transcript`, or a new file in the user's state directory; then reports
 /// where the time went, if `stats` asks for it.
-pub fn run(
+fn answer(
     settings: &Settings,
     prompt: &str,
     stats: bool,

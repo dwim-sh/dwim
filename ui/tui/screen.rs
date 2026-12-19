@@ -38,7 +38,10 @@ use ratatui::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::sys;
+use crate::{
+    sys,
+    ui::report::{self, Report, Reporter},
+};
 
 /// A line of styled text.
 pub type Line = Vec<Span<'static>>;
@@ -112,13 +115,17 @@ pub struct Screen {
     output: File,
     bytes: Rc<RefCell<Vec<u8>>>,
     dragged: bool,
+    reporter: Reporter,
     _modes: Modes,
 }
 
 impl Screen {
-    pub fn new() -> io::Result<Self> {
+    /// The screen, in a terminal titled `title` for as long as it is up.
+    pub fn new(title: &str) -> io::Result<Self> {
         let mut output = sys::terminal::unbuffered(&io::stdout())?;
-        let modes = Modes::new(&mut output)?;
+        let reporter = Reporter::new();
+        let leaving = format!("{}{}", reporter.leave(), report::UNTITLE);
+        let modes = Modes::new(&mut output, &report::title(title), leaving)?;
         let bytes = Rc::new(RefCell::new(Vec::new()));
         let mut renderer = Renderer::new(CrosstermBackend::new(Output(bytes.clone())))?;
         renderer.inset = 2;
@@ -127,8 +134,18 @@ impl Screen {
             output,
             bytes,
             dragged: false,
+            reporter,
             _modes: modes,
         })
+    }
+
+    /// Tells the terminal what the shell is doing, if that has changed
+    /// since it was last told.
+    pub fn report(&mut self, report: &Report) {
+        let told = self.reporter.tell(report);
+        if !told.is_empty() {
+            let _ = self.output.write_all(told.as_bytes());
+        }
     }
 
     /// Available content size, inside the terminal's side margins.
@@ -1072,18 +1089,24 @@ impl Write for Output {
     }
 }
 
-/// Restores the original screen and input modes on exit or panic.
+/// Restores the original screen and input modes on exit or panic, and
+/// takes back what the terminal was told.
 struct Modes {
     enhanced: bool,
     active: Arc<AtomicBool>,
+    /// What takes back what the terminal was told.
+    leaving: Arc<str>,
 }
 
 impl Modes {
-    fn new(output: &mut File) -> io::Result<Self> {
+    /// Sets the modes, and writes `entering` to the terminal; `leaving`
+    /// is written as they are restored.
+    fn new(output: &mut File, entering: &str, leaving: String) -> io::Result<Self> {
         terminal::enable_raw_mode()?;
         let mut modes = Self {
             enhanced: false,
             active: Arc::new(AtomicBool::new(true)),
+            leaving: leaving.into(),
         };
         execute!(
             output,
@@ -1091,6 +1114,7 @@ impl Modes {
             EnableBracketedPaste,
             EnableMouseCapture
         )?;
+        output.write_all(entering.as_bytes())?;
         // Lets Shift+Enter be told apart from Enter, where supported.
         if terminal::supports_keyboard_enhancement().unwrap_or(false) {
             execute!(
@@ -1101,9 +1125,10 @@ impl Modes {
         }
         let active = modes.active.clone();
         let enhanced = modes.enhanced;
+        let leaving = modes.leaving.clone();
         let previous = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
-            restore(&active, enhanced);
+            restore(&active, enhanced, &leaving);
             previous(info);
         }));
         Ok(modes)
@@ -1112,15 +1137,16 @@ impl Modes {
 
 impl Drop for Modes {
     fn drop(&mut self) {
-        restore(&self.active, self.enhanced);
+        restore(&self.active, self.enhanced, &self.leaving);
     }
 }
 
-fn restore(active: &AtomicBool, enhanced: bool) {
+fn restore(active: &AtomicBool, enhanced: bool, leaving: &str) {
     if !active.swap(false, Ordering::Relaxed) {
         return;
     }
     let mut output = io::stdout();
+    let _ = output.write_all(leaving.as_bytes());
     if enhanced {
         let _ = execute!(output, PopKeyboardEnhancementFlags);
     }

@@ -324,6 +324,22 @@ the terminal's own selection instead, in terminals that support it.
 On exit, the original terminal screen is restored and the transcript's
 path is printed.
 .PP
+The shell tells the terminal what it is doing, for the terminal or a
+multiplexer to show on a tab or in a status line while the shell is out
+of sight: whether it is at rest, at work, done with a reply that has not
+been read yet, waiting on a sign-in, or failed, with the step of the plan
+under way or the message being answered, and how far along that is
+(the Program Status Protocol, OSC 7501). Any key or click tells it the
+reply has been read. Rex, Ghostty, Windows Terminal and tmux get a
+progress bar as well (OSC 9;4). The terminal is titled
+.B dwim
+and the directory's name, and gets its own title back on exit. A terminal
+that knows none of these ignores them. Given a prompt instead of the
+shell,
+.B dwim
+reports that it is at work, and how the work ended, which the terminal
+goes on showing after it has exited.
+.PP
 The work appears above the input. Before there are steps, the current
 command leads. Once there are steps, the current step leads and its
 command sits underneath. Running shell commands stay yellow and show

@@ -1,6 +1,7 @@
 //! User interfaces and the session they share.
 
 pub mod config;
+pub mod report;
 pub mod session;
 pub mod tui;
 pub mod units;
