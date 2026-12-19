@@ -46,9 +46,18 @@ fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
         Command::Download => download::run(&settings),
         Command::Bench => bench::run(&settings),
         Command::Serve => serve::run(&settings),
-        Command::Shell => tui::run(settings, opts.thinking, opts.transcript.as_deref()),
-        Command::Once(prompt) => {
-            once::run(&settings, &prompt, opts.stats, opts.transcript.as_deref())
-        }
+        Command::Shell => tui::run(
+            settings,
+            opts.thinking,
+            opts.transcript.as_deref(),
+            opts.resumed()?,
+        ),
+        Command::Once(prompt) => once::run(
+            &settings,
+            &prompt,
+            opts.stats,
+            opts.transcript.as_deref(),
+            opts.resumed()?,
+        ),
     }
 }
