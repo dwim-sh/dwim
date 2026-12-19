@@ -77,7 +77,9 @@ pub struct Served {
 }
 
 pub fn nowhere() -> String {
-    "there is no server to ask: /login takes its address, as http://localhost:8080".to_string()
+    "there is no server to ask: /login takes the address of your llama.cpp or vLLM server, \
+     as http://localhost:8080"
+        .to_string()
 }
 
 /// Asks the server at `address` what it serves.

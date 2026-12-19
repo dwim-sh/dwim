@@ -177,7 +177,7 @@ fn server_account() -> Account {
     let kept = configured.is_some() || hosted::key::kept(host).is_some();
     let note = match configured {
         Some(address) => format!("{} · enter changes it", address.url),
-        None => "give the server's address".to_string(),
+        None => "give the address of your llama.cpp or vLLM server".to_string(),
     };
     Account { host, note, kept }
 }
