@@ -2009,6 +2009,32 @@ mod tests {
         fs::remove_file(&other).unwrap();
     }
 
+    #[test]
+    fn a_session_goes_on_with_the_plan_another_kept() {
+        // The plan of the work as it last stood is the next session's,
+        // and is in its journal for the one after.
+        let mut plan = Plan::default();
+        plan.lay(vec!["read".to_string(), "write".to_string()], None);
+        plan.finish("read it");
+        let mut first = harness(&[reply(20, false)], 8000, "");
+        send(&mut first, "one");
+        let (mut kept, path) = journal("resume-plan-first", None);
+        kept.conversation(first.saved());
+        kept.plan(&plan);
+        drop(kept);
+
+        let saved = Saved::load(&path).unwrap();
+        let (kept, own) = journal("resume-plan-second", Some(saved));
+        let mut second = harness(&[], 8000, "");
+        second.keep_journal(kept).unwrap();
+        assert_eq!(second.tools.plan(), &plan);
+        assert_eq!(second.tools.plan().done(), 1);
+        assert_eq!(Saved::load(&own).unwrap().plan, plan);
+        drop(second);
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&own).unwrap();
+    }
+
     /// The records of the transcript at `path`, which is removed.
     fn records(path: &Path) -> Vec<serde_json::Value> {
         let text = fs::read_to_string(path).unwrap();
