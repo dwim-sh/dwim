@@ -1,19 +1,19 @@
 //! What the shell says, as lines and words: each of these takes values and
 //! returns text, and draws nothing itself.
 
-use std::{fmt::Write, path::Path, time::Duration};
+use std::{fmt::Write, time::Duration};
 
-use dwim::{
-    model::{Device, Model, OnDisk, Size},
-    providers::{Kind, hosted::Host},
-    sys,
-};
 use ratatui::style::Stylize;
 
 use crate::{
-    cmd::shell::slash::COMMANDS,
-    tui::{self, Line, span},
-    units,
+    model::{Device, Model, OnDisk, Size},
+    providers::{Kind, hosted::Host},
+    ui::{tilde, units},
+};
+
+use super::{
+    screen::{self, Line, span},
+    slash::COMMANDS,
 };
 
 /// What the `/help` command says: the commands, and the keys.
@@ -244,7 +244,7 @@ pub fn report(
     let mut lines = vec![header];
     let mut first = true;
     for detail in details {
-        for text in tui::wrap(&detail, columns.saturating_sub(4)) {
+        for text in screen::wrap(&detail, columns.saturating_sub(4)) {
             let prefix = if first { "  ⎿ " } else { "    " };
             first = false;
             lines.push(vec![span(format!("{prefix}{text}")).dark_gray()]);
@@ -284,13 +284,4 @@ pub fn aside_line((i, text): (usize, &str)) -> Line {
 /// too early to tell.
 pub fn rate(done: f64, elapsed: Duration) -> Option<f64> {
     (elapsed >= Duration::from_secs(1) && done > 0.0).then(|| done / elapsed.as_secs_f64())
-}
-
-/// A path, with the home directory as `~`.
-pub fn tilde(path: &Path) -> String {
-    match sys::dirs::home().and_then(|home| path.strip_prefix(home).ok()) {
-        Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
-        Some(rest) => format!("~/{}", rest.display()),
-        None => path.display().to_string(),
-    }
 }

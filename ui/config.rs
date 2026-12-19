@@ -17,13 +17,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use dwim::{
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::{
     harness::Steering,
     providers::{Kind, endpoint::Address},
     sys,
 };
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 
 /// The configuration, as the file has it.
 #[derive(Default, Deserialize, Serialize)]

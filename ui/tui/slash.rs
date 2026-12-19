@@ -1,6 +1,6 @@
 //! The slash commands: what the user can ask of the shell itself.
 
-use crate::opts;
+use crate::ui::{session::budget, worker::ServerAction};
 
 /// A slash command, as the user types it after the slash.
 pub enum Command {
@@ -44,7 +44,7 @@ impl Command {
             ("thinking-budget", None) => Ok(Command::ThinkingBudget),
             ("thinking-budget", Some(tokens)) => tokens
                 .parse()
-                .map(|tokens| Command::SetThinkingBudget(opts::budget(tokens)))
+                .map(|tokens| Command::SetThinkingBudget(budget(tokens)))
                 .map_err(|_| {
                     "/thinking-budget takes a number of tokens, or 0 for no cap".to_string()
                 }),
@@ -60,16 +60,6 @@ impl Command {
             _ => Err(format!("Unknown command /{text} · /help lists them")),
         }
     }
-}
-
-/// What the `/server` command asks of the server.
-#[derive(Clone, Copy)]
-pub enum ServerAction {
-    /// Show the server: who it is and how many sessions it has.
-    Show,
-    Stop,
-    Start,
-    Restart,
 }
 
 /// The slash commands, each with the line `/help` says of it.

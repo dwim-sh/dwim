@@ -4,9 +4,7 @@
 
 use std::io::{self, IsTerminal, Write};
 
-use dwim::server::protocol::Status;
-
-use crate::units;
+use dwim::{server::protocol::Status, ui::units};
 
 /// What the server is doing, as it is told on standard error: a line
 /// rewritten as it goes when standard error is a terminal, and one line

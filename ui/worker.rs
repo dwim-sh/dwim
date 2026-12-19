@@ -13,18 +13,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-use dwim::{
+use crate::{
     harness::{self, Event, Harness, Transcript},
     model::Model,
     providers::{
         Kind,
         dwim::{Remote, log_path, running, same_build, stop},
     },
-};
-
-use crate::{
-    cmd::shell::{slash::ServerAction, view},
-    session::{self, Session, Settings},
+    ui::{
+        session::{self, Session, Settings},
+        tilde,
+    },
 };
 
 /// Longest the shell waits, on quitting, for the model's thread to stop
@@ -124,6 +123,16 @@ pub enum Request {
     /// Go on with the conversation on this model at this provider, as
     /// picked with the `/model` command.
     Model(Kind, Model),
+}
+
+/// What the `/server` command asks of the server.
+#[derive(Clone, Copy)]
+pub enum ServerAction {
+    /// Show the server: who it is and how many sessions it has.
+    Show,
+    Stop,
+    Start,
+    Restart,
 }
 
 /// What the model thread reports back.
@@ -382,7 +391,7 @@ fn server<F: FnMut(session::Status) + Send + 'static>(
                     notice.push_str(" · from another build of dwim");
                 }
                 if let Some(path) = log_path() {
-                    notice.push_str(&format!(" · log {}", view::tilde(&path)));
+                    notice.push_str(&format!(" · log {}", tilde(&path)));
                 }
                 notice
             }
