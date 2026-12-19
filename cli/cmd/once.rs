@@ -4,10 +4,20 @@
 //! a script can read the reply on its own. Getting ready, what the model is
 //! thinking, the commands it runs, and what they printed all go to standard
 //! error.
+//!
+//! What the model writes and what its commands print is not dwim's own
+//! text: a file the model reads back, or a reply written under the
+//! influence of one, can hold escape sequences, which on a terminal retitle
+//! it, write the clipboard, or draw over what dwim printed before. So a
+//! stream that is a terminal is given the text without its control
+//! characters, as the shell draws it. A stream that is a file or a pipe is
+//! given the text as it is, since whatever reads it there is owed every
+//! byte.
 
 use std::{
+    borrow::Cow,
     error::Error,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     ops::ControlFlow,
     path::Path,
     time::Instant,
@@ -40,7 +50,7 @@ pub fn run(
     }
     // No one is here to answer the model, so it goes on by itself.
     loaded.harness.set_auto(true);
-    let mut printer = Printer::default();
+    let mut printer = Printer::new();
     loaded.harness.send(prompt, |event| {
         printer.print(event);
         ControlFlow::Continue(())
@@ -58,8 +68,10 @@ pub fn run(
 /// Prints a turn as it happens: the reply to standard output, and the
 /// thought behind it, the tools it runs, and the note it writes along the
 /// way to standard error.
-#[derive(Default)]
 struct Printer {
+    /// Whether standard output is a terminal, and whether standard error
+    /// is: one that is gets text without its control characters.
+    terminals: (bool, bool),
     /// Whether anything of the reply has been printed, so that the blank
     /// lines the model opens with are left out.
     replied: bool,
@@ -70,7 +82,17 @@ struct Printer {
 }
 
 impl Printer {
+    fn new() -> Self {
+        Self {
+            terminals: (io::stdout().is_terminal(), io::stderr().is_terminal()),
+            replied: false,
+            thinking: false,
+            plan: String::new(),
+        }
+    }
+
     fn print(&mut self, event: Event) {
+        let (out, err) = self.terminals;
         if let Some(notice) = event.notice() {
             self.end_thought();
             eprintln!("[{notice}]");
@@ -84,7 +106,7 @@ impl Printer {
                     text.trim_start()
                 };
                 if !text.is_empty() {
-                    eprint!("{text}");
+                    eprint!("{}", shown(text, err));
                     let _ = io::stderr().flush();
                     self.thinking = true;
                 }
@@ -97,25 +119,25 @@ impl Printer {
                     text.trim_start()
                 };
                 if !text.is_empty() {
-                    print!("{text}");
+                    print!("{}", shown(text, out));
                     let _ = io::stdout().flush();
                     self.replied = true;
                 }
             }
             Event::Call { name, detail } => {
                 self.end_thought();
-                eprintln!("{name}({detail})");
+                eprintln!("{name}({})", shown(&detail, err));
             }
             // The output follows in full once the command ends.
             Event::Progress(_) => {}
-            Event::Output(output) => eprintln!("{output}"),
+            Event::Output(output) => eprintln!("{}", shown(&output, err)),
             Event::Plan(plan) => {
                 // Not for what is known of a step alone: the calls that
                 // add to it are printed as they are.
                 let plan = plan.brief();
                 if plan != self.plan {
                     self.end_thought();
-                    eprintln!("[plan]\n{plan}");
+                    eprintln!("[plan]\n{}", shown(&plan, err));
                     self.plan = plan;
                 }
             }
@@ -139,5 +161,37 @@ impl Drop for Printer {
         if self.replied {
             println!();
         }
+    }
+}
+
+/// `text` as a stream is given it: as it is, unless the stream is a
+/// `terminal`, which gets it without its control characters, the escape
+/// that starts a sequence and the carriage return that writes over a line
+/// among them. Line ends and tabs stay.
+fn shown(text: &str, terminal: bool) -> Cow<'_, str> {
+    let unsafe_on_a_terminal = |c: char| c.is_control() && c != '\n' && c != '\t';
+    if terminal && text.contains(unsafe_on_a_terminal) {
+        Cow::Owned(text.chars().filter(|&c| !unsafe_on_a_terminal(c)).collect())
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_terminal_is_not_given_escape_sequences() {
+        // Sets the clipboard, retitles the window, and writes over the line.
+        let text = "ok\x1b]52;c;ZXZpbA==\x07\x1b]0;title\x07\rdone\u{9b}2J\n\tnext\r\n";
+        let shown = shown(text, true);
+        assert_eq!(shown, "ok]52;c;ZXZpbA==]0;titledone2J\n\tnext\n");
+    }
+
+    #[test]
+    fn a_file_or_a_pipe_is_given_every_byte() {
+        let text = "\x1b[31mred\x1b[0m\r\n";
+        assert_eq!(shown(text, false), text);
     }
 }
