@@ -97,9 +97,18 @@ pub const CONTEXT: usize = 131_072;
 /// allows.
 const MAX_REPLY: usize = 32_768;
 
-/// Tokens a plain answer may think for, beside the tokens of the answer:
-/// the provider counts both against the most a reply may run to.
-const ANSWER_THOUGHT: usize = 2048;
+/// Tokens a plain answer may run over its limit by, asked for without a
+/// thought: the limit is about what the answer comes to, and a host may
+/// have the model think a little all the same.
+const ANSWER_SLACK: usize = 2048;
+
+/// Tokens a plain answer may think for, beside the tokens of the answer,
+/// where the host refuses to have the model not reason: the provider
+/// counts both against the most a reply may run to. At 2,048, Inkling 2
+/// Mini's thought before the note of a compaction took the note's tokens
+/// too, in 4 of the 14 compactions of a run of SWE-bench Verified Mini:
+/// one note was empty, and three stopped in their findings.
+const ANSWER_THOUGHT: usize = 8192;
 
 /// Most times the thought of a reply is ended at its limit, which is
 /// more than once only where a provider has the model think when it is
@@ -376,6 +385,42 @@ impl Hosted {
         self.ask_within(body, self.thinking(true), most, on_chunk)
     }
 
+    /// Asks for a plain answer to `messages`, the last of `chat`, of about
+    /// `limit` tokens, without a thought: it has no closing to be ended
+    /// with, and the tokens it takes are the answer's, so a thought that
+    /// runs long leaves no answer. A host that refuses to have the model
+    /// not reason is asked for the least reasoning instead, then and from
+    /// then on, with [`ANSWER_THOUGHT`] tokens for the thought. Neither
+    /// is asked for more tokens than the context has room for.
+    fn ask_plainly(
+        &mut self,
+        messages: Vec<Value>,
+        limit: usize,
+        chat: &Chat,
+        on_chunk: &mut impl FnMut(Chunk) -> ControlFlow<()>,
+    ) -> std::result::Result<(Outcome, bool), Failure> {
+        let room = self.capacity.saturating_sub(self.count(chat));
+        let within = |tokens: usize| tokens.min(room).max(limit).clamp(1, MAX_REPLY);
+        let mut body = json!({
+            "model": self.model(),
+            "messages": messages,
+            "stream": true,
+            "max_tokens": within(limit + ANSWER_SLACK),
+            "temperature": self.sampling.temperature,
+            "top_p": self.sampling.top_p,
+        });
+        if !self.reasons {
+            (self.host.ask)(&mut body, &self.sampling, None);
+            match self.ask_within(&body, self.thinking(false), None, on_chunk) {
+                Err(failure) if failure.refused => self.reasons = true,
+                asked => return asked,
+            }
+        }
+        body["max_tokens"] = json!(within(limit + ANSWER_THOUGHT));
+        (self.host.ask)(&mut body, &self.sampling, Some(Effort::Low));
+        self.ask_within(&body, self.thinking(true), None, on_chunk)
+    }
+
     /// Where the thought of a reply comes, `asked` for one or not.
     fn thinking(&self, asked: bool) -> Thinking {
         match (self.tagged, asked && self.model.opens_thought()) {
@@ -645,31 +690,25 @@ impl Provider for Hosted {
         let (mut messages, _) = messages(chat);
         // The headings cannot be written into the answer for the model, so
         // it is asked to write them, and how much goes under each is its
-        // own to judge.
+        // own to judge. It is told how long the whole may be, at three
+        // words to four tokens: an answer it is not told the length of
+        // is cut at the limit before its last headings.
         if !heads.is_empty()
             && let Some(last) = messages.last_mut()
         {
             let heads: Vec<&str> = heads.iter().map(|(head, _)| head.trim()).collect();
             let asked = format!(
-                "{}\n\nWrite each of these headings yourself, at the start of a line, in this order, each followed by its section: {}",
+                "{}\n\nWrite each of these headings yourself, at the start of a line, in this order, each followed by its section: {}\n\nKeep the whole answer within {} words, and reach the last heading.",
                 last["content"].as_str().unwrap_or(""),
-                heads.join(" ")
+                heads.join(" "),
+                limit * 3 / 4
             );
             last["content"] = Value::String(asked);
         }
-        // A plain answer's thought has no closing to be ended with, so
-        // it is asked to be brief, whatever the session reasons at, and
-        // not to take the answer's tokens.
-        let outcome = self.complete(
-            (messages, Vec::new()),
-            limit + ANSWER_THOUGHT,
-            Effort::Low,
-            None,
-            |chunk| match chunk {
-                Chunk::Text(text) => on_text(text),
-                _ => ControlFlow::Continue(()),
-            },
-        )?;
+        let (outcome, _) = self.ask_plainly(messages, limit, chat, &mut |chunk| match chunk {
+            Chunk::Text(text) => on_text(text),
+            _ => ControlFlow::Continue(()),
+        })?;
         // A plain answer stands without its thought.
         let reply = Turn::Reply {
             text: outcome.text.clone(),
@@ -923,7 +962,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_is_asked_at_the_effort_of_the_session_and_a_plain_answer_at_low() {
+    fn a_reply_is_asked_at_the_effort_of_the_session_and_a_plain_answer_without_a_thought() {
         let (mut provider, serving) = provider(vec![
             events(&[json!({ "content": "Done." })]),
             events(&[json!({ "content": "A note." })]),
@@ -946,7 +985,45 @@ mod tests {
         let asked = serving.join().unwrap();
 
         assert_eq!(asked[0]["reasoning"], json!({ "effort": "xhigh" }));
-        assert_eq!(asked[1]["reasoning"], json!({ "effort": "low" }));
+        assert_eq!(asked[1]["reasoning"], json!({ "effort": "none" }));
+    }
+
+    #[test]
+    fn a_plain_answer_a_host_has_the_model_think_for_has_tokens_for_the_thought_too() {
+        // As OpenRouter refuses Inkling 2 Small: the answer is asked for
+        // with the least thought, and with tokens the thought may take
+        // beside the answer's own, then and the next time.
+        let (mut provider, serving) = provider(vec![
+            refusal("Reasoning is mandatory for this endpoint and cannot be disabled."),
+            events(&[
+                json!({ "reasoning": "Briefly." }),
+                json!({ "content": "A note." }),
+            ]),
+            events(&[json!({ "content": "Another." })]),
+        ]);
+        let chat = Chat {
+            system: "Be brief.".to_string(),
+            turns: vec![Turn::User("Fix it.".to_string())],
+        };
+        for note in ["A note.", "Another."] {
+            let (answer, _) = provider
+                .answer(&chat, &[], 2048, &Generation::default(), |_| {
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+            assert_eq!(answer.text, note);
+        }
+        let asked = serving.join().unwrap();
+
+        let efforts: Vec<&str> = asked
+            .iter()
+            .map(|request| request["reasoning"]["effort"].as_str().unwrap())
+            .collect();
+        assert_eq!(efforts, ["none", "low", "low"]);
+        let tokens = |request: &Value| request["max_tokens"].as_u64().unwrap();
+        // A thought twice as long as the answer leaves the answer whole.
+        assert!(tokens(&asked[1]) >= 3 * 2048, "{}", asked[1]["max_tokens"]);
+        assert_eq!(tokens(&asked[1]), tokens(&asked[2]));
     }
 
     #[test]
