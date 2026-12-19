@@ -69,6 +69,12 @@ pub fn key() -> Option<String> {
     hosted::key::find(&HOST)
 }
 
+/// Whether there is a key to Cerebras, which the user is never asked about,
+/// as they may be when it is read.
+pub fn has_key() -> bool {
+    hosted::key::has(&HOST)
+}
+
 /// Adds to a request what Cerebras is asked in its own way. It says what
 /// the reply used without being asked, and lists no way to sample from
 /// the likeliest tokens only, so that is left to it.

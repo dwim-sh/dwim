@@ -68,9 +68,9 @@ pub fn provider_choices(config: &Config) -> Vec<Choice> {
                     .is_none()
                     .then(|| "no server · /login takes its address".to_string()),
                 (_, None) => memory::check().err().map(|e| e.to_string()),
-                (_, Some(host)) => hosted::key::find(host)
-                    .is_none()
-                    .then(|| "no key · /login signs in".to_string()),
+                (_, Some(host)) => {
+                    (!hosted::key::has(host)).then(|| "no key · /login signs in".to_string())
+                }
             },
             disabled: config.disabled(kind),
         })
@@ -101,7 +101,7 @@ pub fn accounts() -> Vec<Account> {
     let mut accounts: Vec<Account> = hosts
         .into_iter()
         .map(|host| {
-            let kept = hosted::key::kept(host).is_some();
+            let kept = hosted::key::is_kept(host);
             let browser = host.kind == Kind::OpenRouter;
             let note = if hosted::key::environment(host).is_some() {
                 format!("key in {}", host.key)
@@ -124,7 +124,7 @@ pub fn accounts() -> Vec<Account> {
 fn server_account() -> Account {
     let host = &endpoint::HOST;
     let configured = Config::load().ok().and_then(|config| config.endpoint());
-    let kept = configured.is_some() || hosted::key::kept(host).is_some();
+    let kept = configured.is_some() || hosted::key::is_kept(host);
     let note = match configured {
         Some(address) => format!("{} · enter changes it", address.url),
         None => "give the server's address".to_string(),

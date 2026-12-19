@@ -64,6 +64,12 @@ pub fn key() -> Option<String> {
     hosted::key::find(&HOST)
 }
 
+/// Whether there is a key to the gateway, which the user is never asked about,
+/// as they may be when it is read.
+pub fn has_key() -> bool {
+    hosted::key::has(&HOST)
+}
+
 /// Adds to a request what the gateway is asked in its own way: to say
 /// what the reply used, as the last event of the stream. The gateway
 /// lists no way to sample from the likeliest tokens only, so that is left

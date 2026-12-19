@@ -147,9 +147,9 @@ pub fn ready(kind: Kind, model: Model) -> bool {
     runs(kind, model)
         && match kind {
             Kind::Local => memory::check().is_ok(),
-            Kind::OpenRouter => openrouter::key().is_some(),
-            Kind::Vercel => vercel::key().is_some(),
-            Kind::Cerebras => cerebras::key().is_some(),
+            Kind::OpenRouter => openrouter::has_key(),
+            Kind::Vercel => vercel::has_key(),
+            Kind::Cerebras => cerebras::has_key(),
             Kind::Endpoint => server_address().is_some(),
         }
 }

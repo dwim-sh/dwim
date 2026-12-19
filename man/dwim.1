@@ -384,7 +384,19 @@ whether to make a key for
 where the browser does not open, the address to go to is shown.
 Vercel's AI Gateway and Cerebras make their keys in a console of their
 own, and signing in to either is pasting a key made there.
-The key is kept for the sessions to come.
+The key is kept for the sessions to come where the system keeps
+secrets: in the login keychain on macOS, and on Linux in the keyring,
+which is GNOME Keyring, KWallet or whatever else answers as the Secret
+Service, asked through
+.BR libsecret .
+It is kept there as the provider's name, of the service
+.BR dwim .
+Where neither can be used, as on a machine reached over SSH or one with
+no keyring, the key is kept in a file readable by the user alone, and
+moved from there by a later session that can use them.
+On macOS the keychain asks whether
+.B dwim
+may have a key the first time a new build of it reads one.
 Your own server is asked for its address, kept in
 .IR config.json ,
 and then for a key to it, which enter without one goes on without;
@@ -568,8 +580,8 @@ names it, and cannot be picked in the shell. On macOS the file is in
 .IR ~/.config/dwim/openrouter.key ", " vercel.key ", " cerebras.key ", " endpoint.key
 The key to each provider kept from signing in with
 .BR /login ,
-readable by the user alone, and removed by signing out there. On macOS
-they are in
+where the system has no keychain or keyring to keep it in: readable by
+the user alone, and removed by signing out there. On macOS they are in
 .IR "~/Library/Application Support/dwim/" .
 .TP
 .I ~/.cache/dwim/states/

@@ -34,10 +34,10 @@ use crate::{
     model::{Device, Model, Size},
     providers::{
         Kind, endpoint,
-        hosted::{self, Host},
+        hosted::{self, Host, key::Place},
         openrouter::{self, login::Login},
     },
-    sys::browser,
+    sys::{browser, secrets},
     tools::plan::Plan,
     ui::{
         config::{self, Config},
@@ -130,7 +130,7 @@ pub fn run(
         let (columns, _) = app.screen.size();
         let lines = view::nowhere(
             &session::nowhere(model, &config),
-            openrouter::key().is_some(),
+            openrouter::has_key(),
             columns,
         );
         app.say(&lines);
@@ -996,7 +996,7 @@ impl App {
                     self.server_given(None);
                 } else {
                     match hosted::key::keep(&endpoint::HOST, &key) {
-                        Ok(path) => self.server_given(Some(&path)),
+                        Ok(place) => self.server_given(Some(&place)),
                         Err(e) => self.say(&view::notice(format!("Cannot keep the key: {e}"))),
                     }
                 }
@@ -1005,7 +1005,7 @@ impl App {
                 let (host, key) = (entry.host, std::mem::take(&mut entry.key));
                 self.key_entry = None;
                 match hosted::key::keep(host, &key) {
-                    Ok(path) => self.signed_in_to(host, &path),
+                    Ok(place) => self.signed_in_to(host, &place),
                     Err(e) => self.say(&view::notice(format!("Cannot keep the key: {e}"))),
                 }
             }
@@ -1032,7 +1032,7 @@ impl App {
         }
     }
 
-    fn server_given(&mut self, key: Option<&Path>) {
+    fn server_given(&mut self, key: Option<&Place>) {
         let host = &endpoint::HOST;
         let url = self
             .config()
@@ -1042,21 +1042,24 @@ impl App {
         let kept =
             config::path().map_or(String::new(), |path| format!(" · kept in {}", tilde(&path)));
         self.say(&view::notice(format!("Your server is at {url}{kept}")));
-        if let Some(path) = key {
-            self.say(&view::notice(format!("Key to it kept in {}", tilde(path))));
+        if let Some(place) = key {
+            self.say(&view::notice(format!(
+                "Key to it kept in {}",
+                kept_in(place)
+            )));
         }
         self.go_on_at(host);
     }
 
-    /// Goes on from signing in to `host`, with the key kept at `path`:
+    /// Goes on from signing in to `host`, with the key kept in `place`:
     /// says so, and opens the session there if it has no model yet, or
     /// again with the new key if it is there already. A session
     /// elsewhere stays where it is, for `/model` to move.
-    fn signed_in_to(&mut self, host: &'static Host, path: &Path) {
+    fn signed_in_to(&mut self, host: &'static Host, place: &Place) {
         let name = host.name;
         self.say(&view::notice(format!(
             "Signed in to {name} · key kept in {}",
-            tilde(path)
+            kept_in(place)
         )));
         if hosted::key::environment(host).is_some() {
             self.say(&view::notice(format!(
@@ -1138,7 +1141,7 @@ impl App {
                 .map_err(|e| format!("cannot keep the key: {e}")),
             None => Ok(None),
         }) {
-            Ok(Some(path)) => self.signed_in_to(&openrouter::HOST, &path),
+            Ok(Some(place)) => self.signed_in_to(&openrouter::HOST, &place),
             Ok(None) => {}
             Err(e) => {
                 self.lines.push(
@@ -1311,7 +1314,7 @@ impl App {
         if !self.ready {
             self.say(&view::notice(match self.provider {
                 Some(_) => "The model is still loading · /model picks another".to_string(),
-                None => view::no_provider(openrouter::key().is_some()),
+                None => view::no_provider(openrouter::has_key()),
             }));
             return;
         }
@@ -1725,7 +1728,7 @@ impl App {
     fn model_listing(&self) -> Vec<Line> {
         let (columns, _) = self.screen.size();
         let Some(provider) = self.provider else {
-            return view::notice(view::no_provider(openrouter::key().is_some()));
+            return view::notice(view::no_provider(openrouter::has_key()));
         };
         match provider.host() {
             Some(host) => view::hosted_listing(host, self.model, self.context, columns),
@@ -1929,11 +1932,7 @@ impl App {
             return match self.provider {
                 None => Some(vec![
                     span("● No model yet"),
-                    span(format!(
-                        " · {}",
-                        view::connect_hint(openrouter::key().is_some())
-                    ))
-                    .dark_gray(),
+                    span(format!(" · {}", view::connect_hint(openrouter::has_key()))).dark_gray(),
                 ]),
                 Some(Kind::Local) => Some(vec![
                     span(format!("● Local model is {doing}")),
@@ -2099,6 +2098,14 @@ impl App {
             ),
         };
         Some((frame(since), verb.to_string(), details))
+    }
+}
+
+/// Where a key is kept, as the user is told it.
+fn kept_in(place: &Place) -> String {
+    match place {
+        Place::System => secrets::NAME.to_string(),
+        Place::File(path) => tilde(path),
     }
 }
 
