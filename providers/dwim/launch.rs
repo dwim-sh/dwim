@@ -46,7 +46,7 @@ const POLL: Duration = Duration::from_millis(50);
 
 /// The server listening, as it says who it is, if one is.
 pub fn running() -> Option<Welcome> {
-    Connection::connect(&server::socket_path())
+    Connection::connect(&server::socket_path().ok()?)
         .ok()?
         .hello()
         .ok()
@@ -56,7 +56,7 @@ pub fn running() -> Option<Welcome> {
 /// to go, ends the session, and waits for the server to exit.
 pub fn stop(session: &mut Remote) -> Result<()> {
     let mut connection =
-        Connection::connect(&server::socket_path()).map_err(|_| "no dwim server is running")?;
+        Connection::connect(&server::socket_path()?).map_err(|_| "no dwim server is running")?;
     let welcome = connection.hello()?;
     let others = welcome.sessions.saturating_sub(1);
     if others > 0 {
@@ -85,7 +85,7 @@ pub fn same_build(welcome: &Welcome) -> bool {
 /// no sessions; with sessions, it is an error, since two servers would not
 /// fit in memory.
 pub fn connect(options: &Options, on_status: &mut impl FnMut(Status)) -> Result<Connection> {
-    let path = server::socket_path();
+    let path = server::socket_path()?;
     let mut started: Option<Instant> = None;
     loop {
         if let Ok(mut connection) = Connection::connect(&path) {
