@@ -213,6 +213,29 @@ a reminder to make the change it has found and check it, or to say what it
 still needs to find out.
 .SS The session
 .TP
+.B \-\-continue
+Go on with the conversation of the session of this directory that was
+last at work, as
+.B \-\-resume
+does with the one it names.
+.TP
+.BI \-\-resume " session"
+Go on with the conversation of an earlier session of this directory:
+.I session
+is the name in the command
+.B dwim
+prints when a session ends, with a prompt or in the shell, or the path
+of its journal. The model
+reads the conversation again as that session left it, with the plan of
+the work, and the shell shows it above the input box. A session that was
+killed is gone on with from its last whole turn; calls whose results it
+did not keep get word that they were lost. The new session runs on the
+model and with the options given now, and has a name, a transcript and a
+journal of its own, so the earlier one can be gone on with again. What
+the tools held is not brought back: commands left running in the
+background, and a Python process's variables. With a prompt, the prompt
+is answered after that conversation.
+.TP
 .BI \-\-shell " program"
 Run the model's shell commands through
 .I program
@@ -570,7 +593,8 @@ or
 .B Ctrl\-D
 on an empty line exits
 .BR dwim ,
-printing where the session's transcript is, and
+printing where the session's transcript is and the command that resumes it,
+and
 .B Ctrl\-C
 on a line with text clears it.
 .SH FILES
@@ -689,6 +713,19 @@ transcript up to then. Transcripts are not removed. On macOS the
 directory is
 .I ~/Library/Application Support/dwim/projects/
 instead.
+.IP
+Beside each transcript is the session's journal, under the same name,
+such as
+.IR 2026-10-01T093012-4242.journal :
+its conversation as it stands, which
+.B \-\-resume
+and
+.B \-\-continue
+go on with. A record is added for each turn, so a session that is killed
+leaves it as of its last whole turn. A session nothing was said in leaves
+none, and one whose transcript
+.B \-\-transcript
+names keeps its journal here all the same. Journals are not removed.
 .TP
 .I $XDG_RUNTIME_DIR/dwim-<uid>.sock
 The socket the server listens on, in the temporary directory where there

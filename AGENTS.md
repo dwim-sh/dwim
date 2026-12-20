@@ -47,7 +47,8 @@ in one program. One package: `lib.rs` is the library, `cli/` and
   (`screen` is its drawing and key handling, `markdown` renders replies,
   and `picker`, `slash`, `view`, `activity` the shell's parts)
 - `harness/` - the agent: system prompt (includes this file), tool loop,
-  the plan of the work, compaction, thinking budget, transcript
+  the plan of the work, compaction, thinking budget, transcript, and
+  `journal`, the conversation as kept for `--resume` to go on with
 - `providers/` - where a session's model runs: `Provider` is a model
   asked with the whole conversation each time, as a chat API is, and
   `conversation` the `Session` the harness holds on one. A directory

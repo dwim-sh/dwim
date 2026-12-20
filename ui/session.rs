@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::{
-    harness::{self, Harness, Steering, Transcript},
+    harness::{self, Harness, Journal, Steering, Transcript},
     inference::{self, Loaded, Progress},
     model::{Device, Effort, Model, Tally},
     providers::{
@@ -285,17 +285,20 @@ pub fn load_model(
 
 /// Reaches the server, starting one if none is running, opens a session
 /// with the system prompt for the working directory, and builds the
-/// harness around it with `settings`, keeping the session in `transcript`.
-/// `on_status` is told what the server is doing meanwhile, and after, when
-/// the session waits for another's request.
+/// harness around it with `settings`, keeping the session in `transcript`
+/// and its conversation in `journal`, and going on with the conversation
+/// the journal takes up, if it does. `on_status` is told what the server
+/// is doing meanwhile, and after, when the session waits for another's
+/// request.
 pub fn load(
     settings: &Settings,
     transcript: Transcript,
+    journal: Journal,
     on_status: impl FnMut(Status) + Send + 'static,
 ) -> Result<Ready, Box<dyn Error>> {
     let loading = Instant::now();
     let (session, system) = open(settings, on_status)?;
-    let harness = harness(settings, session, system, transcript)?;
+    let harness = harness(settings, session, system, transcript, journal)?;
     Ok(Ready {
         harness,
         loading: loading.elapsed(),
@@ -303,12 +306,15 @@ pub fn load(
 }
 
 /// Builds the harness around `session`, opened with the system prompt
-/// `system`, with `settings`, keeping the session in `transcript`.
+/// `system`, with `settings`, keeping the session in `transcript` and its
+/// conversation in `journal`, and going on with the conversation the
+/// journal takes up, if it does.
 pub fn harness(
     settings: &Settings,
     mut session: Session,
     system: String,
     transcript: Transcript,
+    journal: Journal,
 ) -> Result<Harness<Session>, Box<dyn Error>> {
     let device = device(&mut session);
     let cwd = env::current_dir()?;
@@ -333,6 +339,7 @@ pub fn harness(
         settings.effort,
         &system,
     );
+    harness.keep_journal(journal)?;
     Ok(harness)
 }
 
@@ -670,7 +677,7 @@ mod tests {
             "use two distinct endpoints"
         );
 
-        let mut ready = load(&first, Transcript::none(), |_| {}).unwrap();
+        let mut ready = load(&first, Transcript::none(), Journal::none(), |_| {}).unwrap();
         let harness = &mut ready.harness;
         let ask = |harness: &mut Harness<Session>, prompt| {
             let mut text = String::new();

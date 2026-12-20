@@ -14,6 +14,7 @@
 //! A choice the request leaves open is made and said in the plan, for the
 //! user to overrule, not asked.
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::tools::{Parameter, Signature, Tool};
@@ -46,7 +47,7 @@ fn signature() -> Signature {
 
 /// The plan of the work: the choices made where the request left them
 /// open, and the steps, of which the first that is not done is under way.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Plan {
     assumes: Vec<String>,
     steps: Vec<Step>,
@@ -54,7 +55,7 @@ pub struct Plan {
 }
 
 /// A step of the plan, and what is known of it.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Step {
     /// Identifies the step across updates, independently of its position.
     pub id: usize,
@@ -70,7 +71,7 @@ pub struct Step {
 }
 
 /// A command run after a change, and whether it succeeded.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Check {
     pub command: String,
     pub passed: bool,

@@ -1,10 +1,10 @@
 mod help;
 
-use std::{env, path::PathBuf, time::Duration};
+use std::{env, io, path::PathBuf, time::Duration};
 
 use argh::{EarlyExit, FromArgs};
 use dwim::{
-    harness::Steering,
+    harness::{Saved, Steering, journal},
     model::{Device, Model},
     providers::Kind,
     tools::Toolset,
@@ -134,6 +134,17 @@ pub struct Opts {
     #[argh(option, arg_name = "file")]
     pub transcript: Option<PathBuf>,
 
+    /// go on with the conversation of an earlier session of this
+    /// directory, by the name dwim gave when it ended, or with the one in
+    /// a journal file
+    #[argh(option, arg_name = "session")]
+    pub resume: Option<String>,
+
+    /// go on with the conversation of the session of this directory that
+    /// was last at work
+    #[argh(switch, long = "continue")]
+    pub last: bool,
+
     /// prompt to answer without the shell, as the words after the options
     #[argh(positional, greedy)]
     pub prompt: Vec<String>,
@@ -188,6 +199,25 @@ impl Opts {
             time_limit: self.time_limit.map(Duration::from_secs),
             served: None,
         }
+    }
+
+    /// The conversation the session goes on with, if the options ask for
+    /// one: that of the session `--resume` names, or of the last one at
+    /// work in this directory with `--continue`.
+    pub fn resumed(&self) -> io::Result<Option<Saved>> {
+        let path = match (&self.resume, self.last) {
+            (Some(session), _) => journal::named(session)?,
+            (None, true) => journal::last()?,
+            (None, false) => return Ok(None),
+        };
+        let saved = Saved::load(&path)?;
+        if saved.is_empty() {
+            return Err(io::Error::other(format!(
+                "{} has no conversation to resume",
+                path.display()
+            )));
+        }
+        Ok(Some(saved))
     }
 
     /// What the options ask dwim to do. A switch that does something

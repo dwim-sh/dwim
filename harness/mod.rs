@@ -37,6 +37,7 @@
 //! session's tokens went.
 
 pub mod compaction;
+pub mod journal;
 mod monitor;
 mod snapshot;
 mod steering;
@@ -62,7 +63,11 @@ use crate::{
     tools::{ToolCall, Tools, Toolset, bash, plan::Plan, python, read},
 };
 
-pub use crate::harness::{steering::Steering, transcript::Transcript};
+pub use crate::harness::{
+    journal::{Journal, Saved},
+    steering::Steering,
+    transcript::Transcript,
+};
 
 /// Most of a project's `AGENTS.md` that goes into the system prompt.
 const MAX_INSTRUCTIONS: usize = 32 << 10;
@@ -78,6 +83,10 @@ const REPEATED: &str = "error: you just ran this, and its output is above. Don't
 /// What the model gets back for a call that was not run because the turn
 /// was interrupted before it.
 const NOT_RUN: &str = "not run: the turn was interrupted";
+
+/// What the model gets back for a call whose result the session ended
+/// without keeping, when another goes on with its conversation.
+const LOST: &str = "lost: the session ended before the result of this call was kept. It may have run: check what it would have changed before you run it again.";
 
 /// What the model gets back for a call that ran before the turn was
 /// interrupted, when there is no room left for what it returned.
@@ -571,6 +580,17 @@ pub enum Event {
     Plan(Plan),
 }
 
+/// What a conversation held before the session that goes on with it, for
+/// a user interface to show.
+#[derive(Debug, PartialEq)]
+pub enum Past {
+    /// A message from the user.
+    Said(String),
+    /// What happened in the turn after it: the text of a reply, a call it
+    /// made, what the call returned, and the plan as it was left.
+    Event(Event),
+}
+
 /// What a turn's events go to, which ends the turn early by breaking.
 type OnEvent<'a> = &'a mut dyn FnMut(Event) -> ControlFlow<()>;
 
@@ -652,6 +672,9 @@ pub struct Harness<S: Session> {
     said: Vec<Entry>,
     /// The transcript of the whole session.
     transcript: Transcript,
+    /// The conversation as it stands, kept for another session to go on
+    /// with.
+    journal: Journal,
     steering: Steering,
     monitor: Monitor,
     stuck: Option<String>,
@@ -718,6 +741,7 @@ impl<S: Session> Harness<S> {
             asked: false,
             said: Vec::new(),
             transcript: Transcript::none(),
+            journal: Journal::none(),
             steering: Steering::default(),
             monitor: Monitor::default(),
             stuck: None,
@@ -809,6 +833,7 @@ impl<S: Session> Harness<S> {
         self.tools.clear_plan();
         self.shown = Plan::default();
         self.transcript.plan("");
+        self.journal.plan(&self.shown);
     }
 
     /// Sets how many tool calls the model may make in one turn before it
@@ -843,6 +868,127 @@ impl<S: Session> Harness<S> {
             self.steering,
         );
         self.transcript = transcript;
+    }
+
+    /// Keeps the conversation in `journal` as it goes, and first goes on
+    /// with the conversation the journal takes up, if it does: reads it
+    /// into the session, which has only the system prompt so far. Fails
+    /// if it does not fit there.
+    pub fn keep_journal(&mut self, mut journal: Journal) -> Result<(), Box<dyn Error>> {
+        if let Some(saved) = journal.take_resumed() {
+            self.take_up(saved)?;
+            journal.conversation(self.saved());
+            self.transcript
+                .resumed(self.conversation.len(), self.session.tokens());
+        }
+        self.journal = journal;
+        Ok(())
+    }
+
+    /// Goes on with `saved`, the conversation of another session, as far
+    /// as it got whole: a message it never replied to is left to what the
+    /// user said, and the calls of a reply whose results it did not keep
+    /// get word that they were lost.
+    fn take_up(&mut self, saved: Saved) -> Result<(), Box<dyn Error>> {
+        let Saved {
+            said,
+            mut turns,
+            plan,
+        } = saved;
+        while let Some((Turn::User(_), _)) = turns.last() {
+            turns.pop();
+        }
+        if let Some((Turn::Reply { calls, .. }, _)) = turns.last()
+            && !calls.is_empty()
+        {
+            let lost = vec![LOST.to_string(); calls.len()];
+            turns.push((Turn::Results(lost), false));
+        }
+        let user = said.into_iter().map(|message| (Turn::User(message), false));
+        self.said = self.entries(user)?;
+        self.conversation = self.entries(turns)?;
+        self.tools.set_plan(plan.clone());
+        self.shown = plan;
+        if self.conversation.is_empty() {
+            return Ok(());
+        }
+        // Where the agent is went ahead of the first message, and does
+        // again as the conversation is read back.
+        self.environment = None;
+        self.read_back()
+    }
+
+    /// `turns` as the conversation keeps them, each with whether it is
+    /// the harness's own prompt, measured for the model it is now on.
+    fn entries(
+        &mut self,
+        turns: impl IntoIterator<Item = (Turn, bool)>,
+    ) -> Result<Vec<Entry>, Box<dyn Error>> {
+        turns
+            .into_iter()
+            .map(|(turn, prompt)| {
+                let tokens = self.session.measure(&turn)?;
+                Ok(Entry {
+                    turn,
+                    tokens,
+                    prompt,
+                })
+            })
+            .collect()
+    }
+
+    /// The conversation as the journal keeps it whole.
+    pub fn saved(&self) -> Saved {
+        let text = |entry: &Entry| match &entry.turn {
+            Turn::User(message) => Some(message.clone()),
+            _ => None,
+        };
+        Saved {
+            said: self.said.iter().filter_map(text).collect(),
+            turns: self
+                .conversation
+                .iter()
+                .map(|entry| (entry.turn.clone(), entry.prompt))
+                .collect(),
+            plan: self.tools.plan().clone(),
+        }
+    }
+
+    /// What the conversation holds, for a user interface to show one that
+    /// another session left: the user's messages, each reply's text, the
+    /// calls it made with what they returned, and the plan as it stands.
+    /// The harness's own prompts are left out.
+    pub fn past(&self) -> Vec<Past> {
+        let mut past = Vec::new();
+        let mut calls: &[String] = &[];
+        for entry in &self.conversation {
+            match &entry.turn {
+                Turn::User(message) if !entry.prompt => past.push(Past::Said(message.clone())),
+                Turn::User(_) => {}
+                Turn::Reply {
+                    text, calls: made, ..
+                } => {
+                    if !text.trim().is_empty() {
+                        past.push(Past::Event(Event::Text(text.clone())));
+                    }
+                    calls = made;
+                }
+                Turn::Results(outputs) => {
+                    for (call, output) in calls.iter().zip(outputs) {
+                        let (name, detail) = match ToolCall::parse(call) {
+                            Ok(call) => (call.name.clone(), crate::tools::describe(&call)),
+                            Err(_) => (String::new(), String::new()),
+                        };
+                        past.push(Past::Event(Event::Call { name, detail }));
+                        past.push(Past::Event(Event::Output(output.clone())));
+                    }
+                }
+            }
+        }
+        if !self.tools.plan().is_empty() {
+            past.push(Past::Event(Event::Plan(self.tools.plan().clone())));
+        }
+        past
     }
 
     /// Tells the harness which model the conversation is on.
@@ -922,6 +1068,13 @@ impl<S: Session> Harness<S> {
     pub fn reopen(&mut self, session: S) -> Result<(), Box<dyn Error>> {
         self.session = session;
         self.note_tokens = compaction::reserve(&mut self.session)?;
+        self.read_back()
+    }
+
+    /// Reads the conversation so far into the session, which has only
+    /// the system prompt: with where the agent is ahead of the first
+    /// message, if that went ahead of it when it was sent.
+    fn read_back(&mut self) -> Result<(), Box<dyn Error>> {
         let mut turns: Vec<Turn> = self
             .conversation
             .iter()
@@ -1082,6 +1235,7 @@ impl<S: Session> Harness<S> {
                 self.transcript.plan(&brief);
             }
             self.shown = self.tools.plan().clone();
+            self.journal.plan(&self.shown);
             let _ = on_event(Event::Plan(self.shown.clone()));
         }
         changed
@@ -1569,6 +1723,7 @@ impl<S: Session> Harness<S> {
         if matches!(entry.turn, Turn::User(_)) && !prompt {
             self.said.push(entry.clone());
         }
+        self.journal.turn(&entry.turn, prompt);
         self.conversation.push(entry);
         Ok(())
     }
@@ -1772,6 +1927,112 @@ mod tests {
             .unwrap();
         assert!(thought.contains(RECALL_CLOSING), "{thought}");
         assert!(thought.len() < 1000, "{}", thought.len());
+    }
+
+    /// A journal in a file of its own, named for the test, which takes up
+    /// `resumed`, and where it is.
+    fn journal(name: &str, resumed: Option<Saved>) -> (Journal, PathBuf) {
+        let path = std::env::temp_dir().join(format!("dwim-{name}-{}.journal", std::process::id()));
+        (Journal::open(Some(&path), resumed), path)
+    }
+
+    #[test]
+    fn a_session_goes_on_with_the_conversation_another_kept() {
+        // What one session keeps in its journal reads into another as it
+        // stood: the same turns, taking as many tokens, with the user's
+        // messages to show and to carry through a compaction.
+        let scripts = [reply(20, false), reply(20, false)];
+        let (kept, path) = journal("resume-first", None);
+        let mut first = harness(&scripts, 8000, "");
+        first.keep_journal(kept).unwrap();
+        send(&mut first, "one");
+        send(&mut first, "two");
+        let tokens = first.session.tokens();
+        let turns: Vec<Turn> = first.conversation().cloned().collect();
+        drop(first);
+
+        let saved = Saved::load(&path).unwrap();
+        let (kept, own) = journal("resume-second", Some(saved));
+        let mut second = harness(&[reply(20, false)], 8000, "");
+        second.keep_journal(kept).unwrap();
+        assert_eq!(second.session.tokens(), tokens);
+        assert!(second.conversation().eq(turns.iter()));
+        let said: Vec<Past> = second
+            .past()
+            .into_iter()
+            .filter(|past| matches!(past, Past::Said(_)))
+            .collect();
+        assert_eq!(
+            said,
+            [Past::Said("one".to_string()), Past::Said("two".to_string())]
+        );
+        // Where the agent is went ahead of the first message, and does
+        // not go ahead of the next.
+        send(&mut second, "three");
+        assert_eq!(fed(&second).matches("Working directory").count(), 1);
+        // The second session's journal is the whole conversation, to go
+        // on with in turn, and the first's is as it was.
+        assert_eq!(Saved::load(&own).unwrap(), second.saved());
+        assert_eq!(Saved::load(&path).unwrap().turns.len(), turns.len());
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&own).unwrap();
+    }
+
+    #[test]
+    fn a_session_goes_on_from_one_killed_at_its_calls() {
+        // A session killed while a tool ran kept the reply that called
+        // it, and not what the call returned: the calls get word that
+        // their results were lost, so that the conversation is whole. A
+        // message it never replied to is not read back as one.
+        let mut first = harness(&[reply(20, true), reply(20, false)], 8000, "");
+        send(&mut first, "one");
+        let mut saved = first.saved();
+        saved.turns.truncate(2);
+        let (kept, own) = journal("resume-killed", Some(saved.clone()));
+        let mut second = harness(&[reply(20, false)], 8000, "");
+        second.keep_journal(kept).unwrap();
+        assert_eq!(
+            second.conversation().last(),
+            Some(&Turn::Results(vec![LOST.to_string()]))
+        );
+        send(&mut second, "two");
+        assert_eq!(second.conversation().count(), 5);
+
+        saved.turns.truncate(1);
+        let (kept, other) = journal("resume-unanswered", Some(saved));
+        let mut third = harness(&[], 8000, "");
+        third.keep_journal(kept).unwrap();
+        assert_eq!(third.conversation().count(), 0);
+        assert_eq!(third.saved().said, ["one"]);
+        drop((second, third));
+        fs::remove_file(&own).unwrap();
+        fs::remove_file(&other).unwrap();
+    }
+
+    #[test]
+    fn a_session_goes_on_with_the_plan_another_kept() {
+        // The plan of the work as it last stood is the next session's,
+        // and is in its journal for the one after.
+        let mut plan = Plan::default();
+        plan.lay(vec!["read".to_string(), "write".to_string()], None);
+        plan.finish("read it");
+        let mut first = harness(&[reply(20, false)], 8000, "");
+        send(&mut first, "one");
+        let (mut kept, path) = journal("resume-plan-first", None);
+        kept.conversation(first.saved());
+        kept.plan(&plan);
+        drop(kept);
+
+        let saved = Saved::load(&path).unwrap();
+        let (kept, own) = journal("resume-plan-second", Some(saved));
+        let mut second = harness(&[], 8000, "");
+        second.keep_journal(kept).unwrap();
+        assert_eq!(second.tools.plan(), &plan);
+        assert_eq!(second.tools.plan().done(), 1);
+        assert_eq!(Saved::load(&own).unwrap().plan, plan);
+        drop(second);
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(&own).unwrap();
     }
 
     /// The records of the transcript at `path`, which is removed.

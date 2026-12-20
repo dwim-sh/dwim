@@ -261,6 +261,12 @@ impl Tools {
         &self.plan
     }
 
+    /// Takes up `plan` as the plan of the work, as a session that goes on
+    /// with another's does.
+    pub fn set_plan(&mut self, plan: Plan) {
+        self.plan = plan;
+    }
+
     /// Forgets the plan of the work.
     pub fn clear_plan(&mut self) {
         self.plan.clear();
