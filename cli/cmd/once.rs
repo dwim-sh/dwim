@@ -25,7 +25,10 @@ use std::{
 
 use dwim::{
     harness::{Event, Journal, Saved, Transcript},
-    ui::report::{Report, Reporter, State},
+    ui::{
+        report::{Report, Reporter, State},
+        to_resume,
+    },
 };
 
 use crate::{
@@ -78,6 +81,26 @@ fn answer(
     let started = Instant::now();
     let log = Transcript::open(transcript)?;
     let journal = Journal::open(log.path().filter(|_| transcript.is_none()), resumed);
+    let kept = journal.path().map(Path::to_path_buf);
+    let result = ask(settings, prompt, stats, log, journal, started);
+    // Said however the turn ended: one that failed part way is as much
+    // to go on with as one that was answered.
+    if let Some(note) = kept.as_deref().and_then(to_resume) {
+        eprintln!("{note}");
+    }
+    result
+}
+
+/// Opens a session that keeps `log` and `journal`, and has it answer
+/// `prompt`.
+fn ask(
+    settings: &Settings,
+    prompt: &str,
+    stats: bool,
+    log: Transcript,
+    journal: Journal,
+    started: Instant,
+) -> Result<(), Box<dyn Error>> {
     let transcript = log.path().map(Path::to_path_buf);
     let mut stderr = Stderr::new();
     let mut loaded = session::load(settings, log, journal, move |status| stderr.report(&status))?;

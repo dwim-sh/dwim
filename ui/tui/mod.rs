@@ -31,7 +31,7 @@ use crossterm::event::{
 use ratatui::{layout::Rect, style::Stylize, text::Span};
 
 use crate::{
-    harness::{self, Event, Journal, Past, Saved, Transcript, journal},
+    harness::{self, Event, Journal, Past, Saved, Transcript},
     model::{Device, Model, Size},
     providers::{
         Kind, endpoint,
@@ -44,7 +44,7 @@ use crate::{
         config::{self, Config},
         report::{Need, Report, State},
         session::{self, Settings},
-        tilde,
+        tilde, to_resume,
         worker::{Reply, Request, Worker},
     },
 };
@@ -176,11 +176,8 @@ pub fn run(
     if let Some(path) = transcript {
         println!("Transcript in {}", tilde(&path));
     }
-    // A session nothing was said in leaves nothing to go on with.
-    if let Some(path) = kept
-        && path.metadata().is_ok_and(|file| file.len() > 0)
-    {
-        println!("Resume with dwim --resume {}", journal::session(&path));
+    if let Some(note) = kept.as_deref().and_then(to_resume) {
+        println!("{note}");
     }
     result
 }

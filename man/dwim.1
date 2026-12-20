@@ -222,9 +222,10 @@ does with the one it names.
 .BI \-\-resume " session"
 Go on with the conversation of an earlier session of this directory:
 .I session
-is the name
+is the name in the command
 .B dwim
-gave when that session ended, or the path of its journal. The model
+prints when a session ends, with a prompt or in the shell, or the path
+of its journal. The model
 reads the conversation again as that session left it, with the plan of
 the work, and the shell shows it above the input box. A session that was
 killed is gone on with from its last whole turn; calls whose results it
@@ -574,7 +575,7 @@ or
 .B Ctrl\-D
 on an empty line exits
 .BR dwim ,
-printing where the session's transcript is and the name to resume it by,
+printing where the session's transcript is and the command that resumes it,
 and
 .B Ctrl\-C
 on a line with text clears it.
