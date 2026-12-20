@@ -34,6 +34,8 @@ pub struct File {
     /// What the Hugging Face cache names its content by: the SHA-256 of a
     /// file in LFS storage, and the git blob SHA-1 of a small one.
     pub digest: &'static str,
+    /// How many bytes it is.
+    pub size: u64,
 }
 
 /// How much of a model is in a directory: how many of its files, out of
@@ -62,6 +64,11 @@ impl Weights {
     /// its own.
     pub fn drafter_path(&self, dir: &Path) -> Option<PathBuf> {
         self.drafter.map(|file| dir.join(file))
+    }
+
+    /// How many bytes the files are in all.
+    pub fn size(&self) -> u64 {
+        self.files.iter().map(|file| file.size).sum()
     }
 
     /// How much of the model is in `dir`.

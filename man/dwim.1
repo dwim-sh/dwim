@@ -1,4 +1,4 @@
-.TH DWIM 1 2026-12-19 "dwim 0.6.1" "User Commands"
+.TH DWIM 1 2026-12-19 "dwim 0.6.2" "User Commands"
 .SH NAME
 dwim \- a coding agent
 .SH SYNOPSIS
@@ -335,6 +335,24 @@ fixed at the bottom. It reads one message at a time.
 Anything you type is sent to the agent.
 While the model is busy, the line above the input box says what it is
 doing. The line under the box names the directory the agent works in.
+.PP
+The first time
+.B dwim
+is run, with no
+.I config.json
+yet, no key kept and no
+.B \-\-provider
+given, the shell opens on a welcome instead, which asks where the model
+should run: on this machine, in the cloud, or on your own server. Left
+and Right move between them, and each says what it is and what it
+requires. Enter starts there, after downloading the model, signing in,
+or taking the server's address, whichever that place requires. On the
+cloud, Down lists the providers to pick from. Esc leaves the choice to
+.B /model
+and
+.BR /login .
+What is chosen is kept in
+.IR config.json .
 .PP
 Page Up, Page Down and the mouse wheel scroll the conversation.
 Scrolling up holds the reading position while new output arrives.

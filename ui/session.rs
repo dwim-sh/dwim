@@ -17,12 +17,12 @@ use crate::{
         Any, Conversation, Kind, cerebras,
         dwim::{self as server},
         endpoint,
-        hosted::Host,
+        hosted::{self, Host},
         openrouter, vercel,
     },
     sys::memory,
     tools::Toolset,
-    ui::config::Config,
+    ui::config::{self, Config},
 };
 
 pub use crate::server::protocol::Status;
@@ -140,6 +140,18 @@ pub fn kept(config: &Config) -> Option<(Kind, Model)> {
         .filter(|&(kind, model)| !config.disabled(kind) && ready(kind, model))
 }
 
+/// Whether dwim is used for the first time, as far as what it keeps
+/// tells: there is no configuration yet, and no key from signing in to a
+/// host. The shell then asks where the model is to run, and does not
+/// pick a provider by itself.
+pub fn first_run() -> bool {
+    let signed_in = |kind: Kind| {
+        kind.host()
+            .is_some_and(|host| hosted::key::kept(host).is_some())
+    };
+    config::path().is_some_and(|path| !path.exists()) && !KINDS.into_iter().any(signed_in)
+}
+
 /// The providers, in the order a model is run at the first that can run
 /// it.
 const KINDS: [Kind; 5] = [
@@ -228,11 +240,10 @@ fn name(kind: Kind) -> &'static str {
 /// undersized machine fails before the weights are downloaded: every
 /// caller means to run the model here.
 pub fn fetch_model(
-    settings: &Settings,
+    model: Model,
     mut on_status: impl FnMut(Status),
 ) -> Result<PathBuf, Box<dyn Error>> {
     memory::check()?;
-    let model = settings.model;
     let weights = model
         .weights()
         .ok_or_else(|| format!("{model} does not run on this machine"))?;
@@ -255,7 +266,7 @@ pub fn load_model(
     sessions: usize,
     mut on_status: impl FnMut(Status),
 ) -> Result<Loaded, Box<dyn Error>> {
-    let dir = fetch_model(settings, &mut on_status)?;
+    let dir = fetch_model(settings.model, &mut on_status)?;
     Loaded::load(
         settings.model,
         &dir,

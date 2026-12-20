@@ -72,6 +72,16 @@ impl Model {
         }
     }
 
+    /// The model's name as its makers write it.
+    pub const fn title(self) -> &'static str {
+        match self {
+            Model::InklingMini => "Inkling 2 Mini",
+            Model::InklingSmall => "Inkling 2 Small",
+            Model::Qwen35b => "Qwen4 35B A3B",
+            Model::Qwen4Max => "Qwen4 Max",
+        }
+    }
+
     /// The family the model is of, as its makers name it.
     pub const fn family(self) -> &'static str {
         match self {

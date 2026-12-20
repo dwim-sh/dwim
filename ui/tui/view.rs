@@ -190,19 +190,21 @@ pub fn download_details(done: u64, total: Option<u64>, elapsed: Duration) -> Str
     write!(details, " · {speed:>10}").expect("a String takes any write");
     if let Some(total) = total {
         let left = match rate {
-            Some(rate) if done < total => {
-                let left = ((total - done) as f64 / rate).round() as u64;
-                match left {
-                    0..60 => format!("{left}s"),
-                    60..3600 => format!("{}m {:02}s", left / 60, left % 60),
-                    _ => format!("{}h {:02}m", left / 3600, left % 3600 / 60),
-                }
-            }
+            Some(rate) if done < total => time_left(((total - done) as f64 / rate).round() as u64),
             _ => String::new(),
         };
         write!(details, " · {left:>7} left").expect("a String takes any write");
     }
     details
+}
+
+/// How long is left of something, of `seconds`, in its two largest units.
+pub fn time_left(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m {:02}s", seconds / 60, seconds % 60),
+        _ => format!("{}h {:02}m", seconds / 3600, seconds % 3600 / 60),
+    }
 }
 
 /// How the thinking budget reads when asked.

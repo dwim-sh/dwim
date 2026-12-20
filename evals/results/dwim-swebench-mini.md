@@ -3,38 +3,36 @@
 | | |
 |---|---|
 | Dataset | verified-mini, 50 instances |
-| Agent | dwim 0.3.0, commit a8aa882b1a49 |
-| Model | medium, served as Vercel · alibaba/qwen3.8-27b with a context of 131072 tokens |
-| Reasoning effort | low |
+| Agent | dwim 0.6.0, commit 4c6d7314030f |
+| Model | inkling2-mini, served as OpenRouter · thinkingmachines/inkling-2-mini with a context of 131072 tokens |
+| Reasoning effort | medium |
 | Thinking budget | 2048 tokens a thought |
-| Sampling | temperature 0.6, top-p 0.95 |
-| Arguments | --provider vercel |
+| Sampling | temperature 1.0, top-p 1.0 |
+| Arguments | --provider openrouter |
 | Time limit | 600 seconds an instance |
-| Started | 2026-11-21T10:31:01+00:00 |
+| Started | 2026-12-19T11:30:07+00:00 |
 
 **32 of 50 resolved.**
 
 | Outcome | Instances |
 |---|---|
 | resolved | 32 |
-| unresolved | 17 |
-| empty patch | 1 |
+| unresolved | 16 |
+| empty patch | 2 |
 
-The agent timed out on 1, which are counted above by what it had changed by then.
-
-The agent failed on 1, which are counted above by what it had changed by then.
+The agent timed out on 2, which are counted above by what it had changed by then.
 
 ## Thinking
 
 | | |
 |---|---|
-| Thinking tokens an instance, median | 7477 |
-| Thinking tokens an instance, most | 182784 |
-| Thinking tokens an instance as the host counted them, median | 6270 |
-| Thinking tokens, all instances | 1043454 |
-| Replies with a thought | 2542 |
-| Thoughts ended at the budget | 284, in 29 instances |
-| Longest thought | 2114 tokens |
+| Thinking tokens an instance, median | 5640 |
+| Thinking tokens an instance, most | 73667 |
+| Thinking tokens an instance as the host counted them, median | 6162 |
+| Thinking tokens, all instances | 641870 |
+| Replies with a thought | 2000 |
+| Thoughts ended at the budget | 56, in 20 instances |
+| Longest thought | 2107 tokens |
 
 A thought's tokens are estimated from its text at four characters a token,
 which is how `dwim` counts a thought against the budget as it streams from
@@ -51,9 +49,11 @@ each instance: the model's sampling is not seeded, so the count moves by a
 few from one run to the next.
 
 - **The task.** The agent is given the issue's text, asked to make the
-  smallest change that fixes it in the checkout, to update the tests the
-  change breaks, and to run them. It is not given the tests the fix is
-  scored by.
+  smallest change that fixes it in the checkout, to run the project's
+  tests to check it, to leave the tests that are already there as they
+  are, and to change its fix until they pass, but for one that checks
+  the wrong behavior the issue describes. It is not given the tests the
+  fix is scored by.
 - **The checkout.** The repository is copied out of the instance's
   SWE-bench evaluation image, at the commit before the fix, with the
   project installed. The agent's shell commands run in a container of that
@@ -78,53 +78,53 @@ few from one run to the next.
 
 | Instance | Agent | Seconds | Tool calls | Thinking tokens | Thoughts ended | Outcome |
 |---|---|---|---|---|---|---|
-| django__django-11790 | finished | 99 | 46 | 11236 | 2 | resolved |
-| django__django-11815 | finished | 51 | 21 | 5106 | 1 | resolved |
-| django__django-11848 | finished | 55 | 34 | 11348 | 2 | unresolved |
-| django__django-11880 | finished | 41 | 37 | 4816 | 0 | resolved |
-| django__django-11885 | timed out | 600 | 156 | 182784 | 71 | unresolved |
-| django__django-11951 | finished | 24 | 22 | 3537 | 0 | resolved |
-| django__django-11964 | finished | 162 | 78 | 29589 | 7 | unresolved |
-| django__django-11999 | finished | 162 | 56 | 23094 | 6 | resolved |
-| django__django-12039 | finished | 43 | 34 | 5876 | 0 | resolved |
-| django__django-12050 | finished | 54 | 34 | 6335 | 0 | resolved |
-| django__django-12143 | finished | 21 | 17 | 666 | 0 | resolved |
-| django__django-12155 | finished | 22 | 18 | 2025 | 0 | resolved |
-| django__django-12193 | finished | 89 | 58 | 8620 | 0 | resolved |
-| django__django-12209 | finished | 451 | 136 | 137866 | 50 | resolved |
-| django__django-12262 | finished | 30 | 23 | 3001 | 1 | resolved |
-| django__django-12273 | finished | 112 | 53 | 21822 | 7 | unresolved |
-| django__django-12276 | finished | 29 | 28 | 2410 | 0 | resolved |
-| django__django-12304 | finished | 75 | 49 | 9299 | 2 | resolved |
-| django__django-12308 | finished | 54 | 33 | 4038 | 0 | unresolved |
-| django__django-12325 | finished | 73 | 40 | 6642 | 1 | unresolved |
-| django__django-12406 | finished | 135 | 52 | 13067 | 2 | unresolved |
-| django__django-12708 | finished | 46 | 40 | 3663 | 0 | resolved |
-| django__django-12713 | finished | 29 | 31 | 1922 | 0 | resolved |
-| django__django-12774 | finished | 36 | 29 | 6580 | 0 | resolved |
-| django__django-9296 | finished | 22 | 21 | 1291 | 0 | resolved |
-| sphinx-doc__sphinx-10323 | finished | 96 | 56 | 17230 | 4 | resolved |
-| sphinx-doc__sphinx-10435 | finished | 38 | 22 | 4412 | 1 | resolved |
-| sphinx-doc__sphinx-10466 | finished | 201 | 80 | 28642 | 4 | resolved |
-| sphinx-doc__sphinx-10673 | finished | 230 | 125 | 33768 | 6 | unresolved |
-| sphinx-doc__sphinx-11510 | finished | 473 | 89 | 51513 | 14 | unresolved |
-| sphinx-doc__sphinx-7590 | finished | 165 | 65 | 26690 | 10 | unresolved |
-| sphinx-doc__sphinx-7748 | finished | 144 | 61 | 19637 | 5 | unresolved |
-| sphinx-doc__sphinx-7757 | finished | 51 | 28 | 6250 | 0 | resolved |
-| sphinx-doc__sphinx-7985 | finished | 202 | 90 | 54055 | 18 | unresolved |
-| sphinx-doc__sphinx-8035 | finished | 116 | 45 | 13942 | 2 | resolved |
-| sphinx-doc__sphinx-8056 | finished | 80 | 52 | 10553 | 2 | resolved |
-| sphinx-doc__sphinx-8265 | finished | 29 | 21 | 3889 | 1 | unresolved |
-| sphinx-doc__sphinx-8269 | finished | 46 | 34 | 10127 | 2 | unresolved |
-| sphinx-doc__sphinx-8475 | finished | 48 | 32 | 5397 | 0 | resolved |
-| sphinx-doc__sphinx-8548 | finished | 74 | 43 | 9680 | 2 | unresolved |
-| sphinx-doc__sphinx-8551 | finished | 198 | 88 | 30082 | 5 | resolved |
-| sphinx-doc__sphinx-8638 | finished | 74 | 55 | 6075 | 1 | unresolved |
-| sphinx-doc__sphinx-8721 | finished | 40 | 28 | 2337 | 0 | resolved |
-| sphinx-doc__sphinx-9229 | failed | 560 | 165 | 156441 | 50 | empty patch |
-| sphinx-doc__sphinx-9230 | finished | 39 | 35 | 2440 | 0 | resolved |
-| sphinx-doc__sphinx-9281 | finished | 37 | 29 | 2325 | 0 | resolved |
-| sphinx-doc__sphinx-9320 | finished | 45 | 39 | 7813 | 0 | resolved |
-| sphinx-doc__sphinx-9367 | finished | 27 | 16 | 7141 | 0 | resolved |
-| sphinx-doc__sphinx-9461 | finished | 180 | 91 | 25367 | 5 | unresolved |
-| sphinx-doc__sphinx-9698 | finished | 24 | 26 | 1015 | 0 | resolved |
+| django__django-11790 | finished | 55 | 36 | 3972 | 0 | unresolved |
+| django__django-11815 | finished | 66 | 40 | 10426 | 2 | unresolved |
+| django__django-11848 | finished | 22 | 18 | 1617 | 0 | unresolved |
+| django__django-11880 | finished | 26 | 22 | 1200 | 0 | resolved |
+| django__django-11885 | finished | 298 | 162 | 46472 | 6 | resolved |
+| django__django-11951 | finished | 57 | 39 | 3698 | 0 | resolved |
+| django__django-11964 | finished | 146 | 100 | 24206 | 2 | unresolved |
+| django__django-11999 | finished | 23 | 22 | 1698 | 0 | resolved |
+| django__django-12039 | finished | 32 | 28 | 1658 | 0 | resolved |
+| django__django-12050 | finished | 23 | 21 | 957 | 0 | resolved |
+| django__django-12143 | finished | 41 | 23 | 585 | 0 | resolved |
+| django__django-12155 | finished | 54 | 35 | 5825 | 0 | resolved |
+| django__django-12193 | finished | 35 | 27 | 3079 | 0 | unresolved |
+| django__django-12209 | finished | 194 | 127 | 27419 | 2 | resolved |
+| django__django-12262 | finished | 42 | 28 | 5456 | 0 | resolved |
+| django__django-12273 | finished | 113 | 66 | 20205 | 2 | unresolved |
+| django__django-12276 | finished | 23 | 25 | 829 | 0 | resolved |
+| django__django-12304 | finished | 50 | 33 | 5445 | 0 | resolved |
+| django__django-12308 | finished | 56 | 42 | 7543 | 1 | unresolved |
+| django__django-12325 | finished | 42 | 27 | 3711 | 1 | unresolved |
+| django__django-12406 | finished | 71 | 61 | 6949 | 0 | unresolved |
+| django__django-12708 | finished | 511 | 149 | 52800 | 12 | resolved |
+| django__django-12713 | finished | 15 | 15 | 412 | 0 | resolved |
+| django__django-12774 | finished | 22 | 21 | 1095 | 0 | resolved |
+| django__django-9296 | finished | 9 | 11 | 179 | 0 | resolved |
+| sphinx-doc__sphinx-10323 | finished | 20 | 16 | 985 | 0 | resolved |
+| sphinx-doc__sphinx-10435 | finished | 45 | 24 | 6048 | 1 | resolved |
+| sphinx-doc__sphinx-10466 | finished | 98 | 69 | 7904 | 0 | resolved |
+| sphinx-doc__sphinx-10673 | finished | 307 | 105 | 18231 | 2 | unresolved |
+| sphinx-doc__sphinx-11510 | finished | 227 | 122 | 30806 | 4 | unresolved |
+| sphinx-doc__sphinx-7590 | finished | 77 | 40 | 7994 | 1 | unresolved |
+| sphinx-doc__sphinx-7748 | finished | 156 | 93 | 18176 | 3 | unresolved |
+| sphinx-doc__sphinx-7757 | finished | 31 | 25 | 3382 | 0 | resolved |
+| sphinx-doc__sphinx-7985 | finished | 145 | 97 | 24450 | 2 | unresolved |
+| sphinx-doc__sphinx-8035 | finished | 126 | 77 | 15688 | 2 | resolved |
+| sphinx-doc__sphinx-8056 | finished | 167 | 85 | 16966 | 2 | unresolved |
+| sphinx-doc__sphinx-8265 | finished | 67 | 57 | 5159 | 0 | resolved |
+| sphinx-doc__sphinx-8269 | finished | 34 | 29 | 2116 | 0 | resolved |
+| sphinx-doc__sphinx-8475 | finished | 26 | 17 | 700 | 0 | resolved |
+| sphinx-doc__sphinx-8548 | finished | 415 | 193 | 38626 | 5 | resolved |
+| sphinx-doc__sphinx-8551 | finished | 321 | 66 | 17570 | 3 | resolved |
+| sphinx-doc__sphinx-8638 | timed out | 600 | 382 | 72506 | 2 | empty patch |
+| sphinx-doc__sphinx-8721 | finished | 238 | 122 | 17340 | 0 | resolved |
+| sphinx-doc__sphinx-9229 | timed out | 600 | 275 | 73667 | 0 | empty patch |
+| sphinx-doc__sphinx-9230 | finished | 81 | 47 | 8682 | 0 | resolved |
+| sphinx-doc__sphinx-9281 | finished | 20 | 18 | 642 | 0 | resolved |
+| sphinx-doc__sphinx-9320 | finished | 21 | 17 | 1491 | 0 | resolved |
+| sphinx-doc__sphinx-9367 | finished | 12 | 15 | 443 | 0 | resolved |
+| sphinx-doc__sphinx-9461 | finished | 139 | 75 | 13349 | 1 | unresolved |
+| sphinx-doc__sphinx-9698 | finished | 40 | 32 | 1513 | 0 | resolved |

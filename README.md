@@ -52,7 +52,9 @@ used from there if one of them already did. `dwim --download` fetches it
 ahead of time.
 
 Run `dwim` in a project directory to start an interactive shell: type what you
-want, and the model reads files, runs commands, and answers.
+want, and the model reads files, runs commands, and answers. The first time, it
+asks where the model should run: on this machine, at a cloud provider, or
+on your own server.
 
 ```console
 dwim
@@ -131,24 +133,25 @@ every command, every file the shell keeps.
 
 ## Benchmarks
 
-<img src=".github/assets/swebench.svg" width="46%" align="right" alt="SWE-bench Verified Mini, issues resolved of 50: dwim 32, OpenCode 26. Both with Qwen3.8-27B at Vercel's AI Gateway, 600 seconds an issue.">
+<img src=".github/assets/swebench.svg" width="46%" align="right" alt="SWE-bench Verified Mini, issues resolved of 50: OpenCode 33, dwim 32. Both with Inkling 2 Mini at OpenRouter, 600 seconds an issue.">
 
-The agent matters as much as the model. Given the same model and the same
-50 issues from SWE-bench Verified, dwim resolved 32 and OpenCode 26. Most
-of the difference is in the runs that end with nothing: OpenCode left 14
-issues without a patch and ran out of time on 8, and dwim 1 and 1.
+Given the same model and the same 50 issues from SWE-bench Verified, dwim
+resolved 32 and OpenCode 33. That is a tie: each benchmark is one run, and
+the count moves by a few from one run to the next. Each agent has 600
+seconds an issue, and one that runs out is scored on what it had changed by
+then: dwim ran out of time on 2 issues and OpenCode on 8, and took half as
+long over the 50.
 
 The table has these, and how fast the local model reads a prompt and
-writes its reply. Each benchmark is one run, and the count moves by a few
-from one run to the next.
+writes its reply.
 
 <br clear="right">
 
-| SWE-bench Verified Mini, 50 issues, Qwen3.8-27B | [OpenCode 1.19.6](evals/results/opencode-swebench-mini.md) | [dwim 0.3.0](evals/results/dwim-swebench-mini.md) |
-|-------------------------------------------------|---:|---:|
-| Issues resolved                                 | 26 | 32 |
-| Issues left without a patch                     | 14 |  1 |
-| Issues the agent ran out of time on             |  8 |  1 |
+| SWE-bench Verified Mini, 50 issues, Inkling 2 Mini | [OpenCode 2.6.4](evals/results/opencode-swebench-mini.md) | [dwim 0.6.0](evals/results/dwim-swebench-mini.md) |
+|----------------------------------------------------|---:|---:|
+| Issues resolved                                    | 33 | 32 |
+| Issues left without a patch                        |  3 |  2 |
+| Issues the agent ran out of time on                |  8 |  2 |
 
 | Inkling-2-Mini at four bits, on your machine | Reading a prompt | Writing a reply |
 |----------------------------------------------|-----------------:|----------------:|
