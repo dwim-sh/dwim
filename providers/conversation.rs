@@ -149,6 +149,15 @@ impl<P: Provider> Session for Conversation<P> {
         let (answer, state) =
             self.provider
                 .answer(&self.chat, heads, limit, &self.generation, on_text)?;
+        // An answer with nothing in it is not kept, nor the message it
+        // was to: asked again, the model does not read that it said
+        // nothing, which it may do again and some servers refuse, and
+        // there is as much room to ask in as there was.
+        if answer.text.trim().is_empty() {
+            self.chat.turns.pop();
+            self.state.stats = state.stats;
+            return Ok(answer);
+        }
         self.state = state;
         self.chat.turns.push(Turn::Reply {
             text: answer.text.clone(),
@@ -169,6 +178,8 @@ mod tests {
     #[derive(Default)]
     struct Asked {
         chats: Vec<Chat>,
+        /// What it answers plainly.
+        note: &'static str,
     }
 
     impl Provider for Asked {
@@ -234,10 +245,14 @@ mod tests {
         ) -> Result<(Answer, State)> {
             self.chats.push(chat.clone());
             let answer = Answer {
-                text: "noted".to_string(),
+                text: self.note.to_string(),
                 cut: false,
             };
-            Ok((answer, State::default()))
+            let state = State {
+                tokens: 10 * (2 + chat.turns.len()),
+                ..State::default()
+            };
+            Ok((answer, state))
         }
     }
 
@@ -271,6 +286,33 @@ mod tests {
         // Where the provider said the conversation was, after its reply.
         assert_eq!(conversation.tokens(), 50);
         assert_eq!(conversation.free(), 950);
+    }
+
+    #[test]
+    fn an_answer_with_nothing_in_it_is_not_kept() {
+        let mut conversation = Conversation::new(Asked::default());
+        conversation.start("Be brief.", |_, _| {}).unwrap();
+        conversation
+            .send("What is here?", |_| ControlFlow::Continue(()))
+            .unwrap();
+        let before = conversation.tokens();
+
+        // The model says nothing: the conversation is where it was, to
+        // be asked again with as much room.
+        let answer = conversation
+            .answer("Write a note.", &[], 100, |_| ControlFlow::Continue(()))
+            .unwrap();
+        assert_eq!(answer.text, "");
+        assert_eq!(conversation.tokens(), before);
+
+        conversation.provider().note = "noted";
+        conversation
+            .answer("Write a note.", &[], 100, |_| ControlFlow::Continue(()))
+            .unwrap();
+        assert!(conversation.tokens() > before);
+        let turns = &conversation.provider().chats.last().unwrap().turns;
+        assert_eq!(turns.len(), 3, "{turns:?}");
+        assert_eq!(turns[2], Turn::User("Write a note.".to_string()));
     }
 
     #[test]

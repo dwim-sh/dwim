@@ -118,18 +118,39 @@ pub fn compact<S: Session>(
         return Ok(false);
     }
     let before = harness.session.tokens();
-    let mut interrupted = false;
-    let note = harness
-        .session
-        .answer(NOTE_PROMPT, &NOTE_HEADINGS, harness.note_tokens, |text| {
-            harness.transcript.stream("note", text);
-            let flow = on_event(Event::Note(text.to_string()));
-            interrupted |= flow.is_break();
-            flow
-        })?
-        .text;
-    if interrupted {
+    let Some(mut note) = write_note(harness, on_event)? else {
         return Ok(false);
+    };
+    // The note is all that is kept of what the conversation came to, so
+    // one with nothing in it is asked for once more, if there is room to
+    // ask: Inkling 2 Mini at a host thought through every token of one,
+    // and went on seven minutes into a task from nothing. A session on a
+    // provider does not keep a blank answer, so it has the room it had,
+    // even after a reply that ran out of it. What comes of asking again
+    // is gone on from whatever it is, since the conversation has to be
+    // compacted either way.
+    if note_empty(&note) {
+        let needed = harness
+            .session
+            .answer_tokens(NOTE_PROMPT, harness.note_tokens)?;
+        let room = harness
+            .session
+            .capacity()
+            .saturating_sub(harness.session.tokens());
+        if room >= needed {
+            // Headings with nothing under them were shown as they came,
+            // and the note asked for again starts apart from them.
+            if !note.trim().is_empty() {
+                harness.transcript.stream("note", "\n\n");
+                if on_event(Event::Note("\n\n".to_string())).is_break() {
+                    return Ok(false);
+                }
+            }
+            let Some(again) = write_note(harness, on_event)? else {
+                return Ok(false);
+            };
+            note = again;
+        }
     }
 
     let capacity = harness.session.capacity();
@@ -144,6 +165,25 @@ pub fn compact<S: Session>(
     );
     restart(harness, briefing, start, before, on_event)?;
     Ok(true)
+}
+
+/// Has the model write the note a compaction goes on from, and returns
+/// it, or nothing if it was interrupted.
+fn write_note<S: Session>(
+    harness: &mut Harness<S>,
+    on_event: OnEvent,
+) -> Result<Option<String>, Box<dyn Error>> {
+    let mut interrupted = false;
+    let note = harness
+        .session
+        .answer(NOTE_PROMPT, &NOTE_HEADINGS, harness.note_tokens, |text| {
+            harness.transcript.stream("note", text);
+            let flow = on_event(Event::Note(text.to_string()));
+            interrupted |= flow.is_break();
+            flow
+        })?
+        .text;
+    Ok((!interrupted).then_some(note))
 }
 
 /// Starts the conversation over at the end of a step of the plan, cleared
@@ -383,7 +423,8 @@ mod tests {
             STEPS_PROMPT,
             tests::{harness, reply, reply_saying, send},
         },
-        model::Tokenizer,
+        model::{Answer, Chat, Chunk, Generation, Result, Sampling, State, Tokenizer},
+        providers::{Completion, Conversation, Provider},
     };
 
     use super::*;
@@ -614,6 +655,158 @@ mod tests {
                 "{briefing}"
             );
         }
+    }
+
+    /// A provider whose model replies with a line, and writes `notes` in
+    /// turn when asked for a note.
+    struct Noting {
+        notes: Vec<&'static str>,
+        asked: usize,
+        capacity: usize,
+    }
+
+    impl Provider for Noting {
+        fn capacity(&self) -> usize {
+            self.capacity
+        }
+
+        fn sampling(&self) -> Sampling {
+            Sampling {
+                temperature: 0.0,
+                top_k: 1,
+                top_p: 1.0,
+                min_p: 0.0,
+                seed: 1,
+            }
+        }
+
+        fn measure(&mut self, _: &Turn) -> Result<usize> {
+            Ok(10)
+        }
+
+        fn answer_tokens(&mut self, _: &str, limit: usize) -> Result<usize> {
+            Ok(limit)
+        }
+
+        fn read(&mut self, chat: &Chat, _: impl FnMut(usize, usize)) -> Result<State> {
+            Ok(State {
+                tokens: 10 * (1 + chat.turns.len()),
+                ..State::default()
+            })
+        }
+
+        fn reply(
+            &mut self,
+            chat: &Chat,
+            _: &Generation,
+            _: impl FnMut(Chunk) -> ControlFlow<()>,
+        ) -> Result<Completion> {
+            Ok(Completion {
+                text: "It is fixed.".to_string(),
+                state: State {
+                    tokens: 10 * (2 + chat.turns.len()),
+                    ..State::default()
+                },
+                ..Completion::default()
+            })
+        }
+
+        fn answer(
+            &mut self,
+            chat: &Chat,
+            _: &[(&str, usize)],
+            _: usize,
+            _: &Generation,
+            mut on_text: impl FnMut(&str) -> ControlFlow<()>,
+        ) -> Result<(Answer, State)> {
+            let text = self.notes[self.asked.min(self.notes.len() - 1)].to_string();
+            self.asked += 1;
+            let _ = on_text(&text);
+            let state = State {
+                tokens: 10 * (2 + chat.turns.len()),
+                ..State::default()
+            };
+            Ok((Answer { text, cut: false }, state))
+        }
+    }
+
+    /// The briefing `notes` come to, written in turn by a model at a
+    /// provider, when its conversation is compacted with room for one
+    /// note and `spare` tokens, as after a reply that ran out of room;
+    /// how many notes it was asked for; and the notes as they were shown.
+    fn briefed(notes: &[&'static str], spare: usize) -> (String, usize, String) {
+        let provider = Noting {
+            notes: notes.to_vec(),
+            asked: 0,
+            capacity: 100_000,
+        };
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut harness = Harness::new(Conversation::new(provider), dir, |session| {
+            session.start("Be brief.", |_, _| {})
+        })
+        .unwrap();
+        harness
+            .send("Fix it.", |_| ControlFlow::Continue(()))
+            .unwrap();
+        let needed = harness
+            .session
+            .answer_tokens(NOTE_PROMPT, harness.note_tokens)
+            .unwrap();
+        harness.session.provider().capacity = harness.session.tokens() + needed + spare;
+        let mut shown = String::new();
+        let compacted = harness.compact(|event| {
+            if let Event::Note(text) = event {
+                shown.push_str(&text);
+            }
+            ControlFlow::Continue(())
+        });
+        assert!(compacted.unwrap());
+        let Some(Turn::User(briefing)) = harness.conversation().next().cloned() else {
+            panic!("no briefing")
+        };
+        (briefing, harness.session.provider().asked, shown)
+    }
+
+    #[test]
+    fn a_note_with_nothing_in_it_is_asked_for_again() {
+        // The first note has nothing in it, as when a thought took every
+        // token of it at a host: the conversation is not cleared down to
+        // that, and goes on from the note written when asked again.
+        // It is asked again in the room the first was asked in, which
+        // is all there is after a reply that ran out of room.
+        let (briefing, asked, _) = briefed(&["", "Task: fix it.\n\nNext: run the tests."], 0);
+        assert_eq!(asked, 2);
+        assert!(
+            briefing.contains("<note>\nTask: fix it.\n\nNext: run the tests.\n</note>"),
+            "{briefing}"
+        );
+
+        // A note that says something is the note.
+        let (briefing, asked, _) = briefed(&["Task: fix it."], 0);
+        assert_eq!(asked, 1);
+        assert!(
+            briefing.contains("<note>\nTask: fix it.\n</note>"),
+            "{briefing}"
+        );
+
+        // A model that has nothing to say twice is not asked forever.
+        let (briefing, asked, _) = briefed(&[""], 0);
+        assert_eq!(asked, 2);
+        assert!(briefing.contains("<note>\n(none)\n</note>"), "{briefing}");
+
+        // Headings with nothing under them were shown, and are kept in
+        // the conversation: the note asked for again does not run on
+        // from them, and is not asked for without the room.
+        let headings = "Task:\n\nFindings:\n\nDone:\n\nNext:";
+        let (briefing, asked, shown) = briefed(&[headings, "Task: fix it."], 1000);
+        assert_eq!(asked, 2);
+        assert!(
+            briefing.contains("<note>\nTask: fix it.\n</note>"),
+            "{briefing}"
+        );
+        assert_eq!(shown, format!("{headings}\n\nTask: fix it."));
+        let (_, asked, _) = briefed(&[headings, "Task: fix it."], 0);
+        assert_eq!(asked, 1);
     }
 
     #[test]
