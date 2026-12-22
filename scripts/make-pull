@@ -1,0 +1,106 @@
+#!/bin/sh
+# Checks that the commits on this branch are ready to be a pull request:
+# the working tree is clean apart from untracked files, every commit subject
+# follows the `area: What changes` convention (72 characters or fewer), and
+# every commit builds on its own, checked in a temporary worktree with a
+# shared Cargo target directory.
+#
+#     scripts/make-pull                   # the current branch against origin/main
+#     scripts/make-pull --base main       # a branch against another base
+#     scripts/make-pull --head <ref>      # another branch or commit
+#
+# The judgment half of "independent, clean commits" is left to the reader of
+# the commits, and this script ends with it printed. What it cannot check is
+# that each commit carries one logical change and that a cleanup carries no
+# functional change; it checks only what is mechanical.
+
+set -eu
+
+fail() {
+    printf 'make-pull: %s\n' "$1" >&2
+    exit 1
+}
+
+base=
+head=HEAD
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --base) [ $# -ge 2 ] || fail "--base wants a value"; base="$2"; shift 2 ;;
+        --head) [ $# -ge 2 ] || fail "--head wants a value"; head="$2"; shift 2 ;;
+        --base=*) base="${1#--base=}"; shift ;;
+        --head=*) head="${1#--head=}"; shift ;;
+        --help|-h)
+            sed -n '2,12p' "$0"
+            exit 0
+            ;;
+        *) fail "usage: scripts/make-pull [--base <branch>] [--head <ref>]" ;;
+    esac
+done
+
+cd "$(dirname "$0")/.."
+
+if [ -z "$base" ]; then
+    if git rev-parse -q --verify origin/main >/dev/null; then
+        base=origin/main
+    else
+        base=main
+    fi
+fi
+
+[ -z "$(git status --porcelain --untracked-files=no)" ] ||
+    fail "the working tree has tracked changes; commit or stash them first"
+
+git rev-parse -q --verify "$base" >/dev/null || fail "base '$base' is not a commit"
+git rev-parse -q --verify "$head" >/dev/null || fail "head '$head' is not a commit"
+
+commits="$(git rev-list --reverse "$base..$head")"
+[ -n "$commits" ] || fail "nothing on $head beyond $base"
+count="$(git rev-list --count "$base..$head")"
+
+tmpdir="$(mktemp -d)"
+target="$tmpdir/target"
+trap 'git worktree remove --force "$tmpdir"/* 2>/dev/null || true; rm -rf "$tmpdir"' EXIT
+mkdir -p "$target"
+
+i=0
+for sha in $commits; do
+    i=$((i + 1))
+    subject="$(git log -1 --format=%s "$sha")"
+    if [ "${#subject}" -gt 72 ]; then
+        fail "commit $i ($sha): subject is ${#subject} characters; 72 is the most: $subject"
+    fi
+    if ! printf '%s\n' "$subject" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_./-]*: [A-Z].*$'; then
+        fail "commit $i ($sha): subject must be 'area: What changes', imperative, in 72 characters or fewer: $subject"
+    fi
+
+    wt="$tmpdir/wt-$i"
+    git worktree add --force --quiet "$wt" "$sha"
+    printf 'checking commit %d/%d: %.40s  %s\n' "$i" "$count" "$sha" "$subject"
+    start="$(date +%s)"
+    if (cd "$wt" && CARGO_TARGET_DIR="$target" cargo check --locked --all-targets >"$tmpdir/check.log" 2>&1); then
+        printf '  ok: builds on its own (%ds)\n' "$(( $(date +%s) - start ))"
+    else
+        cat "$tmpdir/check.log" >&2
+        fail "commit $i ($sha) does not build on its own"
+    fi
+    git worktree remove --force "$wt"
+done
+
+cat <<EOF
+
+$count commit(s) on $head beyond $base checked, one worktree each.
+
+Read the commits before opening the pull request. No script can check
+these:
+
+  - each commit carries one logical change; a bug fix and a cleanup are
+    never the same commit
+  - a cleanup is its own commit and carries no functional change: the
+    same tests pass with and without it, and nothing behaves differently
+  - each commit is built on the list of tests it names, not on the one
+    commit's success alone
+
+The pull request description is mandatory and is four parts: background,
+problem, solution and results. See AGENTS.md and CONTRIBUTING.md.
+EOF
