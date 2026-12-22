@@ -150,6 +150,9 @@ The coding style is in `AGENTS.md`. Commit messages say what changed and why,
 in the imperative, with the reasoning in the body. A commit whose change
 `dwim` made ends with the line `Generated-by: dwim`. The person who commits
 it has read the change and stands behind it, and the message is theirs.
+A pull request carries independent clean commits: one commit carries one
+logical change, a bug fix and a cleanup are never in the same commit, and a
+cleanup carries no functional change.
 
 ## SWE-bench
 
