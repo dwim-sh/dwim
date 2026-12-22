@@ -131,6 +131,11 @@ do not write it.
   and dirs callers behind sys/unix`, not `Move what dwim asks of the
   operating system into sys/`.
 - The body says why, and what was and was not verified.
+- A pull request carries independent clean commits: one commit carries
+  one logical change, and it builds on its own. A bug fix and a cleanup
+  are never in the same commit; a cleanup is its own commit, with no
+  functional change, the same tests pass with and without it, and
+  nothing behaves differently.
 - A pull request's title is a subject too, written the same way.
 
 A pull request's description is mandatory and is written for a reader
