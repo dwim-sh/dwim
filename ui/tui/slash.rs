@@ -19,6 +19,10 @@ pub enum Command {
     Auto,
     SetAuto(bool),
     Server(ServerAction),
+    /// Ask whether the dwim server is stopped when the shell exits, or
+    /// say whether it is to be.
+    ServerOnExit,
+    SetServerOnExit(bool),
     Help,
 }
 
@@ -56,14 +60,19 @@ impl Command {
             ("server", Some("stop")) => Ok(Command::Server(ServerAction::Stop)),
             ("server", Some("start")) => Ok(Command::Server(ServerAction::Start)),
             ("server", Some("restart")) => Ok(Command::Server(ServerAction::Restart)),
-            ("server", Some(_)) => Err("/server takes stop, start or restart".to_string()),
+            ("server", Some("on-exit")) => Ok(Command::ServerOnExit),
+            ("server", Some("on-exit stop")) => Ok(Command::SetServerOnExit(true)),
+            ("server", Some("on-exit keep")) => Ok(Command::SetServerOnExit(false)),
+            ("server", Some(_)) => {
+                Err("/server takes stop, start, restart, or on-exit stop or keep".to_string())
+            }
             _ => Err(format!("Unknown command /{text} · /help lists them")),
         }
     }
 }
 
 /// The slash commands, each with the line `/help` says of it.
-pub const COMMANDS: [(&str, &str); 12] = [
+pub const COMMANDS: [(&str, &str); 13] = [
     ("/model", "pick the model, and where it runs"),
     ("/provider", "enable or disable the providers of the model"),
     ("/login", "sign in to a provider, or sign out of it"),
@@ -83,6 +92,10 @@ pub const COMMANDS: [(&str, &str); 12] = [
     (
         "/server stop|start|restart",
         "the dwim server the model runs in; stop, start or restart it",
+    ),
+    (
+        "/server on-exit stop|keep",
+        "stop the dwim server when the shell exits, or keep it",
     ),
     ("/help", "this list"),
 ];
@@ -114,6 +127,15 @@ mod tests {
         ));
         assert!(matches!(Command::parse("auto"), Ok(Command::Auto)));
         assert!(Command::parse("auto maybe").is_err());
+        assert!(matches!(
+            Command::parse("server on-exit stop"),
+            Ok(Command::SetServerOnExit(true))
+        ));
+        assert!(matches!(
+            Command::parse("server on-exit"),
+            Ok(Command::ServerOnExit)
+        ));
+        assert!(Command::parse("server on-exit maybe").is_err());
         assert!(Command::parse("model now").is_err());
         assert!(
             Command::parse("nothing").is_err_and(|e| e.starts_with("Unknown command /nothing"))

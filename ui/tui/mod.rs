@@ -35,7 +35,9 @@ use crate::{
     harness::{self, Event, Transcript},
     model::{Device, Model, Size},
     providers::{
-        Auth, Kind, completions, endpoint, keys,
+        Auth, Kind, completions,
+        dwim::{self, Left},
+        endpoint, keys,
         openrouter::{self, login::Login},
     },
     sys::browser,
@@ -49,7 +51,7 @@ use crate::{
     },
 };
 
-use picker::{Logins, Picker, Providers};
+use picker::{Logins, OnExit, Picker, Providers};
 use screen::{Entry, Input, Line, Screen, span};
 use shell::Jobs;
 use slash::Command;
@@ -110,6 +112,8 @@ pub fn run(
         picker: None,
         providers: None,
         logins: None,
+        on_exit: None,
+        stop_server: None,
         key_entry: None,
         signin: None,
         welcome: None,
@@ -176,11 +180,33 @@ pub fn run(
         }
         thread::sleep(Duration::from_millis(50));
     }
+    // The dwim server is stopped once the session is gone from it, if it
+    // is to be: how many sessions it has is asked while this one is still
+    // there, to tell this one's end from another's staying.
+    let sessions = if app.stops_server() {
+        dwim::running().map(|server| server.sessions)
+    } else {
+        None
+    };
     // With no more messages to answer, and the turn in progress stopped,
     // the model's thread ends the transcript; while the model is still
-    // loading, there is no transcript to end.
+    // loading, there is no transcript to end. The screen is gone by the
+    // time the worker is taken from the app, so what is said from here on
+    // is said on the plain terminal.
     let ready = app.ready;
     app.into_worker().finish(ready);
+    if let Some(sessions) = sessions {
+        match dwim::stop_unused(sessions) {
+            // Another session is on the server, which is that one's to
+            // stop when it exits.
+            Ok(Left::Running) => {}
+            Ok(Left::Stopped) => println!("Stopped the dwim server"),
+            Ok(Left::Stopping) => {
+                println!("The dwim server stops once it is done with what it is on")
+            }
+            Err(e) => eprintln!("The dwim server is not stopped: {e}"),
+        }
+    }
     if let Some(path) = transcript {
         println!("Transcript in {}", tilde(&path));
     }
@@ -414,6 +440,11 @@ struct App {
     providers: Option<Providers>,
     /// The sign-in picker, while it is open in place of the input box.
     logins: Option<Logins>,
+    /// Whether the dwim server is to be stopped when the shell exits,
+    /// while that is asked in place of the input box.
+    on_exit: Option<OnExit>,
+    /// The answer to that, once it is given: the shell quits on it.
+    stop_server: Option<bool>,
     /// A key being entered, while it is in place of the input box.
     key_entry: Option<KeyEntry>,
     /// The sign-in to OpenRouter under way, shown in place of the input
@@ -603,6 +634,8 @@ impl App {
             providers.step(down);
         } else if let Some(logins) = &mut self.logins {
             logins.step(down);
+        } else if let Some(on_exit) = &mut self.on_exit {
+            on_exit.step(down);
         } else if let Some(welcome) = &mut self.welcome {
             welcome.step(down);
         } else {
@@ -625,6 +658,9 @@ impl App {
     }
 
     fn input_key(&mut self, key: KeyEvent, ctrl: bool, busy: bool) -> bool {
+        if self.on_exit.is_some() {
+            return self.pick_on_exit(key);
+        }
         if self.picker.is_some() {
             self.pick(key);
             return false;
@@ -718,10 +754,10 @@ impl App {
                 } else if !self.input.is_empty() {
                     self.input.take();
                 } else {
-                    return true;
+                    return self.quit();
                 }
             }
-            KeyCode::Char('d') if ctrl && self.input.is_empty() => return true,
+            KeyCode::Char('d') if ctrl && self.input.is_empty() => return self.quit(),
             // With no turn to stop, esc sets a plan with steps left aside.
             KeyCode::Esc if !busy && self.ready && self.waiting() => {
                 self.plan.clear();
@@ -959,6 +995,70 @@ impl App {
         self.interrupted = false;
         self.status = Status::Switching(Instant::now());
         self.worker.send(Request::Model(provider, model));
+    }
+
+    /// Whether the shell quits now that it is asked to. It does not the
+    /// first time a session on the dwim server is quit with the server
+    /// running: it asks whether the server is to be stopped first, and
+    /// quits on the answer.
+    fn quit(&mut self) -> bool {
+        if self.provider != Some(Kind::Local) || self.stop_server.is_some() {
+            return true;
+        }
+        let answered = Config::load().map_or(true, |config| config.stop_server_on_exit().is_some());
+        if answered || dwim::running().is_none() {
+            return true;
+        }
+        self.on_exit = Some(OnExit::default());
+        false
+    }
+
+    /// Handles a key press while the shell asks whether the dwim server is
+    /// to be stopped when it exits, returning whether to quit: up and
+    /// down move between the answers, enter keeps the one the cursor is
+    /// on, for this exit and the ones to come, and quits, and esc goes
+    /// back to the shell. Ctrl+C or Ctrl+D quits with no answer, which
+    /// leaves the server running and the question for the next exit. If
+    /// the answer cannot be kept, the shell stays to say why, and the
+    /// next quit goes by the answer without asking.
+    fn pick_on_exit(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(on_exit) = &mut self.on_exit else {
+            return false;
+        };
+        match key.code {
+            KeyCode::Up => on_exit.step(false),
+            KeyCode::Down => on_exit.step(true),
+            KeyCode::Char('p') if ctrl => on_exit.step(false),
+            KeyCode::Char('n') if ctrl => on_exit.step(true),
+            KeyCode::Esc => self.on_exit = None,
+            KeyCode::Char('c' | 'd') if ctrl => return true,
+            KeyCode::Enter => {
+                let stop = on_exit.stop();
+                self.on_exit = None;
+                self.stop_server = Some(stop);
+                let kept = Config::load().and_then(|mut config| {
+                    config.set_stop_server_on_exit(stop);
+                    config.save()
+                });
+                match kept {
+                    Ok(()) => return true,
+                    Err(e) => self.say(&view::notice(format!("The answer is not kept: {e}"))),
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Whether the dwim server is to be stopped as the shell exits: for a
+    /// session on it, as was answered on the way out, or as the
+    /// configuration has it.
+    fn stops_server(&self) -> bool {
+        let stop = self
+            .stop_server
+            .or_else(|| Config::load().ok()?.stop_server_on_exit());
+        self.provider == Some(Kind::Local) && stop == Some(true)
     }
 
     /// Handles a key press while the sign-in picker is open: up and down
@@ -2002,6 +2102,8 @@ impl App {
             }
             Command::ThinkingBudget => view::notice(view::budget_notice(self.thinking_budget)),
             Command::Auto => view::notice(view::auto_notice(self.auto)),
+            Command::ServerOnExit => view::notice(server_on_exit(None)),
+            Command::SetServerOnExit(stop) => view::notice(server_on_exit(Some(stop))),
             Command::Model
             | Command::Provider
             | Command::Login
@@ -2137,6 +2239,11 @@ impl App {
             Some((
                 logins.rows(),
                 "  ↑↓ provider · enter to sign in · d to sign out · esc to cancel",
+            ))
+        } else if let Some(on_exit) = &self.on_exit {
+            Some((
+                on_exit.rows(columns),
+                "  ↑↓ to choose · enter to confirm and exit · esc to go back",
             ))
         } else if let Some(entry) = &self.key_entry {
             let keys = if entry.address {
@@ -2496,6 +2603,34 @@ impl App {
             ),
         };
         Some((frame(since), verb.to_string(), details))
+    }
+}
+
+/// Keeps whether the dwim server is to be stopped when the shell exits,
+/// if `stop` says, and returns what to tell of it, as the `/server
+/// on-exit` command asks.
+fn server_on_exit(stop: Option<bool>) -> String {
+    let kept = Config::load().and_then(|mut config| match stop {
+        Some(stop) => {
+            config.set_stop_server_on_exit(stop);
+            config.save().map(|()| Some(stop))
+        }
+        None => Ok(config.stop_server_on_exit()),
+    });
+    match kept {
+        Ok(Some(true)) => {
+            "The dwim server is stopped when the last shell on it exits · /server on-exit keep changes that"
+                .to_string()
+        }
+        Ok(Some(false)) => {
+            "The dwim server keeps running when the shell exits · /server on-exit stop changes that"
+                .to_string()
+        }
+        Ok(None) => {
+            "The shell asks whether to stop the dwim server the first time it exits · /server on-exit stop or keep says now"
+                .to_string()
+        }
+        Err(e) => e.to_string(),
     }
 }
 

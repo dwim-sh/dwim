@@ -10,13 +10,16 @@
 //!
 //! And the sign-in picker the `/login` command opens: the hosts, each with
 //! whether there is a key to it.
+//!
+//! And what the shell asks the first time it is quit with the dwim server
+//! running: whether the server is to be stopped when the shell exits.
 
 use ratatui::style::Stylize;
 use unicode_width::UnicodeWidthStr;
 
-use crate::{model::Model, providers::Kind};
+use crate::{model::Model, providers::Kind, server};
 
-use super::screen::{Line, span};
+use super::screen::{Line, span, wrap, wrap_indented};
 
 /// The providers and the models to pick from, and which the cursor is on.
 pub struct Picker {
@@ -308,6 +311,111 @@ impl Logins {
         (rows, cursor)
     }
 }
+
+/// Whether the dwim server is to be stopped when the shell exits, and
+/// which answer the cursor is on: keeping it, which is what becomes of
+/// it unasked, until it is moved.
+#[derive(Default)]
+pub struct OnExit {
+    stop: bool,
+}
+
+impl OnExit {
+    /// Moves the cursor down, to stopping the server, or up, to keeping
+    /// it.
+    pub fn step(&mut self, down: bool) {
+        self.stop = down;
+    }
+
+    /// Whether the cursor is on stopping the server.
+    pub fn stop(&self) -> bool {
+        self.stop
+    }
+
+    /// The question as rows wrapped to the terminal's `columns`, and
+    /// which of them the cursor is on: keeping the server and stopping
+    /// it, under them what comes of the one the cursor is on, and that
+    /// the answer is kept, with how to change it. The question and the
+    /// answer the cursor is on stand out, the answer in the green of the
+    /// prompt it is asked in place of, and the commands in the colour the
+    /// status line names an action in; what only goes with them is
+    /// dimmed, so that it does not read as one block of text.
+    pub fn rows(&self, columns: usize) -> (Vec<Line>, usize) {
+        let minutes = server::IDLE.as_secs() / 60;
+        let keep = (
+            "Keep the server running",
+            format!(
+                "The model stays memory resident for the next {minutes} minutes, \
+                 making dwim start instantly."
+            ),
+        );
+        let stop = (
+            "Stop the server",
+            "The inference server is stopped, freeing up system memory. \
+             Starting dwim again is slower because the model has to be reloaded."
+                .to_string(),
+        );
+        let columns = columns.min(MEASURE);
+        let margin = columns.saturating_sub(4);
+
+        let mut rows: Vec<Line> = Vec::new();
+        for row in wrap(
+            "The dwim inference server is running in the background.",
+            margin,
+        ) {
+            rows.push(vec![span(format!("  {row}")).dark_gray()]);
+        }
+        for row in wrap("Do you want to keep it running or stop it on exit?", margin) {
+            rows.push(vec![span(format!("  {row}")).bold()]);
+        }
+        rows.push(Line::new());
+        let mut cursor = 0;
+        for (answer, stops) in [(&keep, false), (&stop, true)] {
+            rows.push(if stops == self.stop {
+                cursor = rows.len();
+                vec![span(format!("  › {}", answer.0)).green().bold()]
+            } else {
+                vec![span(format!("    {}", answer.0))]
+            });
+        }
+        rows.push(Line::new());
+        // What comes of the answer the cursor is on, in as many rows as
+        // the longer of the two takes, so that nothing under it moves
+        // with the cursor.
+        let (picked, other) = if self.stop {
+            (&stop, &keep)
+        } else {
+            (&keep, &stop)
+        };
+        let width = columns.saturating_sub(6);
+        let comes = wrap(&picked.1, width);
+        for i in 0..comes.len().max(wrap(&other.1, width).len()) {
+            rows.push(match comes.get(i) {
+                Some(row) => vec![span(format!("    {row}"))],
+                None => Line::new(),
+            });
+        }
+        rows.push(Line::new());
+        // The commands stand out of the sentence they are in.
+        let kept = vec![
+            span("  dwim remembers your choice. To change it later, type ").dark_gray(),
+            span("/server on-exit keep").light_cyan(),
+            span(" or ").dark_gray(),
+            span("/server on-exit stop").light_cyan(),
+            span(".").dark_gray(),
+        ];
+        rows.extend(
+            wrap_indented(&kept, columns.saturating_sub(2), 2)
+                .into_iter()
+                .map(|row| row.line),
+        );
+        (rows, cursor)
+    }
+}
+
+/// Most columns the question about the server is wrapped to: text that
+/// runs the width of a wide terminal is hard to read.
+const MEASURE: usize = 76;
 
 #[cfg(test)]
 mod tests {

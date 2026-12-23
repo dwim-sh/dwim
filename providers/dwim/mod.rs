@@ -5,4 +5,4 @@ mod client;
 mod launch;
 
 pub use client::{Client, Connection};
-pub use launch::{Options, connect, log_path, open, running, same_build, stop};
+pub use launch::{Left, Options, connect, log_path, open, running, same_build, stop, stop_unused};
