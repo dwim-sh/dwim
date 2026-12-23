@@ -14,11 +14,7 @@ use crate::{
     harness::{self, Harness, Steering, Transcript},
     inference::{self, Loaded, Progress},
     model::{Device, Effort, Model, Tally},
-    providers::{
-        Auth, Conversation, Kind, cerebras,
-        dwim::{self as server},
-        endpoint, keys, openrouter, vercel,
-    },
+    providers::{self, Auth, Conversation, Kind, Params, dwim as server, endpoint, keys},
     sys::memory,
     tools::Toolset,
     ui::config::{self, Config},
@@ -449,19 +445,15 @@ pub fn open(
         kind.is_local().then_some(effort),
         settings.tools,
     );
-    let (model, context, temperature) = (settings.model, settings.context, settings.temperature);
-    let hosted = match kind {
-        Kind::Local => None,
-        Kind::OpenRouter => Some(openrouter::open(model, effort, context, temperature)?),
-        Kind::Vercel => Some(vercel::open(model, effort, context, temperature)?),
-        Kind::Cerebras => Some(cerebras::open(model, effort, context, temperature)?),
-        Kind::Endpoint => {
-            let served = settings.served.as_ref().ok_or_else(endpoint::nowhere)?;
-            Some(endpoint::open(served, model, effort, context, temperature))
-        }
-    };
-    if let Some(hosted) = hosted {
-        let mut session = Conversation::new(hosted);
+    if !kind.is_local() {
+        let params = Params {
+            model: settings.model,
+            effort,
+            context: settings.context,
+            temperature: settings.temperature,
+        };
+        let client = providers::open_completions(kind, params, settings.served.as_ref())?;
+        let mut session = Conversation::new(client);
         session.start(&system, |_, _| {})?;
         return Ok((session, system));
     }
@@ -595,23 +587,25 @@ mod tests {
             name: Some("Qwen/Qwen4-35B-A3B".to_string()),
             model: Some(Model::Qwen35b),
             context: Some(32_768),
-            host: &endpoint::HOST,
+            parses_tools: false,
             warning: None,
         };
         let mut settings = endpoint_settings(Model::InklingMini);
         follow(&mut settings, &served, false, false);
-        let hosted = endpoint::open(
+        let client = endpoint::open(
             &served,
-            settings.model,
-            settings.effort,
-            settings.context,
-            settings.temperature,
+            Params {
+                model: settings.model,
+                effort: settings.effort,
+                context: settings.context,
+                temperature: settings.temperature,
+            },
         );
 
         assert_eq!(settings.model, Model::Qwen35b);
         assert_eq!(settings.effort, Model::Qwen35b.default_effort());
-        assert_eq!(hosted.model(), "Qwen/Qwen4-35B-A3B");
-        assert_eq!(crate::providers::Provider::capacity(&hosted), 32_768);
+        assert_eq!(client.model_id(), "Qwen/Qwen4-35B-A3B");
+        assert_eq!(crate::providers::Provider::capacity(&client), 32_768);
     }
 
     #[test]

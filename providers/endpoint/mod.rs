@@ -9,33 +9,12 @@ use serde_json::{Value, json};
 use ureq::Agent;
 
 use crate::{
-    model::{Effort, Model, Sampling},
+    model::{Effort, Model},
     providers::{
-        Kind,
-        hosted::{Host, Hosted},
+        Kind, Params,
+        completions::{Client, Config, Dialect, RequestMeta},
         keys,
     },
-};
-
-/// The user's server, which dwim reads the calls of a reply for.
-pub static HOST: Host = SERVER;
-
-/// The user's server, where it reads the calls of a reply itself.
-pub static PARSING: Host = Host {
-    ask: ask_parsing,
-    ..SERVER
-};
-
-const SERVER: Host = Host {
-    kind: Kind::Endpoint,
-    name: "Endpoint",
-    url: "",
-    model: Model::name,
-    ask,
-    key: "",
-    refused: "/login takes a key the server takes",
-    continues: true,
-    settle: Some(settle),
 };
 
 const THOUGHT_IN_TEXT: &str = "reads the tool calls of a reply but sends its thought in the \
@@ -43,6 +22,91 @@ const THOUGHT_IN_TEXT: &str = "reads the tool calls of a reply but sends its tho
 
 const UNANSWERED: &str = "did not answer whether it reads the tool calls of a reply, so dwim reads them \
      from the text, which a server started with a --tool-call-parser leaves out";
+
+/// Dialect for a user-run chat completions server (such as llama.cpp or vLLM).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Endpoint {
+    /// Whether the server parses tool calls itself (`tool_choice: "auto"`),
+    /// rather than leaving `<tool_call>` blocks in the text for dwim to parse.
+    pub parses_tools: bool,
+    /// Whether to poll llama.cpp `/slots` before continuing a cut thought.
+    pub settle_slots: bool,
+}
+
+impl Endpoint {
+    /// Creates an endpoint dialect with slot settling enabled.
+    pub const fn new(parses_tools: bool) -> Self {
+        Self {
+            parses_tools,
+            settle_slots: true,
+        }
+    }
+}
+
+impl Dialect for Endpoint {
+    fn kind(&self) -> Kind {
+        Kind::Endpoint
+    }
+
+    fn prepare_request(&self, body: &mut Value, meta: RequestMeta<'_>) {
+        body["stream_options"] = json!({ "include_usage": true });
+        body["reasoning_format"] = json!("deepseek");
+        // When dwim parses calls from the text, vLLM refuses tools without a
+        // tool parser unless told not to parse them.
+        if body.get("tools").is_some() {
+            body["tool_choice"] = json!(if self.parses_tools { "auto" } else { "none" });
+        }
+        if meta.sampling.top_k > 0 {
+            body["top_k"] = json!(meta.sampling.top_k);
+        }
+        body["chat_template_kwargs"] = match meta.effort {
+            Some(effort) => json!({ "reasoning_effort": effort.name() }),
+            None => json!({ "enable_thinking": false }),
+        };
+        match meta.effort.filter(|&effort| effort != Effort::Xhigh) {
+            Some(effort) => body["reasoning_effort"] = json!(effort.name()),
+            None => {
+                if let Some(body) = body.as_object_mut() {
+                    body.remove("reasoning_effort");
+                }
+            }
+        }
+        for message in body["messages"].as_array_mut().into_iter().flatten() {
+            if let Some(thought) = message.get("reasoning").cloned() {
+                message["reasoning_content"] = thought;
+            }
+        }
+        match (meta.continuing, body.as_object_mut()) {
+            (true, _) => {
+                body["continue_final_message"] = json!(true);
+                body["add_generation_prompt"] = json!(false);
+            }
+            (false, Some(fields)) => {
+                fields.remove("continue_final_message");
+                fields.remove("add_generation_prompt");
+            }
+            (false, None) => {}
+        }
+    }
+
+    fn auth_refused_hint(&self) -> &'static str {
+        "/login takes a key the server takes"
+    }
+
+    fn inline_thinking(&self) -> bool {
+        true
+    }
+
+    fn supports_continuation(&self) -> bool {
+        true
+    }
+
+    fn before_continue(&self, agent: &Agent, url: &str, api_key: Option<&str>) {
+        if self.settle_slots {
+            settle(agent, url, api_key);
+        }
+    }
+}
 
 /// Where the user's server is, and the model's name there if it serves several.
 #[derive(Clone, Debug, PartialEq)]
@@ -71,8 +135,8 @@ pub struct Served {
     /// Which of dwim's models that is, if any.
     pub model: Option<Model>,
     pub context: Option<usize>,
-    /// How the server is asked.
-    pub host: &'static Host,
+    /// Whether the server parses tool calls itself.
+    pub parses_tools: bool,
     /// What the user is warned of.
     pub warning: Option<&'static str>,
 }
@@ -83,31 +147,26 @@ pub fn nowhere() -> String {
 
 /// Asks the server at `address` what it serves.
 pub fn served(address: &Address) -> Served {
-    let key = keys::stored(Kind::Endpoint).unwrap_or_default();
-    ask_server(address.base(), address.model.clone(), &key)
+    let key = keys::stored(Kind::Endpoint);
+    ask_server(address.base(), address.model.clone(), key.as_deref())
 }
 
-/// `model` at the server `served` describes, without asking it again.
-pub fn open(
-    served: &Served,
-    model: Model,
-    effort: Effort,
-    context: Option<usize>,
-    temperature: Option<f32>,
-) -> Hosted {
-    let context = match (context, served.context) {
+/// Opens a client at the server `served` describes, without probing it again.
+pub fn open(served: &Served, mut params: Params) -> Client {
+    params.context = match (params.context, served.context) {
         (Some(asked), Some(room)) => Some(asked.min(room)),
         (asked, room) => asked.or(room),
     };
-    let key = keys::stored(Kind::Endpoint).unwrap_or_default();
-    let name = served
+    let api_key = keys::stored(Kind::Endpoint);
+    let model_id = served
         .name
         .clone()
-        .unwrap_or_else(|| model.name().to_string());
+        .unwrap_or_else(|| params.model.name().to_string());
     let url = format!("{}/chat/completions", served.base);
-    Hosted::new(served.host, key, model, effort, context, temperature)
-        .at(url, name)
-        .tagged()
+    Client::new(
+        Endpoint::new(served.parses_tools),
+        Config::new(url, api_key, model_id, params),
+    )
 }
 
 /// `url` without the chat completions path, or with `/v1` added to a bare host.
@@ -122,14 +181,14 @@ fn base_of(url: &str) -> String {
     }
 }
 
-fn ask_server(base: String, named: Option<String>, key: &str) -> Served {
+fn ask_server(base: String, named: Option<String>, key: Option<&str>) -> Served {
     let agent: Agent = Agent::config_builder()
         .timeout_global(Some(ASKING))
         .build()
         .into();
     let get = |url: String| -> Option<Value> {
         let mut request = agent.get(url);
-        if !key.is_empty() {
+        if let Some(key) = key {
             request = request.header("Authorization", format!("Bearer {key}"));
         }
         let text = request.call().ok()?.into_body().read_to_string().ok()?;
@@ -144,7 +203,7 @@ fn ask_server(base: String, named: Option<String>, key: &str) -> Served {
             name,
             model,
             context: None,
-            host: &HOST,
+            parses_tools: false,
             warning: None,
         };
     };
@@ -163,11 +222,11 @@ fn ask_server(base: String, named: Option<String>, key: &str) -> Served {
     let answer = name
         .as_deref()
         .map(|name| reading_calls(&probing, &base, name, key));
-    let (host, warning) = match &answer {
-        Some(Ok(events)) if thought_apart(events) => (&PARSING, None),
-        Some(Ok(_)) => (&PARSING, Some(THOUGHT_IN_TEXT)),
-        Some(Err(ureq::Error::StatusCode(_))) | None => (&HOST, None),
-        Some(Err(_)) => (&HOST, Some(UNANSWERED)),
+    let (parses_tools, warning) = match &answer {
+        Some(Ok(events)) if thought_apart(events) => (true, None),
+        Some(Ok(_)) => (true, Some(THOUGHT_IN_TEXT)),
+        Some(Err(ureq::Error::StatusCode(_))) | None => (false, None),
+        Some(Err(_)) => (false, Some(UNANSWERED)),
     };
     Served {
         model: name.as_deref().and_then(recognize),
@@ -175,14 +234,19 @@ fn ask_server(base: String, named: Option<String>, key: &str) -> Served {
         answered: true,
         name,
         context,
-        host,
+        parses_tools,
         warning,
     }
 }
 
 /// The server's answer to a short request that leaves the calls to it, if
 /// it takes one.
-fn reading_calls(agent: &Agent, base: &str, name: &str, key: &str) -> Result<String, ureq::Error> {
+fn reading_calls(
+    agent: &Agent,
+    base: &str,
+    name: &str,
+    key: Option<&str>,
+) -> Result<String, ureq::Error> {
     let mut body = json!({
         "model": name,
         "messages": [{ "role": "user", "content": "Hi." }],
@@ -198,9 +262,17 @@ fn reading_calls(agent: &Agent, base: &str, name: &str, key: &str) -> Result<Str
         "max_tokens": PROBE_TOKENS,
     });
     let model = recognize(name).unwrap_or_default();
-    (PARSING.ask)(&mut body, &model.sampling(), Some(Effort::Low));
+    let sampling = model.sampling();
+    Endpoint::new(true).prepare_request(
+        &mut body,
+        RequestMeta {
+            sampling: &sampling,
+            effort: Some(Effort::Low),
+            continuing: false,
+        },
+    );
     let mut request = agent.post(format!("{base}/chat/completions"));
-    if !key.is_empty() {
+    if let Some(key) = key {
         request = request.header("Authorization", format!("Bearer {key}"));
     }
     request
@@ -260,59 +332,6 @@ fn letters(text: &str) -> String {
         .collect()
 }
 
-/// Asks as [`ask`] does, and leaves the calls to the server.
-fn ask_parsing(body: &mut Value, sampling: &Sampling, effort: Option<Effort>) {
-    ask(body, sampling, effort);
-    if body.get("tools").is_some() {
-        body["tool_choice"] = json!("auto");
-    }
-}
-
-fn ask(body: &mut Value, sampling: &Sampling, effort: Option<Effort>) {
-    body["stream_options"] = json!({ "include_usage": true });
-    body["reasoning_format"] = json!("deepseek");
-    // Calls are parsed from the text; vLLM refuses tools without a tool
-    // parser unless told not to parse them.
-    if body.get("tools").is_some() {
-        body["tool_choice"] = json!("none");
-    }
-    if sampling.top_k > 0 {
-        body["top_k"] = json!(sampling.top_k);
-    }
-    body["chat_template_kwargs"] = match effort {
-        Some(effort) => json!({ "reasoning_effort": effort.name() }),
-        None => json!({ "enable_thinking": false }),
-    };
-    match effort.filter(|&effort| effort != Effort::Xhigh) {
-        Some(effort) => body["reasoning_effort"] = json!(effort.name()),
-        None => {
-            if let Some(body) = body.as_object_mut() {
-                body.remove("reasoning_effort");
-            }
-        }
-    }
-    for message in body["messages"].as_array_mut().into_iter().flatten() {
-        if let Some(thought) = message.get("reasoning").cloned() {
-            message["reasoning_content"] = thought;
-        }
-    }
-    let continuing = body["messages"]
-        .as_array()
-        .and_then(|messages| messages.last())
-        .is_some_and(|last| last["role"] == "assistant");
-    match (continuing, body.as_object_mut()) {
-        (true, _) => {
-            body["continue_final_message"] = json!(true);
-            body["add_generation_prompt"] = json!(false);
-        }
-        (false, Some(fields)) => {
-            fields.remove("continue_final_message");
-            fields.remove("add_generation_prompt");
-        }
-        (false, None) => {}
-    }
-}
-
 /// Most time [`settle`] waits in all, its requests to the server too.
 const SETTLING: Duration = Duration::from_secs(3);
 
@@ -332,7 +351,7 @@ const LOOKS_APART: Duration = Duration::from_millis(400);
 /// all at most. It does not wait where no slot is at work, or where
 /// several are, since it cannot tell which of them is this session's;
 /// nor at a server with no `/slots`, which is not llama.cpp's.
-fn settle(agent: &Agent, url: &str, key: &str) {
+fn settle(agent: &Agent, url: &str, key: Option<&str>) {
     let deadline = Instant::now() + SETTLING;
     let base = base_of(url);
     let root = base.strip_suffix("/v1").unwrap_or(&base);
@@ -343,7 +362,7 @@ fn settle(agent: &Agent, url: &str, key: &str) {
             return None;
         }
         let mut request = agent.get(&slots);
-        if !key.is_empty() {
+        if let Some(key) = key {
             request = request.header("Authorization", format!("Bearer {key}"));
         }
         let response = request
@@ -389,7 +408,7 @@ mod tests {
         io::{BufRead, BufReader, Read, Write},
         net::TcpListener,
         ops::ControlFlow,
-        ptr, thread,
+        thread,
     };
 
     use super::*;
@@ -452,7 +471,7 @@ mod tests {
         let (url, serving) = slots_server(busy, 100);
         let agent = Agent::new_with_defaults();
         let start = Instant::now();
-        settle(&agent, &url, "secret");
+        settle(&agent, &url, Some("secret"));
         let waited = start.elapsed();
         assert!(
             waited >= SETTLING - Duration::from_millis(500),
@@ -472,7 +491,7 @@ mod tests {
         ]);
         let (url, serving) = slots_server(busy, 1);
         let start = Instant::now();
-        settle(&Agent::new_with_defaults(), &url, "");
+        settle(&Agent::new_with_defaults(), &url, None);
         assert!(start.elapsed() < Duration::from_secs(1));
         assert_eq!(serving.join().unwrap(), vec![String::new()]);
     }
@@ -495,17 +514,39 @@ mod tests {
     #[test]
     fn a_reply_asked_again_without_reasoning_drops_the_effort_asked_before() {
         let sampling = Model::Qwen35b.sampling();
+        let dialect = Endpoint::new(false);
         let mut body = json!({});
-        ask(&mut body, &sampling, Some(Effort::Medium));
+        dialect.prepare_request(
+            &mut body,
+            RequestMeta {
+                sampling: &sampling,
+                effort: Some(Effort::Medium),
+                continuing: false,
+            },
+        );
         assert_eq!(body["reasoning_effort"], "medium");
-        ask(&mut body, &sampling, None);
+        dialect.prepare_request(
+            &mut body,
+            RequestMeta {
+                sampling: &sampling,
+                effort: None,
+                continuing: false,
+            },
+        );
         assert_eq!(body.get("reasoning_effort"), None);
         assert_eq!(
             body["chat_template_kwargs"],
             json!({ "enable_thinking": false })
         );
         // vLLM refuses a `reasoning_effort` the API does not name.
-        ask(&mut body, &sampling, Some(Effort::Xhigh));
+        dialect.prepare_request(
+            &mut body,
+            RequestMeta {
+                sampling: &sampling,
+                effort: Some(Effort::Xhigh),
+                continuing: false,
+            },
+        );
         assert_eq!(body.get("reasoning_effort"), None);
     }
 
@@ -546,7 +587,15 @@ mod tests {
             { "role": "user", "content": "Fix it." },
             { "role": "assistant", "content": "", "reasoning": "First, the test." },
         ] });
-        ask(&mut body, &Model::Qwen35b.sampling(), Some(Effort::Low));
+        let sampling = Model::Qwen35b.sampling();
+        Endpoint::new(false).prepare_request(
+            &mut body,
+            RequestMeta {
+                sampling: &sampling,
+                effort: Some(Effort::Low),
+                continuing: false,
+            },
+        );
         assert_eq!(body["messages"][1]["reasoning_content"], "First, the test.");
         assert_eq!(body["messages"][0].get("reasoning_content"), None);
     }
@@ -556,18 +605,18 @@ mod tests {
      {
         let apart = json!({ "reasoning_content": "The" });
         let in_text = json!({ "content": "The" });
-        for (server, host, warning) in [
-            (Server::Parsing(apart.clone()), &PARSING, None),
-            (Server::Parsing(in_text), &PARSING, Some(THOUGHT_IN_TEXT)),
-            (Server::NotParsing(apart.clone()), &HOST, None),
-            (Server::Slow(apart), &PARSING, None),
+        for (server, parses_tools, warning) in [
+            (Server::Parsing(apart.clone()), true, None),
+            (Server::Parsing(in_text), true, Some(THOUGHT_IN_TEXT)),
+            (Server::NotParsing(apart.clone()), false, None),
+            (Server::Slow(apart), true, None),
         ] {
             let served = served(&Address {
                 url: server.clone().start(),
                 model: None,
             });
             assert!(served.answered, "{served:?}");
-            assert!(ptr::eq(served.host, host), "{server:?}: {served:?}");
+            assert_eq!(served.parses_tools, parses_tools, "{server:?}: {served:?}");
             assert_eq!(served.warning, warning, "{server:?}");
         }
     }
@@ -660,7 +709,7 @@ mod tests {
     const TEST_SERVER: &str = "DWIM_TEST_ENDPOINT";
 
     /// The model at the server in `DWIM_TEST_ENDPOINT`, run as `DWIM_TEST_MODEL` or Qwen4-35B-A3B.
-    fn real_endpoint() -> Option<(Hosted, Model)> {
+    fn real_endpoint() -> Option<(Client, Model)> {
         let Some(url) = env::var(TEST_SERVER).ok().filter(|url| !url.is_empty()) else {
             eprintln!("skipped: {TEST_SERVER} is not set");
             return None;
@@ -669,7 +718,16 @@ mod tests {
         let model =
             env::var("DWIM_TEST_MODEL").map_or(Model::Qwen35b, |name| name.parse().unwrap());
         let served = served(&address);
-        Some((open(&served, model, Effort::Low, None, None), model))
+        let client = open(
+            &served,
+            Params {
+                model,
+                effort: Effort::Low,
+                context: None,
+                temperature: None,
+            },
+        );
+        Some((client, model))
     }
 
     fn chat(model: Model, message: &str) -> Chat {
@@ -738,7 +796,6 @@ mod tests {
             "{call:?}"
         );
 
-        // Supply a result the model cannot infer from the request.
         let mut text = String::new();
         let reply = session
             .respond(&["137 Cargo.toml".to_string()], |chunk| {

@@ -1,27 +1,30 @@
 //! Where a session's model runs: what the harness reaches one through.
 //!
-//! A provider is asked the way chat APIs are: with the whole conversation
+//! A [`Provider`] is asked the way chat APIs are: with the whole conversation
 //! each time, which it answers with a reply, keeping nothing the next
 //! request depends on. What it has read of a conversation before is its
 //! own to reuse. A [`Conversation`] is the session the harness holds on
 //! one.
 //!
-//! There are two kinds: the dwim server on this machine, and a host of the
-//! model, which is OpenRouter, Vercel's AI Gateway, Cerebras, or a server
-//! of the user's own that answers the chat completions API.
+//! There are two transports: [`dwim::Remote`] for the local dwim server over
+//! its Unix socket, and [`completions::Client`] for HTTP chat completions
+//! providers — OpenRouter, Vercel's AI Gateway, Cerebras, or a server of the
+//! user's own — each customized by a [`completions::Dialect`].
 
 pub mod cerebras;
+pub mod completions;
 mod conversation;
 pub mod dwim;
 pub mod endpoint;
-pub mod hosted;
 pub mod keys;
 pub mod openrouter;
 pub mod vercel;
 
 use std::{fmt, ops::ControlFlow, str::FromStr};
 
-use crate::model::{Answer, Chat, Chunk, Generation, Model, Reply, Result, Sampling, State, Turn};
+use crate::model::{
+    Answer, Chat, Chunk, Effort, Generation, Model, Reply, Result, Sampling, State, Turn,
+};
 
 pub use conversation::Conversation;
 
@@ -89,6 +92,33 @@ pub struct Completion {
     pub state: State,
 }
 
+/// Generation settings shared when opening a chat completions provider.
+#[derive(Clone, Copy, Debug)]
+pub struct Params {
+    pub model: Model,
+    pub effort: Effort,
+    pub context: Option<usize>,
+    pub temperature: Option<f32>,
+}
+
+/// Opens an HTTP chat completions client for `kind`.
+pub fn open_completions(
+    kind: Kind,
+    params: Params,
+    served: Option<&endpoint::Served>,
+) -> Result<completions::Client> {
+    match kind {
+        Kind::OpenRouter => openrouter::open(params),
+        Kind::Vercel => vercel::open(params),
+        Kind::Cerebras => cerebras::open(params),
+        Kind::Endpoint => {
+            let served = served.ok_or_else(endpoint::nowhere)?;
+            Ok(endpoint::open(served, params))
+        }
+        Kind::Local => Err("local provider uses the dwim server, not chat completions".into()),
+    }
+}
+
 /// How the user authenticates with a provider.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Auth {
@@ -151,9 +181,9 @@ impl Kind {
     pub fn model_id(self, model: Model) -> &'static str {
         match self {
             Kind::Local | Kind::Endpoint => model.name(),
-            Kind::OpenRouter => openrouter::model(model),
-            Kind::Vercel => vercel::model(model),
-            Kind::Cerebras => cerebras::model(model),
+            Kind::OpenRouter => openrouter::model_id(model),
+            Kind::Vercel => vercel::model_id(model),
+            Kind::Cerebras => cerebras::model_id(model),
         }
     }
 
@@ -170,14 +200,14 @@ impl Kind {
         match self {
             Kind::Local => Auth::None,
             Kind::OpenRouter => Auth::OAuth {
-                env_var: openrouter::KEY,
+                env_var: openrouter::ENV_KEY,
             },
             Kind::Vercel => Auth::ApiKey {
-                env_var: vercel::KEY,
+                env_var: vercel::ENV_KEY,
                 hint: "Paste a key made in the Vercel dashboard, under AI Gateway",
             },
             Kind::Cerebras => Auth::ApiKey {
-                env_var: cerebras::KEY,
+                env_var: cerebras::ENV_KEY,
                 hint: "Paste a key made in the Cerebras cloud console",
             },
             Kind::Endpoint => Auth::Endpoint,

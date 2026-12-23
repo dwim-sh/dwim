@@ -1,6 +1,6 @@
-//! A model at a host, asked over its chat completions API: OpenRouter,
-//! Vercel's AI Gateway, Cerebras, or the user's own server. What is asked
-//! of each in its own way is its [`Host`]'s.
+//! HTTP chat completions API client shared by OpenRouter, Vercel's AI
+//! Gateway, Cerebras, and user-run endpoints (such as llama.cpp and vLLM).
+//! Provider-specific request formatting and behavior live behind [`Dialect`].
 //!
 //! The conversation goes as messages, and the provider writes the prompt
 //! the model reads from them. The harness declares the tools in the
@@ -18,23 +18,24 @@
 //! in place of acting on it.
 //!
 //! What only a server of dwim's own can do is done without. A closing
-//! cannot be written into a thought, and a host is asked how much the
+//! cannot be written into a thought, and a provider is asked how much the
 //! model reasons as an effort, not as a number of tokens, so a thought
 //! that runs to its limit is ended here: the reply is dropped where it
-//! is, and asked for again without a thought, with the thought so far
-//! and the closing put to the model as a reminder to act on. A thought
+//! is, and either continued from the partial thought where the dialect
+//! supports it, or asked for again without a thought, with the thought so
+//! far and the closing put to the model as a reminder to act on. A thought
 //! it has all the same is held to the limit as the first was, a few
-//! times over. A host that refuses to have the model not think, as
-//! OpenRouter does for Inkling 2 Small, is asked for
-//! the least thought instead. A plain answer is asked to write its
-//! headings itself, and tokens are counted by what the provider said
-//! the last request took, with an estimate of what was added since.
+//! times over. A provider that refuses to disable reasoning, as OpenRouter
+//! does for Inkling 2 Small, is asked for the least effort instead. A
+//! plain answer is asked to write its headings itself, and tokens are
+//! counted by what the provider said the last request took, with an
+//! estimate of what was added since.
 
 mod messages;
 mod stream;
 
 use std::{
-    io::BufReader,
+    io::{BufReader, Read},
     ops::ControlFlow,
     thread,
     time::{Duration, Instant},
@@ -47,51 +48,17 @@ use crate::{
     model::{
         Answer, Chat, Chunk, Effort, Generation, Model, Reply, Result, Sampling, State, Stats, Turn,
     },
-    providers::{Completion, Kind, Provider},
+    providers::{Completion, Kind, Params, Provider},
 };
 
 use messages::{FRAMING, encode, ended_thought, estimate, tokens_of};
 use stream::{Failure, Outcome, Thinking, Usage};
 
-/// Who a model is hosted by: where it is asked, and what is asked there
-/// in the host's own way.
-#[derive(Debug)]
-pub struct Host {
-    /// Which provider of a session's model this is.
-    pub kind: Kind,
-    /// The host as it is named to the user.
-    pub name: &'static str,
-    /// Where a chat is completed, if the host has a fixed address.
-    pub url: &'static str,
-    /// A model as the host names it.
-    pub model: fn(Model) -> &'static str,
-    /// Adds to a request for a reply what the host is asked in its own
-    /// way: to say what the reply used, how the tokens are sampled beyond
-    /// what every host takes, and the `effort` the model reasons at, or
-    /// not to reason when there is none. The host writes the effort's
-    /// line into the system prompt as the model's chat template does, and
-    /// the line for `xhigh` when it is not asked, so it is always asked.
-    pub ask: fn(body: &mut Value, sampling: &Sampling, effort: Option<Effort>),
-    /// The environment variable the key to the host is read from, ahead
-    /// of the key kept from signing in.
-    pub key: &'static str,
-    /// What to do about a key the host refuses.
-    pub refused: &'static str,
-    /// Whether the host goes on with a reply from what it is given of
-    /// it, so that a thought cut at its budget is continued with its
-    /// closing, and the prompt it has cached is kept, rather than asked
-    /// for again whole.
-    pub continues: bool,
-    /// What to wait for, at the host at `url` asked with `key`, before a
-    /// thought cut at its budget is continued, if anything.
-    pub settle: Option<fn(agent: &Agent, url: &str, key: &str)>,
-}
-
-/// Tokens of conversation a session has room for unless told: half of
-/// what the models were trained with. Every request sends the whole
-/// conversation, and is charged for it, so a conversation compacted
+/// Default context window for chat completions sessions when none is
+/// specified: half of what the models were trained with. Every request
+/// sends the whole conversation, and is charged for it, so compacting
 /// sooner costs less.
-pub const CONTEXT: usize = 131_072;
+pub const DEFAULT_CONTEXT: usize = 131_072;
 
 /// Most tokens a reply may run to, which every provider of the models
 /// allows.
@@ -118,25 +85,103 @@ const THOUGHT_BYTES: usize = 4;
 /// "Provider returned error" or "The operation was aborted" in a stream.
 const RETRIES: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(4)];
 
-/// A model at a host.
-pub struct Hosted {
-    host: &'static Host,
+/// Per-request metadata passed to [`Dialect::prepare_request`].
+#[derive(Clone, Copy, Debug)]
+pub struct RequestMeta<'a> {
+    pub sampling: &'a Sampling,
+    /// Requested reasoning effort, or `None` to disable reasoning.
+    pub effort: Option<Effort>,
+    /// Whether the request continues a truncated assistant thought.
+    pub continuing: bool,
+}
+
+/// Provider-specific behavior on top of the standard chat completions API.
+pub trait Dialect: Send + Sync {
+    /// Which provider this dialect belongs to.
+    fn kind(&self) -> Kind;
+
+    /// Adds provider-specific fields to a chat completions request body:
+    /// usage reporting, sampling options beyond `temperature` and `top_p`,
+    /// reasoning effort (or disabling reasoning when `meta.effort` is `None`),
+    /// and continuation fields when `meta.continuing` is set.
+    fn prepare_request(&self, body: &mut Value, meta: RequestMeta<'_>);
+
+    /// Guidance appended when the server rejects authentication (HTTP 401).
+    fn auth_refused_hint(&self) -> &'static str;
+
+    /// Whether the server may send reasoning inline inside `content` using
+    /// `<think>` tags rather than in a separate reasoning field.
+    fn inline_thinking(&self) -> bool {
+        false
+    }
+
+    /// Whether the server supports continuing a truncated thought by
+    /// appending a partial assistant message, preserving the cached prompt.
+    fn supports_continuation(&self) -> bool {
+        false
+    }
+
+    /// Waits for anything the server needs before a cut thought is
+    /// continued, if anything.
+    fn before_continue(&self, _agent: &Agent, _url: &str, _api_key: Option<&str>) {}
+}
+
+/// Connection and generation settings for a chat completions [`Client`].
+pub struct Config {
+    /// Chat completions endpoint URL.
+    pub url: String,
+    /// Bearer API key, if the server requires one.
+    pub api_key: Option<String>,
+    /// Model family and capabilities known to dwim.
+    pub model: Model,
+    /// Model identifier sent in request bodies.
+    pub model_id: String,
+    /// Reasoning effort requested for replies.
+    pub effort: Effort,
+    /// Context window capacity in tokens, or [`DEFAULT_CONTEXT`].
+    pub context: Option<usize>,
+    /// Sampling temperature override, or the model's default.
+    pub temperature: Option<f32>,
+}
+
+impl Config {
+    /// Builds a configuration from endpoint connection details and shared
+    /// generation parameters.
+    pub fn new(
+        url: impl Into<String>,
+        api_key: Option<String>,
+        model_id: impl Into<String>,
+        params: Params,
+    ) -> Self {
+        Self {
+            url: url.into(),
+            api_key,
+            model: params.model,
+            model_id: model_id.into(),
+            effort: params.effort,
+            context: params.context,
+            temperature: params.temperature,
+        }
+    }
+}
+
+/// A model reached over an HTTP chat completions API.
+pub struct Client {
+    dialect: Box<dyn Dialect>,
     agent: Agent,
     url: String,
-    /// Empty for a server that takes no key.
-    key: String,
+    api_key: Option<String>,
     model: Model,
-    /// The model as its host names it.
-    name: String,
-    /// Whether a thought may come in the text, until the host sends one
-    /// apart from it.
-    tagged: bool,
+    model_id: String,
+    /// Whether a thought may come inline in `content`, until the server
+    /// sends one apart from it.
+    inline_thinking: bool,
     /// How much the model reasons before it replies.
     effort: Effort,
-    /// Whether the host has refused to have the model not reason.
-    reasons: bool,
+    /// Whether the provider has refused to disable reasoning.
+    requires_reasoning: bool,
     /// Whether a thought cut at its budget is continued from where it
-    /// was: where the host continues, until it refuses a continuation.
+    /// stopped: where the dialect supports it, until the server refuses.
     continues: bool,
     capacity: usize,
     sampling: Sampling,
@@ -145,66 +190,41 @@ pub struct Hosted {
     counted: Option<(Chat, usize)>,
 }
 
-impl Hosted {
-    /// `model` at `host`, asked with `key`, reasoning at
-    /// `effort`, or at the one the model has for it, with room for `context` tokens of conversation, or
-    /// [`CONTEXT`], sampled at `temperature`, or as the model's makers
-    /// recommend.
-    pub fn new(
-        host: &'static Host,
-        key: String,
-        model: Model,
-        effort: Effort,
-        context: Option<usize>,
-        temperature: Option<f32>,
-    ) -> Self {
+impl Client {
+    /// Opens a chat completions client speaking `dialect` with `config`.
+    pub fn new(dialect: impl Dialect + 'static, config: Config) -> Self {
         let agent = Agent::config_builder()
             .http_status_as_error(false)
             .timeout_connect(Some(Duration::from_secs(30)))
             .build()
             .new_agent();
+        let inline_thinking = dialect.inline_thinking();
+        let continues = dialect.supports_continuation();
+        let sampling = config.model.sampling();
         Self {
-            host,
+            dialect: Box::new(dialect),
             agent,
-            url: host.url.to_string(),
-            key,
-            model,
-            name: (host.model)(model).to_string(),
-            tagged: false,
-            effort: model.effort(effort),
-            reasons: false,
-            continues: host.continues,
-            capacity: context.unwrap_or(CONTEXT),
+            url: config.url,
+            api_key: config.api_key,
+            model: config.model,
+            model_id: config.model_id,
+            inline_thinking,
+            effort: config.model.effort(config.effort),
+            requires_reasoning: false,
+            continues,
+            capacity: config.context.unwrap_or(DEFAULT_CONTEXT),
             sampling: Sampling {
-                temperature: temperature.unwrap_or(model.sampling().temperature),
-                ..model.sampling()
+                temperature: config.temperature.unwrap_or(sampling.temperature),
+                ..sampling
             },
             stats: Stats::default(),
             counted: None,
         }
     }
 
-    /// Who hosts the model.
-    pub fn host(&self) -> &'static Host {
-        self.host
-    }
-
-    /// The model asked at `url`, named `name` there.
-    pub fn at(self, url: String, name: String) -> Self {
-        Self { url, name, ..self }
-    }
-
-    /// The model at a server that may send a thought in the text.
-    pub fn tagged(self) -> Self {
-        Self {
-            tagged: true,
-            ..self
-        }
-    }
-
-    /// The model as its host names it.
-    pub fn model(&self) -> &str {
-        &self.name
+    /// The model identifier sent in requests.
+    pub fn model_id(&self) -> &str {
+        &self.model_id
     }
 
     /// Tokens in `chat`: what the provider counted of it, and an estimate
@@ -229,13 +249,13 @@ impl Hosted {
     /// `on_chunk`, and counts what it took. A thought that runs to the
     /// tokens of `ending`, if it has an ending, is ended with the closing
     /// there, as the model's own, and the reply is asked for again, of
-    /// as many fewer tokens as the thought so far takes. Where the host
+    /// as many fewer tokens as the thought so far takes. Where the dialect
     /// continues a reply, it is asked to go on from the thought and the
     /// closing, as the reply's own, so that it keeps the prompt it has
-    /// cached; a host that refuses that is asked the other way from then
+    /// cached; a server that refuses that is asked the other way from then
     /// on. Otherwise the thought and the closing follow the message, and
     /// the reply is asked for without a thought, or with the least of one
-    /// where the host refuses that. A thought of that reply, if it has
+    /// where the provider refuses that. A thought of that reply, if it has
     /// one, is ended the same way, [`ENDINGS`] times in all.
     fn complete(
         &mut self,
@@ -247,7 +267,7 @@ impl Hosted {
     ) -> Result<Outcome> {
         let (messages, tools) = messages;
         let mut body = json!({
-            "model": self.model(),
+            "model": self.model_id(),
             "messages": messages,
             "stream": true,
             "max_tokens": limit.clamp(1, MAX_REPLY),
@@ -257,7 +277,14 @@ impl Hosted {
         if !tools.is_empty() {
             body["tools"] = Value::Array(tools);
         }
-        (self.host.ask)(&mut body, &self.sampling, Some(effort));
+        self.dialect.prepare_request(
+            &mut body,
+            RequestMeta {
+                sampling: &self.sampling,
+                effort: Some(effort),
+                continuing: false,
+            },
+        );
         let most = ending.map(|(tokens, _)| tokens * THOUGHT_BYTES);
         let asked = messages
             .last()
@@ -319,9 +346,8 @@ impl Hosted {
                 self.follow_message(&mut body, &asked, &thought);
                 continue;
             }
-            if let Some(settle) = self.host.settle {
-                settle(&self.agent, &self.url, &self.key);
-            }
+            self.dialect
+                .before_continue(&self.agent, &self.url, self.api_key.as_deref());
             let start = self.model.thought_to_continue(&thought);
             if let Some(messages) = body["messages"].as_array_mut() {
                 if endings > 1 {
@@ -329,13 +355,20 @@ impl Hosted {
                 }
                 messages.push(json!({ "role": "assistant", "content": "", "reasoning": start }));
             }
-            (self.host.ask)(&mut body, &self.sampling, Some(effort));
+            self.dialect.prepare_request(
+                &mut body,
+                RequestMeta {
+                    sampling: &self.sampling,
+                    effort: Some(effort),
+                    continuing: true,
+                },
+            );
         }
     }
 
     /// Whether a thought cut at its budget is continued from where it was:
-    /// where the host continues a reply, has not refused to, and the
-    /// model's thought opens in the prompt.
+    /// where the dialect supports continuation, the server has not refused
+    /// it, and the model's thought opens in the prompt.
     fn continuing(&self) -> bool {
         self.continues && self.model.opens_thought()
     }
@@ -353,39 +386,53 @@ impl Hosted {
     }
 
     /// Asks for the reply `body` asks for, without a thought: the thought
-    /// it had was ended. A host that refuses to have the model not
-    /// reason is asked for the least reasoning instead, then and from
-    /// then on: OpenRouter answers "Reasoning is mandatory for this
-    /// endpoint and cannot be disabled" for Inkling 2 Small, whoever runs
-    /// it. A thought the reply has all the same is
-    /// held to `most` bytes, as [`Hosted::ask_within`] holds it.
+    /// it had was ended. A provider that refuses to disable reasoning is
+    /// asked for the least reasoning instead, then and from then on:
+    /// OpenRouter answers "Reasoning is mandatory for this endpoint and
+    /// cannot be disabled" for Inkling 2 Small, whoever runs it. A thought
+    /// the reply has all the same is held to `most` bytes, as
+    /// [`Client::ask_within`] holds it.
     fn ask_unthinking(
         &mut self,
         body: &mut Value,
         most: Option<usize>,
         on_chunk: &mut impl FnMut(Chunk) -> ControlFlow<()>,
     ) -> std::result::Result<(Outcome, bool), Failure> {
-        if !self.reasons {
-            (self.host.ask)(body, &self.sampling, None);
+        if !self.requires_reasoning {
+            self.dialect.prepare_request(
+                body,
+                RequestMeta {
+                    sampling: &self.sampling,
+                    effort: None,
+                    continuing: false,
+                },
+            );
             match self.ask_within(body, self.thinking(false), most, on_chunk) {
-                Err(failure) if failure.refused => self.reasons = true,
+                Err(failure) if failure.refused => self.requires_reasoning = true,
                 asked => return asked,
             }
         }
-        (self.host.ask)(body, &self.sampling, Some(Effort::Low));
+        self.dialect.prepare_request(
+            body,
+            RequestMeta {
+                sampling: &self.sampling,
+                effort: Some(Effort::Low),
+                continuing: false,
+            },
+        );
         self.ask_within(body, self.thinking(true), most, on_chunk)
     }
 
     /// Where the thought of a reply comes, `asked` for one or not.
     fn thinking(&self, asked: bool) -> Thinking {
-        match (self.tagged, asked && self.model.opens_thought()) {
+        match (self.inline_thinking, asked && self.model.opens_thought()) {
             (false, _) => Thinking::Apart,
             (true, true) => Thinking::Opened,
             (true, false) => Thinking::Tagged,
         }
     }
 
-    /// Asks for a reply as [`Hosted::ask`] does, and drops it where its
+    /// Asks for a reply as [`Client::ask`] does, and drops it where its
     /// thought runs to `most` bytes, if they are limited: what there was
     /// of the reply, and whether it was dropped there. A reply whose
     /// stream fails in a way that may pass is asked for again, after a
@@ -448,8 +495,9 @@ impl Hosted {
         // the time it fails.
         let response = self.post(&body.to_string())?;
         let waited = started.elapsed().as_secs_f64();
-        let outcome = stream::read(BufReader::new(response), self.host.name, thinking, on_chunk)?;
-        self.tagged &= !outcome.apart;
+        let name = self.dialect.kind().name();
+        let outcome = stream::read(BufReader::new(response), name, thinking, on_chunk)?;
+        self.inline_thinking &= !outcome.apart;
         if let Some(usage) = outcome.usage {
             let generating = started.elapsed().as_secs_f64() - waited;
             let share = usage.reasoning as f64 / usage.completion.max(1) as f64;
@@ -468,15 +516,15 @@ impl Hosted {
 
     /// Posts a request, again after a wait if it is refused for now or
     /// does not get through, and returns the body of the answer, which is
-    /// the reply as it streams. A request the host will not take as it
+    /// the reply as it streams. A request the provider will not take as it
     /// is, whenever it is made, is one it refused for what it asks.
-    fn post(&self, body: &str) -> std::result::Result<impl std::io::Read + use<>, Failure> {
-        let name = self.host.name;
+    fn post(&self, body: &str) -> std::result::Result<impl Read + use<>, Failure> {
+        let name = self.dialect.kind().name();
         let mut retries = RETRIES.iter();
         loop {
             let mut request = self.agent.post(&self.url);
-            if !self.key.is_empty() {
-                request = request.header("Authorization", &format!("Bearer {}", self.key));
+            if let Some(key) = self.api_key.as_deref().filter(|key| !key.is_empty()) {
+                request = request.header("Authorization", &format!("Bearer {key}"));
             }
             let sent = request
                 .header("Content-Type", "application/json")
@@ -499,7 +547,7 @@ impl Hosted {
                         return Err(Failure {
                             message: format!(
                                 "{message} · the key to {name} was refused: {}",
-                                self.host.refused
+                                self.dialect.auth_refused_hint()
                             ),
                             again: false,
                             refused: false,
@@ -551,13 +599,13 @@ impl Hosted {
     }
 }
 
-impl Provider for Hosted {
+impl Provider for Client {
     fn kind(&self) -> Kind {
-        self.host.kind
+        self.dialect.kind()
     }
 
     fn target(&self) -> String {
-        format!("{} · {}", self.host.name, self.name)
+        format!("{} · {}", self.dialect.kind().name(), self.model_id)
     }
 
     fn capacity(&self) -> usize {
@@ -702,7 +750,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        providers::{endpoint, openrouter},
+        providers::{Conversation, endpoint::Endpoint, openrouter::OpenRouter},
         tools::ToolCall,
     };
 
@@ -720,7 +768,7 @@ mod tests {
         body
     }
 
-    /// The answer of a host that refuses a request for what it asks.
+    /// The answer of a provider that refuses a request for what it asks.
     fn refusal(message: &str) -> String {
         let body = json!({ "error": { "message": message, "code": 400 } }).to_string();
         format!(
@@ -729,23 +777,46 @@ mod tests {
         )
     }
 
-    /// A model at a provider on this machine that answers the requests it
-    /// gets with `replies` in turn, and the thread that hands back what
-    /// it was asked.
-    fn provider(replies: Vec<String>) -> (Hosted, thread::JoinHandle<Vec<Value>>) {
-        provider_at(Model::Qwen4Max, replies)
+    /// A client pointed at a local test server answering with `replies` in turn.
+    fn client(replies: Vec<String>) -> (Client, thread::JoinHandle<Vec<Value>>) {
+        client_at(Model::Qwen4Max, replies)
     }
 
-    fn provider_at(model: Model, replies: Vec<String>) -> (Hosted, thread::JoinHandle<Vec<Value>>) {
-        hosted_at(&openrouter::HOST, model, replies)
+    fn client_at(model: Model, replies: Vec<String>) -> (Client, thread::JoinHandle<Vec<Value>>) {
+        client_with(OpenRouter, model, replies)
     }
 
-    /// The user's own server, as it is asked, but not waited on: the
-    /// server of these tests answers requests for replies alone.
-    static ENDPOINT: Host = Host {
-        settle: None,
-        ..endpoint::HOST
-    };
+    fn client_with(
+        dialect: impl Dialect + 'static,
+        model: Model,
+        replies: Vec<String>,
+    ) -> (Client, thread::JoinHandle<Vec<Value>>) {
+        let (url, serving) = server(replies);
+        let model_id = dialect.kind().model_id(model);
+        let client = Client::new(
+            dialect,
+            Config::new(
+                url,
+                Some("key".to_string()),
+                model_id,
+                Params {
+                    model,
+                    effort: Effort::Xhigh,
+                    context: None,
+                    temperature: None,
+                },
+            ),
+        );
+        (client, serving)
+    }
+
+    /// Endpoint dialect without `/slots` settling for local mock servers.
+    fn endpoint_dialect(parses_tools: bool) -> Endpoint {
+        Endpoint {
+            parses_tools,
+            settle_slots: false,
+        }
+    }
 
     /// A thought that runs past a limit of two tokens, and an answer that
     /// never comes of it.
@@ -759,7 +830,7 @@ mod tests {
 
     /// Asks `provider` for a reply to "Fix it." with a thought of two
     /// tokens at most.
-    fn reply_thinking_briefly(provider: &mut Hosted) -> Completion {
+    fn reply_thinking_briefly(provider: &mut Client) -> Completion {
         let chat = Chat {
             system: "Be brief.".to_string(),
             turns: vec![Turn::User("Fix it.".to_string())],
@@ -772,17 +843,6 @@ mod tests {
         provider
             .reply(&chat, &generation, &mut |_| ControlFlow::Continue(()))
             .unwrap()
-    }
-
-    fn hosted_at(
-        host: &'static Host,
-        model: Model,
-        replies: Vec<String>,
-    ) -> (Hosted, thread::JoinHandle<Vec<Value>>) {
-        let (url, serving) = server(replies);
-        let mut provider = Hosted::new(host, "key".to_string(), model, Effort::Xhigh, None, None);
-        provider.url = url;
-        (provider, serving)
     }
 
     fn server(replies: Vec<String>) -> (String, thread::JoinHandle<Vec<Value>>) {
@@ -827,7 +887,7 @@ mod tests {
 
     #[test]
     fn a_reply_is_asked_at_the_effort_of_the_session_and_a_plain_answer_at_low() {
-        let (mut provider, serving) = provider(vec![
+        let (mut provider, serving) = client(vec![
             events(&[json!({ "content": "Done." })]),
             events(&[json!({ "content": "A note." })]),
         ]);
@@ -856,17 +916,22 @@ mod tests {
 
     #[test]
     fn a_model_is_asked_at_an_effort_its_template_has() {
-        // Qwen4's template has no medium, and a host lists none for it.
+        // Qwen4's template has no medium, and a provider lists none for it.
         let (url, serving) = server(vec![events(&[json!({ "content": "Done." })])]);
-        let mut provider = Hosted::new(
-            &openrouter::HOST,
-            "key".to_string(),
-            Model::Qwen35b,
-            Effort::Medium,
-            None,
-            None,
+        let mut provider = Client::new(
+            OpenRouter,
+            Config::new(
+                url,
+                Some("key".to_string()),
+                Kind::OpenRouter.model_id(Model::Qwen35b),
+                Params {
+                    model: Model::Qwen35b,
+                    effort: Effort::Medium,
+                    context: None,
+                    temperature: None,
+                },
+            ),
         );
-        provider.url = url;
         let chat = Chat {
             system: "Be brief.".to_string(),
             turns: vec![Turn::User("Fix it.".to_string())],
@@ -883,10 +948,6 @@ mod tests {
 
     #[test]
     fn a_reply_whose_stream_fails_is_asked_for_again() {
-        // The provider fails in the middle of a thought, as OpenRouter
-        // passes it on: the reply is asked for again, and says who ran
-        // it and what was made again. Once text has been passed on, the
-        // failure is the reply's.
         let failed = |delta: Value| {
             let event = json!({ "choices": [{ "delta": delta }] });
             let error = json!({ "error": { "code": 502, "message": "Provider returned error" } });
@@ -894,7 +955,7 @@ mod tests {
         };
         let good =
             json!({ "provider": "Somewhere", "choices": [{ "delta": { "content": "Done." } }] });
-        let (mut provider, serving) = provider(vec![
+        let (mut provider, serving) = client(vec![
             failed(json!({ "reasoning": "Let me see." })),
             format!("data: {good}\n\ndata: [DONE]\n\n"),
             failed(json!({ "content": "It is" })),
@@ -931,11 +992,11 @@ mod tests {
         let thinking: Vec<Value> = (0..50)
             .map(|_| json!({ "content": "Let me reconsider. " }))
             .collect();
-        let (provider, serving) = provider_at(
+        let (mut provider, serving) = client_at(
             Model::Qwen35b,
             vec![events(&thinking), events(&[json!({ "content": "Done." })])],
         );
-        let mut provider = provider.tagged();
+        provider.inline_thinking = true;
         let chat = Chat {
             system: "Be brief.".to_string(),
             turns: vec![Turn::User("Fix it.".to_string())],
@@ -963,7 +1024,7 @@ mod tests {
 
     #[test]
     fn a_server_seen_to_send_the_thought_apart_has_the_text_of_its_replies_shown_as_text() {
-        let (provider, serving) = provider_at(
+        let (mut provider, serving) = client_at(
             Model::Qwen35b,
             vec![
                 events(&[
@@ -973,7 +1034,7 @@ mod tests {
                 events(&[json!({ "content": "Two." })]),
             ],
         );
-        let mut provider = provider.tagged();
+        provider.inline_thinking = true;
         let chat = Chat {
             system: "Be brief.".to_string(),
             turns: vec![Turn::User("Fix it.".to_string())],
@@ -996,14 +1057,11 @@ mod tests {
 
     #[test]
     fn a_thought_that_runs_to_its_limit_is_ended_and_the_reply_asked_again() {
-        // The provider was asked for a thought of two tokens, and thinks
-        // on: the reply is dropped there, and asked for again, from the
-        // thought so far and the closing.
         let thinking: Vec<Value> = (0..50)
             .map(|_| json!({ "reasoning": "Let me reconsider. " }))
             .chain([json!({ "content": "Never said." })])
             .collect();
-        let (mut provider, serving) = provider(vec![
+        let (mut provider, serving) = client(vec![
             events(&thinking),
             events(&[json!({ "content": "Done." })]),
         ]);
@@ -1034,8 +1092,6 @@ mod tests {
             "Let me reconsider.\n\nI will decide now."
         );
         assert_eq!(thoughts, "Let me reconsider. \n\nI will decide now.\n");
-        // The second request has the thought and its closing, after the
-        // message the reply is to.
         assert_eq!(asked.len(), 2);
         let last = asked[1]["messages"].as_array().unwrap().last().unwrap();
         let content = last["content"].as_str().unwrap();
@@ -1050,11 +1106,8 @@ mod tests {
     #[test]
     fn a_thought_that_runs_to_its_limit_is_continued_from_where_it_was_at_a_server_that_continues()
     {
-        // The model's chat template writes the thought sent back into
-        // the prompt as it is, and leaves it open where the reply is
-        // empty, so it is sent closed.
-        let (mut provider, serving) = hosted_at(
-            &ENDPOINT,
+        let (mut provider, serving) = client_with(
+            endpoint_dialect(false),
             Model::Qwen35b,
             vec![thinking_long(), events(&[json!({ "content": "Done." })])],
         );
@@ -1088,8 +1141,8 @@ mod tests {
 
     #[test]
     fn a_server_that_refuses_to_continue_a_reply_is_asked_the_other_way_from_then_on() {
-        let (mut provider, serving) = hosted_at(
-            &ENDPOINT,
+        let (mut provider, serving) = client_with(
+            endpoint_dialect(false),
             Model::Qwen35b,
             vec![
                 thinking_long(),
@@ -1123,14 +1176,11 @@ mod tests {
 
     #[test]
     fn a_thought_of_the_reply_asked_again_is_held_to_the_limit_too() {
-        // The provider has the model think past the limit however it
-        // is asked: its thought is ended each time, and the last reply
-        // is let run.
         let thinking: Vec<Value> = (0..50)
             .map(|_| json!({ "reasoning": "Once more. " }))
             .chain([json!({ "content": "Done." })])
             .collect();
-        let (mut provider, serving) = provider(vec![events(&thinking); 4]);
+        let (mut provider, serving) = client(vec![events(&thinking); 4]);
         let chat = Chat {
             system: "Be brief.".to_string(),
             turns: vec![Turn::User("Fix it.".to_string())],
@@ -1147,7 +1197,6 @@ mod tests {
 
         assert_eq!(completion.text, "Done.");
         assert!(completion.reply.thought_ended);
-        // Three thoughts were ended, and none of them ran on.
         assert_eq!(asked.len(), 4);
         assert_eq!(completion.thought.matches("I will decide now.").count(), 3);
         assert!(
@@ -1157,8 +1206,6 @@ mod tests {
             "{}",
             completion.thought
         );
-        // Each reply asked again is asked not to think, and told all
-        // that was thought, after the one message it is to.
         assert_eq!(asked[0]["reasoning"], json!({ "effort": "xhigh" }));
         for request in &asked[1..] {
             assert_eq!(request["reasoning"], json!({ "effort": "none" }));
@@ -1180,7 +1227,7 @@ mod tests {
 
     #[test]
     fn a_reply_cut_at_the_most_one_reply_may_have_is_not_taken_for_a_full_context() {
-        let (mut provider, serving) = provider(vec![capped_at_the_limit()]);
+        let (mut provider, serving) = client(vec![capped_at_the_limit()]);
         let chat = Chat {
             system: "Be brief.".to_string(),
             turns: vec![Turn::User("Write it.".to_string())],
@@ -1202,7 +1249,7 @@ mod tests {
 
     #[test]
     fn a_reply_cut_for_room_in_a_small_context_is_cut() {
-        let (mut provider, serving) = provider(vec![capped_at_the_limit()]);
+        let (mut provider, serving) = client(vec![capped_at_the_limit()]);
         provider.capacity = 4096;
         let chat = Chat {
             system: "Be brief.".to_string(),
@@ -1224,17 +1271,13 @@ mod tests {
 
     #[test]
     fn the_model_is_told_its_call_was_too_long_and_the_conversation_is_kept() {
-        let (provider, serving) = provider(vec![
+        let (provider, serving) = client(vec![
             capped_at_the_limit(),
             events(&[json!({ "content": "I will write it in parts." })]),
         ]);
         let dir = std::env::temp_dir();
-        let mut harness = crate::harness::Harness::new(
-            crate::providers::conversation::Conversation::new(provider),
-            &dir,
-            |_| Ok(()),
-        )
-        .unwrap();
+        let mut harness =
+            crate::harness::Harness::new(Conversation::new(provider), &dir, |_| Ok(())).unwrap();
         let mut events = Vec::new();
         harness
             .send("Write big.txt.", |event| {
@@ -1257,14 +1300,11 @@ mod tests {
     }
 
     #[test]
-    fn a_host_that_refuses_a_reply_without_a_thought_is_asked_for_the_least_thought() {
-        // As OpenRouter refuses Inkling 2 Small: the reply whose thought
-        // was ended comes all the same, and the next one to be ended is
-        // not asked for without a thought again.
+    fn a_provider_that_refuses_a_reply_without_a_thought_is_asked_for_the_least_thought() {
         let thinking: Vec<Value> = (0..50)
             .map(|_| json!({ "reasoning": "Let me reconsider. " }))
             .collect();
-        let (mut provider, serving) = provider_at(
+        let (mut provider, serving) = client_at(
             Model::InklingSmall,
             vec![
                 events(&thinking),
@@ -1301,13 +1341,12 @@ mod tests {
             .map(|request| request["reasoning"]["effort"].as_str().unwrap())
             .collect();
         assert_eq!(efforts, ["xhigh", "none", "low", "xhigh", "low"]);
-        // What was refused is asked again as it was, but for the effort.
         assert_eq!(asked[1]["messages"], asked[2]["messages"]);
     }
 
     #[test]
     fn a_request_refused_for_what_it_asks_fails_the_reply() {
-        let (mut provider, serving) = provider(vec![refusal("No such model.")]);
+        let (mut provider, serving) = client(vec![refusal("No such model.")]);
         let chat = Chat {
             system: "Be brief.".to_string(),
             turns: vec![Turn::User("Fix it.".to_string())],
@@ -1330,16 +1369,20 @@ mod tests {
             "tool_calls": [{ "index": 0, "function": { "name": "bash", "arguments": "{}" } }]
         })])]);
         let model = Model::Qwen35b;
-        let mut provider = Hosted::new(
-            &endpoint::PARSING,
-            String::new(),
-            model,
-            Effort::Low,
-            None,
-            None,
-        )
-        .at(url, model.name().to_string())
-        .tagged();
+        let mut provider = Client::new(
+            endpoint_dialect(true),
+            Config::new(
+                url,
+                None,
+                model.name(),
+                Params {
+                    model,
+                    effort: Effort::Low,
+                    context: None,
+                    temperature: None,
+                },
+            ),
+        );
         let chat = Chat {
             system: SYSTEM.to_string(),
             turns: vec![Turn::User("Call bash.".to_string())],

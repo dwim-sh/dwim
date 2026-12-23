@@ -1,66 +1,70 @@
-//! Cerebras as the host of a model: where it is asked, what it is asked
-//! in its own way, and the key to it, which is the environment's or one
-//! kept from signing in.
+//! Cerebras as a chat completions provider: its dialect, model IDs, and
+//! API key lookup.
 //!
 //! Cerebras runs, as a preview, the Inkling 2 Small of Thinking Machines'
 //! Inkling 2 family. Its keys are made in its cloud console, so signing
-//! in to it from here is giving a key made there.
+//! in from here is pasting a key made there.
 
 use serde_json::{Value, json};
 
 use crate::{
-    model::{Effort, Model, Result, Sampling},
+    model::{Effort, Model, Result},
     providers::{
-        Kind,
-        hosted::{Host, Hosted},
+        Kind, Params,
+        completions::{Client, Config, Dialect, RequestMeta},
         keys,
     },
 };
 
-/// The environment variable the key to Cerebras is read from, ahead of
-/// the key kept from signing in.
-pub const KEY: &str = "CEREBRAS_API_KEY";
+/// The environment variable read for Cerebras's API key, ahead of any key
+/// stored from signing in.
+pub const ENV_KEY: &str = "CEREBRAS_API_KEY";
 
-/// Cerebras, as the host of a model.
-pub const HOST: Host = Host {
-    kind: Kind::Cerebras,
-    name: "Cerebras",
-    url: "https://api.cerebras.ai/v1/chat/completions",
-    model,
-    ask,
-    key: KEY,
-    refused: "make another in the Cerebras cloud console, and give it with /login",
-    continues: false,
-    settle: None,
-};
+const URL: &str = "https://api.cerebras.ai/v1/chat/completions";
+
+/// Cerebras's chat completions dialect.
+pub struct Cerebras;
+
+impl Dialect for Cerebras {
+    fn kind(&self) -> Kind {
+        Kind::Cerebras
+    }
+
+    /// Adds what Cerebras is asked in its own way: reasoning effort (or
+    /// `"none"`). Cerebras reports usage without being asked and lists no
+    /// `top_k` parameter.
+    fn prepare_request(&self, body: &mut Value, meta: RequestMeta<'_>) {
+        body["reasoning_effort"] = json!(meta.effort.map_or("none", Effort::name));
+    }
+
+    fn auth_refused_hint(&self) -> &'static str {
+        "make another in the Cerebras cloud console, and give it with /login"
+    }
+}
 
 /// Whether `model` runs at Cerebras.
 pub fn supports(model: Model) -> bool {
     model == Model::InklingSmall
 }
 
-/// The preview Inkling 2 Small at Cerebras, with the key in the
-/// environment or kept from signing in, reasoning at `effort`, with room
-/// for `context` tokens of conversation, or as many as a model at a host
-/// has unless told, sampled at `temperature`, or as the model's makers
-/// recommend. The rest of the models do not run there.
-pub fn open(
-    model: Model,
-    effort: Effort,
-    context: Option<usize>,
-    temperature: Option<f32>,
-) -> Result<Hosted> {
-    if !supports(model) {
-        return Err(format!("{model} does not run at Cerebras").into());
+/// Opens a client at Cerebras with the key in the environment or stored
+/// from signing in. Models other than Inkling 2 Small are refused.
+pub fn open(params: Params) -> Result<Client> {
+    if !supports(params.model) {
+        return Err(format!("{} does not run at Cerebras", params.model).into());
     }
-    let key = key()
-        .ok_or_else(|| format!("there is no key to Cerebras: /login takes one, or set {KEY}"))?;
-    Ok(Hosted::new(&HOST, key, model, effort, context, temperature))
+    let api_key = key().ok_or_else(|| {
+        format!("there is no key to Cerebras: /login takes one, or set {ENV_KEY}")
+    })?;
+    Ok(Client::new(
+        Cerebras,
+        Config::new(URL, Some(api_key), model_id(params.model), params),
+    ))
 }
 
 /// `model` as Cerebras names it. Only the preview Inkling 2 Small runs
 /// there; the others are named as they would be, for [`open`] to refuse.
-pub fn model(model: Model) -> &'static str {
+pub fn model_id(model: Model) -> &'static str {
     match model {
         Model::Qwen35b => "qwen-4-35b-a3b",
         Model::Qwen4Max => "qwen-4-max",
@@ -69,19 +73,10 @@ pub fn model(model: Model) -> &'static str {
     }
 }
 
-/// The key to Cerebras, if there is one: the environment's, or else the
-/// one kept from signing in.
+/// The API key for Cerebras, if there is one: the environment's, or else
+/// the one kept from signing in.
 pub fn key() -> Option<String> {
     keys::find(Kind::Cerebras)
-}
-
-/// Adds to a request what Cerebras is asked in its own way. It says what
-/// the reply used without being asked, and lists no way to sample from
-/// the likeliest tokens only, so that is left to it.
-/// The model is asked to reason at `effort`, or not to when there is
-/// none.
-fn ask(body: &mut Value, _sampling: &Sampling, effort: Option<Effort>) {
-    body["reasoning_effort"] = json!(effort.map_or("none", Effort::name));
 }
 
 #[cfg(test)]
@@ -91,7 +86,12 @@ mod tests {
     #[test]
     fn models_other_than_inkling_2_small_are_refused() {
         for model in [Model::Qwen35b, Model::Qwen4Max, Model::InklingMini] {
-            let err = match open(model, Effort::Low, None, None) {
+            let err = match open(Params {
+                model,
+                effort: Effort::Low,
+                context: None,
+                temperature: None,
+            }) {
                 Ok(_) => panic!("{model} should not run at Cerebras"),
                 Err(err) => err,
             };
@@ -105,10 +105,24 @@ mod tests {
     #[test]
     fn asks_for_the_effort_or_for_none() {
         let sampling = Model::InklingSmall.sampling();
-        let mut body = json!({ "model": model(Model::InklingSmall) });
-        ask(&mut body, &sampling, Some(Effort::Xhigh));
+        let mut body = json!({ "model": model_id(Model::InklingSmall) });
+        Cerebras.prepare_request(
+            &mut body,
+            RequestMeta {
+                sampling: &sampling,
+                effort: Some(Effort::Xhigh),
+                continuing: false,
+            },
+        );
         assert_eq!(body["reasoning_effort"], "xhigh");
-        ask(&mut body, &sampling, None);
+        Cerebras.prepare_request(
+            &mut body,
+            RequestMeta {
+                sampling: &sampling,
+                effort: None,
+                continuing: false,
+            },
+        );
         assert_eq!(body["reasoning_effort"], "none");
     }
 }
