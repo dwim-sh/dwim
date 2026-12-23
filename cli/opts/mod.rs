@@ -158,12 +158,15 @@ impl Opts {
         }
     }
 
-    /// How the model runs, as the options set it: the model `/model` last
-    /// picked, where it picked it, if they name neither a model nor a
-    /// provider.
-    pub fn settings(&self, config: &Config) -> Settings {
+    /// How the model runs, as the options set it for `command`: the model
+    /// `/model` last picked, where it picked it, if they name neither a
+    /// model nor a provider. A command that runs the model only on this
+    /// machine takes a kept pick only when it was picked there.
+    pub fn settings(&self, command: &Command, config: &Config) -> Settings {
         let kept = match (self.model, self.provider) {
-            (None, None) => session::kept(config),
+            (None, None) => {
+                session::kept(config).filter(|&(kind, _)| command.is_session() || kind.is_local())
+            }
             _ => None,
         };
         let model = self
@@ -228,6 +231,14 @@ pub enum Command {
     Once(String),
 }
 
+impl Command {
+    /// Whether the command runs a conversation with the model, which
+    /// starts on what `/model` last picked, wherever it runs.
+    pub fn is_session(&self) -> bool {
+        matches!(self, Command::Shell | Command::Once(_))
+    }
+}
+
 /// A device as `--device` takes it.
 fn device(value: &str) -> Result<Device, String> {
     match value {
@@ -274,7 +285,7 @@ mod tests {
     #[test]
     fn the_steering_given_on_the_command_line_wins_over_the_config() {
         let config: Config = serde_json::from_str(r#"{"steering_off": ["nudge"]}"#).unwrap();
-        let settings = |args: &[&str]| Opts::from_args(&["dwim"], args).unwrap().settings(&config);
+        let settings = |args: &[&str]| settings(args, &config);
 
         assert_eq!(settings(&[]).steering, "nudge".parse::<Steering>().unwrap());
         assert_eq!(
@@ -292,7 +303,7 @@ mod tests {
         let config: Config =
             serde_json::from_str(r#"{"model": {"name": "qwen4-max", "provider": "vercel"}}"#)
                 .unwrap();
-        let settings = |args: &[&str]| Opts::from_args(&["dwim"], args).unwrap().settings(&config);
+        let settings = |args: &[&str]| settings(args, &config);
 
         let named = settings(&["--model", "inkling2-mini"]);
         assert_eq!((named.model, named.provider), (Model::InklingMini, None));
@@ -301,6 +312,26 @@ mod tests {
             (placed.model, placed.provider),
             (Model::default(), Some(Kind::Local))
         );
+    }
+
+    #[test]
+    fn a_command_that_runs_the_model_here_does_not_take_a_pick_at_a_host() {
+        let config: Config =
+            serde_json::from_str(r#"{"model": {"name": "qwen4-max", "provider": "vercel"}}"#)
+                .unwrap();
+        for args in [&["--serve"][..], &["--bench"][..], &["--download"][..]] {
+            let settings = settings(args, &config);
+            assert_eq!(
+                (settings.model, settings.provider),
+                (Model::default(), None),
+                "{args:?} runs the model here, not the pick at a host"
+            );
+        }
+    }
+
+    fn settings(args: &[&str], config: &Config) -> Settings {
+        let opts = Opts::from_args(&["dwim"], args).unwrap();
+        opts.settings(&opts.command(), config)
     }
 
     #[test]
