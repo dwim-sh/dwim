@@ -7,16 +7,16 @@
 //! one.
 //!
 //! There are two transports: [`dwim::Client`] for the local dwim server over
-//! its Unix socket, and [`completions::Client`] for HTTP chat completions
+//! its Unix socket, and [`openai::Client`] for HTTP chat completions
 //! providers — OpenRouter, Vercel's AI Gateway, Cerebras, or a server of the
-//! user's own — each customized by a [`completions::Dialect`].
+//! user's own — each customized by an [`openai::Dialect`].
 
 pub mod cerebras;
-pub mod completions;
 mod conversation;
 pub mod dwim;
 pub mod endpoint;
 pub mod keys;
+pub mod openai;
 pub mod openrouter;
 pub mod vercel;
 
@@ -102,11 +102,11 @@ pub struct Params {
 }
 
 /// Opens an HTTP chat completions client for `kind`.
-pub fn open_completions(
+pub fn open_openai(
     kind: Kind,
     params: Params,
     served: Option<&endpoint::Served>,
-) -> Result<completions::Client> {
+) -> Result<openai::Client> {
     match kind {
         Kind::OpenRouter => openrouter::open(params),
         Kind::Vercel => vercel::open(params),

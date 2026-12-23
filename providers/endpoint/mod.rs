@@ -13,9 +13,8 @@ use ureq::Agent;
 use crate::{
     model::Effort,
     providers::{
-        Kind, Params,
-        completions::{Client, Config, Dialect, RequestMeta},
-        keys,
+        Kind, Params, keys,
+        openai::{Client, Config, Dialect, RequestMeta},
     },
 };
 

@@ -53,7 +53,7 @@ in one program. One package: `lib.rs` is the library, `cli/` and
   `conversation` the `Session` the harness holds on one (owning
   `Box<dyn Provider>`), and `keys` API key lookup and storage. `dwim/`
   is the local dwim server over its Unix socket (`client`, `launch`);
-  `completions/` is the HTTP chat completions API client (`Client`,
+  `openai/` is the OpenAI chat completions API client (`Client`,
   `Dialect`, `messages`, `stream`); `openrouter/` (with OAuth `login`),
   `vercel`, `cerebras`, and `endpoint/` (with server `probe`) each
   implement `Dialect`

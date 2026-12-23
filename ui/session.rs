@@ -459,7 +459,7 @@ pub fn open(
             context: settings.context,
             temperature: settings.temperature,
         };
-        let client = providers::open_completions(kind, params, settings.served.as_ref())?;
+        let client = providers::open_openai(kind, params, settings.served.as_ref())?;
         let mut session = Conversation::new(client);
         session.start(&system, |_, _| {})?;
         return Ok((session, system));
