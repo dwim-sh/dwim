@@ -108,15 +108,40 @@ pub fn open_completions(
     served: Option<&endpoint::Served>,
 ) -> Result<completions::Client> {
     match kind {
-        Kind::OpenRouter => openrouter::open(params),
-        Kind::Vercel => vercel::open(params),
-        Kind::Cerebras => cerebras::open(params),
+        Kind::OpenRouter => open_cloud(openrouter::OpenRouter, openrouter::URL, params),
+        Kind::Vercel => open_cloud(vercel::Vercel, vercel::URL, params),
+        Kind::Cerebras => open_cloud(cerebras::Cerebras, cerebras::URL, params),
         Kind::Endpoint => {
             let served = served.ok_or_else(endpoint::nowhere)?;
             Ok(endpoint::open(served, params))
         }
         Kind::Local => Err("local provider uses the dwim server, not chat completions".into()),
     }
+}
+
+fn open_cloud(
+    dialect: impl completions::Dialect + 'static,
+    url: &str,
+    params: Params,
+) -> Result<completions::Client> {
+    let kind = dialect.kind();
+    let name = kind.name();
+    let model_id = kind
+        .model_id(params.model)
+        .ok_or_else(|| format!("{} does not run at {name}", params.model))?;
+    let api_key = keys::find(kind).ok_or_else(|| match kind.auth() {
+        Auth::OAuth { env_var } => {
+            format!("there is no key to {name}: /login signs in, or set {env_var}")
+        }
+        Auth::ApiKey { env_var, .. } => {
+            format!("there is no key to {name}: /login takes one, or set {env_var}")
+        }
+        Auth::None | Auth::Endpoint => unreachable!(),
+    })?;
+    Ok(completions::Client::new(
+        dialect,
+        completions::Config::new(url, Some(api_key), model_id, params),
+    ))
 }
 
 /// How the user authenticates with a provider.
@@ -170,19 +195,16 @@ impl Kind {
 
     /// Whether `model` can run at this provider.
     pub fn supports(self, model: Model) -> bool {
-        match self {
-            Kind::Local => model.weights().is_some(),
-            Kind::Cerebras => cerebras::supports(model),
-            Kind::OpenRouter | Kind::Vercel | Kind::Endpoint => true,
-        }
+        self.model_id(model).is_some()
     }
 
-    /// `model` as this provider names it.
-    pub fn model_id(self, model: Model) -> &'static str {
+    /// `model` as this provider names it, or `None` if it does not run here.
+    pub fn model_id(self, model: Model) -> Option<&'static str> {
         match self {
-            Kind::Local | Kind::Endpoint => model.name(),
-            Kind::OpenRouter => openrouter::model_id(model),
-            Kind::Vercel => vercel::model_id(model),
+            Kind::Local => model.weights().map(|_| model.name()),
+            Kind::Endpoint => Some(model.name()),
+            Kind::OpenRouter => Some(openrouter::model_id(model)),
+            Kind::Vercel => Some(vercel::model_id(model)),
             Kind::Cerebras => cerebras::model_id(model),
         }
     }

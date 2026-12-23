@@ -38,7 +38,7 @@ use crate::{
         Auth, Kind, completions,
         dwim::{self, Left},
         endpoint, keys,
-        openrouter::{self, login::Login},
+        openrouter::login::Login,
     },
     sys::browser,
     tools::plan::Plan,
@@ -161,7 +161,7 @@ pub fn run(
         let (columns, _) = app.screen.size();
         let lines = view::nowhere(
             &session::nowhere(model, &config),
-            openrouter::key().is_some(),
+            keys::find(Kind::OpenRouter).is_some(),
             columns,
         );
         app.say(&lines);
@@ -1681,7 +1681,7 @@ impl App {
         if !self.ready {
             self.say(&view::notice(match self.provider {
                 Some(_) => "The model is still loading · /model picks another".to_string(),
-                None => view::no_provider(openrouter::key().is_some()),
+                None => view::no_provider(keys::find(Kind::OpenRouter).is_some()),
             }));
             return;
         }
@@ -2121,7 +2121,7 @@ impl App {
     fn model_listing(&self) -> Vec<Line> {
         let (columns, _) = self.screen.size();
         let Some(provider) = self.provider else {
-            return view::notice(view::no_provider(openrouter::key().is_some()));
+            return view::notice(view::no_provider(keys::find(Kind::OpenRouter).is_some()));
         };
         if provider.is_local() {
             view::model_listing(
@@ -2435,7 +2435,7 @@ impl App {
                     span("● No model yet"),
                     span(format!(
                         " · {}",
-                        view::connect_hint(openrouter::key().is_some())
+                        view::connect_hint(keys::find(Kind::OpenRouter).is_some())
                     ))
                     .dark_gray(),
                 ]),

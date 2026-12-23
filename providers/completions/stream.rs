@@ -55,25 +55,49 @@ pub enum Thinking {
     Opened,
 }
 
-/// Why a reply did not come: what went wrong, whether the request may
-/// be answered if it is made again, as one a provider failed at is and
-/// one the host refuses for what it asks is not, and whether the host
-/// refused it for what it asks.
+/// How a request failure should be handled by the client.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FailureKind {
+    /// Stream or upstream failure that may succeed if retried.
+    Transient,
+    /// Server rejected what the request asked for (e.g. unsupported option).
+    Refused,
+    /// Non-retryable error (e.g. authentication failure or retries exhausted).
+    Fatal,
+}
+
+/// Why a reply did not come.
 #[derive(Debug)]
 pub struct Failure {
     pub message: String,
-    pub again: bool,
-    pub refused: bool,
+    pub kind: FailureKind,
 }
 
 impl Failure {
+    pub fn transient(message: String) -> Self {
+        Self {
+            message,
+            kind: FailureKind::Transient,
+        }
+    }
+
+    pub fn refused(message: String) -> Self {
+        Self {
+            message,
+            kind: FailureKind::Refused,
+        }
+    }
+
+    pub fn fatal(message: String) -> Self {
+        Self {
+            message,
+            kind: FailureKind::Fatal,
+        }
+    }
+
     /// A failure of the stream itself, which another request may not have.
     fn passing(host: &str, error: impl fmt::Display) -> Self {
-        Self {
-            message: format!("{host}: {error}"),
-            again: true,
-            refused: false,
-        }
+        Self::transient(format!("{host}: {error}"))
     }
 }
 
@@ -97,6 +121,24 @@ pub struct Usage {
     pub reasoning: usize,
     /// Dollars charged.
     pub cost: f64,
+}
+
+/// Whether a streamed SSE response sends reasoning in a dedicated delta
+/// field (`reasoning` or `reasoning_content`) rather than inline in text.
+pub fn has_reasoning_delta(events: &str) -> bool {
+    events
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .filter_map(|data| serde_json::from_str::<Value>(data.trim()).ok())
+        .any(|event| reasoning_delta(&event["choices"][0]["delta"]).is_some())
+}
+
+/// Non-empty reasoning text from a streamed choice delta, if present.
+fn reasoning_delta(delta: &Value) -> Option<&str> {
+    delta["reasoning"]
+        .as_str()
+        .or_else(|| delta["reasoning_content"].as_str())
+        .filter(|thought| !thought.is_empty())
 }
 
 /// Reads a reply from the events in `body`, streaming it to `on_chunk`, which ends it
@@ -124,10 +166,11 @@ pub fn read(
         }
         let event: Value = serde_json::from_str(data).map_err(|e| Failure::passing(host, e))?;
         if let Some(error) = event.get("error") {
-            return Err(Failure {
-                message: error_message(host, error),
-                again: passes(error),
-                refused: false,
+            let message = error_message(host, error);
+            return Err(if passes(error) {
+                Failure::transient(message)
+            } else {
+                Failure::fatal(message)
             });
         }
         if let Some(provider) = event["provider"].as_str() {
@@ -144,11 +187,7 @@ pub fn read(
         }
         let delta = &choice["delta"];
         let mut flow = ControlFlow::Continue(());
-        let thought = delta["reasoning"]
-            .as_str()
-            .or_else(|| delta["reasoning_content"].as_str())
-            .filter(|thought| !thought.is_empty());
-        if let Some(thought) = thought {
+        if let Some(thought) = reasoning_delta(delta) {
             outcome.apart = true;
             let held = tags.apart();
             flow = think(thought, &mut outcome, &mut on_chunk);
@@ -785,7 +824,7 @@ mod tests {
         })
         .unwrap_err();
         assert!(error.to_string().contains("overloaded"), "{error}");
-        assert!(error.again);
+        assert_eq!(error.kind, FailureKind::Transient);
         // A request refused for what it asks is not worth making again.
         let body = Cursor::new(
             "data: {\"error\":{\"code\":400,\"message\":\"the prompt is too long\"}}\n\n",
@@ -794,6 +833,6 @@ mod tests {
             ControlFlow::Continue(())
         })
         .unwrap_err();
-        assert!(!error.again, "{error}");
+        assert_eq!(error.kind, FailureKind::Fatal, "{error}");
     }
 }

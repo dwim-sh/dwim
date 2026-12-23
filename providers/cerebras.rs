@@ -1,5 +1,5 @@
-//! Cerebras as a chat completions provider: its dialect, model IDs, and
-//! API key lookup.
+//! Cerebras as a chat completions provider: its dialect and supported
+//! model IDs.
 //!
 //! Cerebras runs, as a preview, the Inkling 2 Small of Thinking Machines'
 //! Inkling 2 family. Its keys are made in its cloud console, so signing
@@ -8,11 +8,10 @@
 use serde_json::{Value, json};
 
 use crate::{
-    model::{Effort, Model, Result},
+    model::{Effort, Model},
     providers::{
-        Kind, Params,
-        completions::{Client, Config, Dialect, RequestMeta},
-        keys,
+        Kind,
+        completions::{Dialect, RequestMeta},
     },
 };
 
@@ -20,7 +19,8 @@ use crate::{
 /// stored from signing in.
 pub const ENV_KEY: &str = "CEREBRAS_API_KEY";
 
-const URL: &str = "https://api.cerebras.ai/v1/chat/completions";
+/// Cerebras's chat completions endpoint URL.
+pub const URL: &str = "https://api.cerebras.ai/v1/chat/completions";
 
 /// Cerebras's chat completions dialect.
 pub struct Cerebras;
@@ -42,56 +42,32 @@ impl Dialect for Cerebras {
     }
 }
 
-/// Whether `model` runs at Cerebras.
-pub fn supports(model: Model) -> bool {
-    model == Model::InklingSmall
-}
-
-/// Opens a client at Cerebras with the key in the environment or stored
-/// from signing in. Models other than Inkling 2 Small are refused.
-pub fn open(params: Params) -> Result<Client> {
-    if !supports(params.model) {
-        return Err(format!("{} does not run at Cerebras", params.model).into());
-    }
-    let api_key = key().ok_or_else(|| {
-        format!("there is no key to Cerebras: /login takes one, or set {ENV_KEY}")
-    })?;
-    Ok(Client::new(
-        Cerebras,
-        Config::new(URL, Some(api_key), model_id(params.model), params),
-    ))
-}
-
-/// `model` as Cerebras names it. Only the preview Inkling 2 Small runs
-/// there; the others are named as they would be, for [`open`] to refuse.
-pub fn model_id(model: Model) -> &'static str {
+/// `model` as Cerebras names it, or `None` if it does not run there.
+pub fn model_id(model: Model) -> Option<&'static str> {
     match model {
-        Model::Qwen35b => "qwen-4-35b-a3b",
-        Model::Qwen4Max => "qwen-4-max",
-        Model::InklingMini => "inkling-2-mini",
-        Model::InklingSmall => "inkling-2-small",
+        Model::InklingSmall => Some("inkling-2-small"),
+        _ => None,
     }
-}
-
-/// The API key for Cerebras, if there is one: the environment's, or else
-/// the one kept from signing in.
-pub fn key() -> Option<String> {
-    keys::find(Kind::Cerebras)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::{Params, open_completions};
 
     #[test]
     fn models_other_than_inkling_2_small_are_refused() {
         for model in [Model::Qwen35b, Model::Qwen4Max, Model::InklingMini] {
-            let err = match open(Params {
-                model,
-                effort: Effort::Low,
-                context: None,
-                temperature: None,
-            }) {
+            let err = match open_completions(
+                Kind::Cerebras,
+                Params {
+                    model,
+                    effort: Effort::Low,
+                    context: None,
+                    temperature: None,
+                },
+                None,
+            ) {
                 Ok(_) => panic!("{model} should not run at Cerebras"),
                 Err(err) => err,
             };
@@ -105,7 +81,7 @@ mod tests {
     #[test]
     fn asks_for_the_effort_or_for_none() {
         let sampling = Model::InklingSmall.sampling();
-        let mut body = json!({ "model": model_id(Model::InklingSmall) });
+        let mut body = json!({ "model": model_id(Model::InklingSmall).unwrap() });
         Cerebras.prepare_request(
             &mut body,
             RequestMeta {
