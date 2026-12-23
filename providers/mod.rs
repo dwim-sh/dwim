@@ -6,10 +6,11 @@
 //! own to reuse. A [`Conversation`] is the session the harness holds on
 //! one.
 //!
-//! There are two transports: [`dwim::Client`] for the local dwim server over
-//! its Unix socket, and [`openai::Client`] for HTTP chat completions
-//! providers — OpenRouter, Vercel's AI Gateway, Cerebras, or a server of the
-//! user's own — each customized by an [`openai::Dialect`].
+//! Both kinds are asked in the OpenAI chat completions API over HTTP:
+//! [`dwim::Client`] asks the local dwim server, with what a session of
+//! dwim's own asks beside the API, and [`openai::Client`] asks a provider
+//! — OpenRouter, Vercel's AI Gateway, Cerebras, or a server of the user's
+//! own — each customized by an [`openai::Dialect`].
 
 pub mod cerebras;
 mod conversation;

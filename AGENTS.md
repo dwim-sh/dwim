@@ -52,14 +52,16 @@ in one program. One package: `lib.rs` is the library, `cli/` and
   asked with the whole conversation each time, as a chat API is,
   `conversation` the `Session` the harness holds on one (owning
   `Box<dyn Provider>`), and `keys` API key lookup and storage. `dwim/`
-  is the local dwim server over its Unix socket (`client`, `launch`);
+  is the local dwim server, asked over HTTP (`client`, `launch`);
   `openai/` is the OpenAI chat completions API client (`Client`,
   `Dialect`, `messages`, `stream`); `openrouter/` (with OAuth `login`),
   `vercel`, `cerebras`, and `endpoint/` (with server `probe`) each
   implement `Dialect`
-- `server/` - the process that has the model, and the `protocol` it is
-  asked in: a request carries the whole conversation, and the server
-  reads only what it has not read of it
+- `server/` - the process that has the model, which speaks the OpenAI
+  chat completions API over HTTP (`http`, `openai`), to dwim's sessions
+  and to any other program: a request carries the whole conversation,
+  and the server reads only what it has not read of it; `protocol` is
+  what a session of dwim's own asks and is told beside the API
 - `inference/` - running the model on this machine: `gguf`, `quants`,
   `arch` (which architecture a file is of), `qwen4` (Qwen4-35B-A3B's
   transformer, documented there) and `inkling2` (Inkling 2 Mini's,

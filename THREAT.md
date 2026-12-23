@@ -36,8 +36,8 @@ What `dwim` itself takes care of is narrower:
       |                    |                        |
       v                    v                        v
   dwim server          a host                  your own server
-  (Unix socket,        (OpenRouter, Vercel,    (any URL, http or
-  same user)           Cerebras, over TLS)     https)
+  (HTTP, on this       (OpenRouter, Vercel,    (any URL, http or
+  machine, no key)     Cerebras, over TLS)     https)
       |
       v
   weights in the Hugging Face cache  <---  huggingface.co
@@ -45,8 +45,9 @@ What `dwim` itself takes care of is narrower:
 
 One program is the agent, the client, and the server that has the
 model. The client has the harness, the tools and the terminal. The
-server has the weights and each session's conversation, and is reached
-over a Unix socket. A session's model is the server's, a host's, or
+server has the weights and each session's conversation, and is asked
+over HTTP at an address of this machine, in the API a host is asked in.
+A session's model is the server's, a host's, or
 your own server's, and can move between them with `/model`.
 
 ## What is protected
@@ -64,7 +65,7 @@ your own server's, and can move between them with `/model`.
 
 - **You**, and every process running as you. `dwim` does not defend
   against your own user: such a process can already read the keys,
-  connect to the socket and write to the project.
+  ask the server and write to the project.
 - **The provider you chose.** A host sees the whole conversation, and
   what it answers is run as tool calls. Choosing a host is trusting it
   as much as the model.
@@ -171,26 +172,39 @@ Gaps:
 
 ### 4. Another user of the machine
 
-The server listens at `$XDG_RUNTIME_DIR/dwim-<uid>.sock`, which is
-yours alone, or in the temporary directory where there is no runtime
-directory (`server/mod.rs`). The protocol has no authentication: who
-can connect can read with your model, ask for replies, and retire the
-server.
+The server listens at `127.0.0.1:3946`, or where `DWIM_SERVER` says
+(`server/mod.rs`), and speaks HTTP with no authentication. A port is
+not yours alone as a file is: every user of the machine, and every
+program on it, can connect. Who can connect can use your model, ask for
+replies, end a session's reply early, and retire the server. What a
+session said is not given out: a request is answered from the
+conversation it carries. `cached_tokens` in an answer does say whether
+the server has read a conversation that begins as the one sent does.
 
 Transcripts are `0600` in `0700` directories. A command's kept output
 is in a directory made `0700`.
 
 Gaps:
 
-- **The socket's path in a shared `/tmp`.** On Linux without
-  `XDG_RUNTIME_DIR`, such as under `su`, in some containers and cron,
-  the path is `/tmp/dwim-<uid>.sock`, which anyone can create first.
-  The client connects to whatever is there and does not check who
-  owns the other end, so another user can answer as the model: they get
-  the conversation, and their replies are run as tool calls, as you. On
-  macOS the temporary directory is per user, and this does not arise.
-- **The socket's mode is the umask's.** With a umask that leaves
-  group or other write, others can connect.
+- **Whoever has the port is the server.** A session asks whatever
+  answers at the address, and the server does not prove it is yours.
+  Another user who listens there first, while no server of yours is
+  running, answers as the model: they get the conversation, and their
+  replies are run as tool calls, as you. A session refuses a server
+  whose process is another user's, as the server says its process is
+  (`providers/dwim/launch.rs`): that catches two users of one machine
+  meeting at the same port by mistake, and not a server that lies.
+  Give each user an address with `DWIM_SERVER`, and do not run `dwim`
+  on a machine whose other users you do not trust.
+- **A page in a browser can ask an address of this machine.** The
+  server refuses a request with an `Origin` header (`server/mod.rs`),
+  which a browser sends with every `POST`, and all that reads a
+  conversation or changes anything is a `POST`. A `GET` tells the
+  model's name, and the server's process and build.
+- **`DWIM_SERVER` with another address than this machine's own**, such
+  as `0.0.0.0`, has the server answer the network, in plain HTTP and
+  without a key: whoever reaches it has what a user of the machine
+  has above. The Terminal-Bench runner does this for its containers.
 - **Predictable names in the temporary directory.**
   `$TMPDIR/dwim-<pid>-<n>/` is made `0700` if it is not there, and used
   as it is if it is: in a shared `/tmp`, another user can make it first
@@ -259,9 +273,11 @@ and so can any command it runs. A command's kept output is capped, a
 bounded; the machine is not. Bound it from outside, with the
 container's limits.
 
-The server serves one request at a time and refuses a session it has no
-room for. A request is a line of JSON of any length. Only your own user
-can send one, save for threat 4.
+The server serves one request for a reply at a time and refuses a
+session it has no room for. A request is at most 64 KiB of headers and
+256 MiB of body, and each connection has a thread, with nothing to
+bound how many there are. Any program on the machine can send one, as
+threat 4 has it.
 
 ## Out of scope
 
@@ -276,9 +292,10 @@ can send one, save for threat 4.
 ## Known gaps, in order
 
 1. No sandbox, by design. The mitigation is where you run `dwim`.
-2. The socket, and the output directory, at predictable paths in a
-   shared `/tmp` when there is no `XDG_RUNTIME_DIR`; the client does
-   not check the server's owner.
+2. The server's port is any user's of the machine to listen at when no
+   server is running, and to ask when one is; the server does not
+   prove whose it is, and asks for no key. The output directory is at
+   a predictable path in a shared `/tmp`.
 3. Downloaded weights are not checked against their digests.
 4. Provider keys are readable by the model, from the environment and
    from their files.

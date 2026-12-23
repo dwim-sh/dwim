@@ -26,9 +26,3 @@ pub fn cache() -> Option<PathBuf> {
 pub fn state() -> Option<PathBuf> {
     dirs::state_dir().or_else(dirs::data_local_dir)
 }
-
-/// Returns `$XDG_RUNTIME_DIR`, for sockets and other files that live as
-/// long as the login session. `None` if it is unset, and always on macOS.
-pub fn runtime() -> Option<PathBuf> {
-    dirs::runtime_dir()
-}

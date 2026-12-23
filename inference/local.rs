@@ -116,6 +116,18 @@ impl<M: LanguageModel> Local<M> {
         self.drafts = drafts;
     }
 
+    /// Has the conversation pick its tokens with `sampler` from here on.
+    pub fn set_sampler(&mut self, sampler: Sampler) {
+        self.sampler = sampler;
+    }
+
+    /// Lets thoughts run on: none is ended at a limit, or for repeating
+    /// itself, until [`Session::limit_thoughts`] says otherwise.
+    pub fn free_thoughts(&mut self) {
+        self.thought_limit = None;
+        self.closing = None;
+    }
+
     /// Whether a reply may go on: whether there is room for one more token
     /// and `ending` tokens to end the reply, keeping `reserve` free.
     fn room(&self, ending: usize, reserve: usize) -> bool {

@@ -1,11 +1,13 @@
 //! The server that has the model: `dwim --serve`.
 //!
-//! A session starts one itself when none is listening, detached from its
-//! terminal with its standard error in a log file, so this is for running
-//! the server by hand: in the foreground, with what it reports on standard
-//! error. It listens before it loads the model, so that the sessions that
-//! connect meanwhile see the loading, and exits once it has gone a while
-//! without a session.
+//! It speaks the OpenAI chat completions API over HTTP, to dwim's own
+//! sessions and to any other program that speaks it. A session starts one
+//! itself when none is listening, detached from its terminal with its
+//! standard error in a log file, so this is for running the server by
+//! hand: in the foreground, with what it reports on standard error. It
+//! listens before it loads the model, so that the sessions that open
+//! meanwhile see the loading, and exits once it has gone a while without
+//! a session or a request.
 
 use std::error::Error;
 
@@ -21,7 +23,7 @@ use crate::{
 
 /// Runs the server with the model as `settings` have it, until it exits.
 pub fn run(settings: &Settings) -> Result<(), Box<dyn Error>> {
-    let path = server::socket_path();
+    let address = server::address();
     let sessions = settings.sessions.unwrap_or(Loaded::SESSIONS);
     if sessions == 0 {
         return Err("a server needs room for one session at least".into());
@@ -32,8 +34,8 @@ pub fn run(settings: &Settings) -> Result<(), Box<dyn Error>> {
         context: settings.context,
         room: sessions,
     };
-    let server = Server::bind(&path, hello)?;
-    eprintln!("listening on {}", path.display());
+    let server = Server::bind(&address, hello)?;
+    eprintln!("listening on http://{}", server.address());
     let mut stderr = Stderr::new();
     let model = match session::load_model(settings, sessions, |status| {
         stderr.report(&status);

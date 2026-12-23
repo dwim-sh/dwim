@@ -14,7 +14,7 @@ use crate::{
     model::{Device, Result},
     providers::{
         Provider,
-        dwim::{Client, Connection},
+        dwim::{Address, Client},
     },
     server::{
         self,
@@ -49,23 +49,27 @@ const RETIRING: Duration = Duration::from_secs(30);
 /// someone at a terminal who waits.
 const LEAVING: Duration = Duration::from_secs(1);
 
+/// Longest a session goes on asking what answers at the server's address
+/// who it is, before it takes it for something else: a server that is on
+/// its way out takes a connection or two it never answers.
+const STRANGE: Duration = Duration::from_secs(2);
+
 /// How often a session looks again while it waits for a server.
 const POLL: Duration = Duration::from_millis(50);
 
 /// The server listening, as it says who it is, if one is.
 pub fn running() -> Option<Welcome> {
-    Connection::connect(&server::socket_path())
-        .ok()?
-        .hello()
-        .ok()
+    Address::local().hello().ok()
 }
 
 /// Stops the server `session` is on, if it has no other: asks it
 /// to go, ends the session, and waits for the server to exit.
 pub fn stop(session: &mut dyn Provider) -> Result<()> {
-    let mut connection =
-        Connection::connect(&server::socket_path()).map_err(|_| "no dwim server is running")?;
-    let welcome = connection.hello()?;
+    let address = Address::local();
+    let welcome = address.hello().map_err(|_| "no dwim server is running")?;
+    if let Some(theirs) = foreign(&address, &welcome) {
+        return Err(theirs.into());
+    }
     let others = welcome.sessions.saturating_sub(1);
     if others > 0 {
         return Err(format!(
@@ -75,16 +79,18 @@ pub fn stop(session: &mut dyn Provider) -> Result<()> {
         )
         .into());
     }
-    connection.retire()?;
-    drop(connection);
+    address.retire()?;
     session.close();
-    wait_for_exit(welcome.pid, RETIRING);
+    if address.is_here() {
+        wait_for_exit(welcome.pid, RETIRING);
+    }
     Ok(())
 }
 
 /// What became of the server a shell left.
 pub enum Left {
-    /// It keeps running: another session is on it, or none is listening.
+    /// It keeps running: another session is on it, or it has answered
+    /// someone who is no session, or none is listening.
     Running,
     /// It was asked to go, and has exited.
     Stopped,
@@ -98,13 +104,17 @@ pub enum Left {
 /// for it to exit. `before` is how many sessions the server had while that
 /// one was still open, or opening. A server that another session is on is
 /// left to it, and so is one the session is not gone from after a moment.
+/// So is one that has answered a program that is no session of dwim's,
+/// which may ask again, and one on another machine, which is not this
+/// one's to stop.
 pub fn stop_unused(before: usize) -> Result<Left> {
-    let Ok(mut connection) = Connection::connect(&server::socket_path()) else {
+    let address = Address::local();
+    if !address.is_here() || address.hello().is_err() {
         return Ok(Left::Running);
-    };
+    }
     let deadline = Instant::now() + LEAVING;
     let welcome = loop {
-        let welcome = connection.hello()?;
+        let welcome = address.hello()?;
         // The server hears of a session's end a moment after its client
         // hangs up.
         if welcome.sessions == 0 || welcome.sessions < before || Instant::now() >= deadline {
@@ -112,11 +122,10 @@ pub fn stop_unused(before: usize) -> Result<Left> {
         }
         thread::sleep(POLL);
     };
-    if welcome.sessions > 0 {
+    if welcome.sessions > 0 || welcome.guests > 0 || foreign(&address, &welcome).is_some() {
         return Ok(Left::Running);
     }
-    connection.retire()?;
-    drop(connection);
+    address.retire()?;
     wait_for_exit(welcome.pid, LEAVING);
     Ok(if sys::process::alive(welcome.pid) {
         Left::Stopping
@@ -130,7 +139,7 @@ pub fn same_build(welcome: &Welcome) -> bool {
     welcome.build == server::build()
 }
 
-/// Connects to the server, starting or replacing it as needed, and opens a
+/// Finds the server, starting or replacing it as needed, and opens a
 /// session sampled at `temperature` (or the model's default) with
 /// `speculate` draft tokens, reporting progress to `on_status`.
 pub fn open(
@@ -139,12 +148,12 @@ pub fn open(
     speculate: usize,
     on_status: &mut impl FnMut(Status),
 ) -> Result<Client> {
-    let connection = connect(options, on_status)?;
+    let address = connect(options, on_status)?;
     on_status(Status::Opening);
-    // A session that connects once the model is loaded, or part way
+    // A session that opens once the model is loaded, or part way
     // through, is told of the device and the size afterwards instead.
     let (mut device_told, mut size_told) = (false, false);
-    let client = connection.open(temperature, speculate, |status| {
+    let client = address.open(temperature, speculate, |status| {
         match status {
             Status::Device(_) => device_told = true,
             Status::Sized(_) => size_told = true,
@@ -161,19 +170,26 @@ pub fn open(
     Ok(client)
 }
 
-/// Connects to the server, starting one when none is listening. A server
-/// from another build, or with the model on another device or with
-/// another context than asked for, is asked to go and replaced if it has
-/// no sessions; with sessions, it is an error, since two servers would not
-/// fit in memory.
-pub fn connect(options: &Options, on_status: &mut impl FnMut(Status)) -> Result<Connection> {
-    let path = server::socket_path();
+/// Finds the server, starting one when none is listening, which a
+/// session does only on its own machine. A server from another build, or
+/// with the model on another device or with another context than asked
+/// for, is asked to go and replaced if it has no sessions; with sessions,
+/// it is an error, since two servers would not fit in memory.
+pub fn connect(options: &Options, on_status: &mut impl FnMut(Status)) -> Result<Address> {
+    let address = Address::local();
     let mut started: Option<Instant> = None;
+    let mut strange: Option<Instant> = None;
     loop {
-        if let Ok(mut connection) = Connection::connect(&path) {
-            let welcome = connection.hello()?;
-            if let Some(difference) = difference(&welcome, options) {
-                if welcome.sessions > 0 {
+        let welcome = address.hello();
+        if let Ok(welcome) = &welcome
+            && let Some(theirs) = foreign(&address, welcome)
+        {
+            return Err(theirs.into());
+        }
+        match welcome {
+            Ok(welcome) => match difference(&welcome, options) {
+                None => return Ok(address),
+                Some(difference) if welcome.sessions > 0 => {
                     return Err(format!(
                         "the dwim server {difference}, and has {} other {}: quit {} first, or run with the same options",
                         welcome.sessions,
@@ -182,14 +198,32 @@ pub fn connect(options: &Options, on_status: &mut impl FnMut(Status)) -> Result<
                     )
                     .into());
                 }
-                on_status(Status::Restarting);
-                connection.retire()?;
-                drop(connection);
-                wait_for_exit(welcome.pid, RETIRING);
-                started = None;
-            } else {
-                return Ok(connection);
+                Some(difference) if !address.is_here() => {
+                    return Err(format!("the dwim server at {} {difference}", address.at()).into());
+                }
+                Some(_) => {
+                    on_status(Status::Restarting);
+                    address.retire()?;
+                    wait_for_exit(welcome.pid, RETIRING);
+                    started = None;
+                    strange = None;
+                }
+            },
+            Err(_) if address.answers() => {
+                if strange.get_or_insert_with(Instant::now).elapsed() > STRANGE {
+                    return Err(format!(
+                        "what answers at {} is not a dwim server: set DWIM_SERVER to an address that is free",
+                        address.at()
+                    )
+                    .into());
+                }
+                thread::sleep(POLL);
+                continue;
             }
+            Err(_) if !address.is_here() => {
+                return Err(format!("no dwim server answers at {}", address.at()).into());
+            }
+            Err(_) => strange = None,
         }
         match started {
             None => {
@@ -199,8 +233,8 @@ pub fn connect(options: &Options, on_status: &mut impl FnMut(Status)) -> Result<
             }
             Some(since) if since.elapsed() > STARTING => {
                 return Err(format!(
-                    "the dwim server did not start listening on {}: see {}",
-                    path.display(),
+                    "the dwim server did not start listening at {}: see {}",
+                    address.at(),
                     log_path().map_or("its log".to_string(), |path| path.display().to_string())
                 )
                 .into());
@@ -209,6 +243,22 @@ pub fn connect(options: &Options, on_status: &mut impl FnMut(Status)) -> Result<
         }
         thread::sleep(POLL);
     }
+}
+
+/// What is wrong with the server at `address`, which says it is `welcome`,
+/// if its process is another user's: two users of one machine look for
+/// their servers at the same address unless told otherwise, and a
+/// session's conversation and its tools are not for another's server.
+/// This tells of a server met by mistake, not of one that lies about its
+/// process.
+fn foreign(address: &Address, welcome: &Welcome) -> Option<String> {
+    (address.is_here() && sys::process::foreign(welcome.pid)).then(|| {
+        format!(
+            "the dwim server at {} is another user's: set DWIM_SERVER to an address of your own, such as 127.0.0.1:{}",
+            address.at(),
+            server::PORT + 1
+        )
+    })
 }
 
 /// How the server differs from what `options` ask for, if it does.
