@@ -30,7 +30,6 @@
 //! headings itself, and tokens are counted by what the provider said
 //! the last request took, with an estimate of what was added since.
 
-pub mod key;
 mod stream;
 
 use std::{

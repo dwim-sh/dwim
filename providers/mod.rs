@@ -15,14 +15,13 @@ mod conversation;
 pub mod dwim;
 pub mod endpoint;
 pub mod hosted;
+pub mod keys;
 pub mod openrouter;
 pub mod vercel;
 
 use std::{fmt, ops::ControlFlow, str::FromStr};
 
-use crate::model::{Answer, Chat, Chunk, Generation, Reply, Result, Sampling, State, Turn};
-
-use hosted::Host;
+use crate::model::{Answer, Chat, Chunk, Generation, Model, Reply, Result, Sampling, State, Turn};
 
 pub use conversation::Conversation;
 
@@ -90,8 +89,24 @@ pub struct Completion {
     pub state: State,
 }
 
+/// How the user authenticates with a provider.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Auth {
+    /// Runs locally with no credentials.
+    None,
+    /// Browser OAuth sign-in, or an API key in `env_var`.
+    OAuth { env_var: &'static str },
+    /// An API key pasted from a dashboard, or in `env_var`.
+    ApiKey {
+        env_var: &'static str,
+        hint: &'static str,
+    },
+    /// User-supplied server URL with an optional bearer token.
+    Endpoint,
+}
+
 /// Which provider a session's model runs at.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
     /// The dwim server, on this machine.
     Local,
@@ -99,19 +114,73 @@ pub enum Kind {
     /// Vercel's AI Gateway.
     Vercel,
     Cerebras,
-    /// The user's own server.
+    /// The user's own chat completions server.
     Endpoint,
 }
 
 impl Kind {
-    /// Who hosts a model that runs at this provider, if it is hosted.
-    pub fn host(self) -> Option<&'static Host> {
+    /// Cloud providers, in default selection priority order.
+    pub const CLOUD: [Kind; 3] = [Kind::OpenRouter, Kind::Vercel, Kind::Cerebras];
+
+    /// The provider as it is named to the user.
+    pub fn name(self) -> &'static str {
         match self {
-            Kind::Local => None,
-            Kind::OpenRouter => Some(&openrouter::HOST),
-            Kind::Vercel => Some(&vercel::HOST),
-            Kind::Cerebras => Some(&cerebras::HOST),
-            Kind::Endpoint => Some(&endpoint::HOST),
+            Kind::Local => "Local",
+            Kind::OpenRouter => "OpenRouter",
+            Kind::Vercel => "Vercel",
+            Kind::Cerebras => "Cerebras",
+            Kind::Endpoint => "Endpoint",
+        }
+    }
+
+    /// Whether the provider runs locally in the dwim server.
+    pub fn is_local(self) -> bool {
+        matches!(self, Kind::Local)
+    }
+
+    /// Whether `model` can run at this provider.
+    pub fn supports(self, model: Model) -> bool {
+        match self {
+            Kind::Local => model.weights().is_some(),
+            Kind::Cerebras => cerebras::supports(model),
+            Kind::OpenRouter | Kind::Vercel | Kind::Endpoint => true,
+        }
+    }
+
+    /// `model` as this provider names it.
+    pub fn model_id(self, model: Model) -> &'static str {
+        match self {
+            Kind::Local | Kind::Endpoint => model.name(),
+            Kind::OpenRouter => openrouter::model(model),
+            Kind::Vercel => vercel::model(model),
+            Kind::Cerebras => cerebras::model(model),
+        }
+    }
+
+    /// The environment variable read for this provider's API key, if any.
+    pub fn env_var(self) -> Option<&'static str> {
+        match self.auth() {
+            Auth::OAuth { env_var } | Auth::ApiKey { env_var, .. } => Some(env_var),
+            Auth::None | Auth::Endpoint => None,
+        }
+    }
+
+    /// How the user authenticates with this provider.
+    pub fn auth(self) -> Auth {
+        match self {
+            Kind::Local => Auth::None,
+            Kind::OpenRouter => Auth::OAuth {
+                env_var: openrouter::KEY,
+            },
+            Kind::Vercel => Auth::ApiKey {
+                env_var: vercel::KEY,
+                hint: "Paste a key made in the Vercel dashboard, under AI Gateway",
+            },
+            Kind::Cerebras => Auth::ApiKey {
+                env_var: cerebras::KEY,
+                hint: "Paste a key made in the Cerebras cloud console",
+            },
+            Kind::Endpoint => Auth::Endpoint,
         }
     }
 }

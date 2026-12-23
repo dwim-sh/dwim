@@ -12,7 +12,8 @@ use crate::{
     model::{Effort, Model, Sampling},
     providers::{
         Kind,
-        hosted::{Host, Hosted, key},
+        hosted::{Host, Hosted},
+        keys,
     },
 };
 
@@ -82,7 +83,7 @@ pub fn nowhere() -> String {
 
 /// Asks the server at `address` what it serves.
 pub fn served(address: &Address) -> Served {
-    let key = key::kept(&HOST).unwrap_or_default();
+    let key = keys::stored(Kind::Endpoint).unwrap_or_default();
     ask_server(address.base(), address.model.clone(), &key)
 }
 
@@ -98,7 +99,7 @@ pub fn open(
         (Some(asked), Some(room)) => Some(asked.min(room)),
         (asked, room) => asked.or(room),
     };
-    let key = key::kept(&HOST).unwrap_or_default();
+    let key = keys::stored(Kind::Endpoint).unwrap_or_default();
     let name = served
         .name
         .clone()

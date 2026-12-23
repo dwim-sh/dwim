@@ -10,7 +10,8 @@ use crate::{
     model::{Effort, Model, Result, Sampling},
     providers::{
         Kind,
-        hosted::{self, Host, Hosted},
+        hosted::{Host, Hosted},
+        keys,
     },
 };
 
@@ -59,7 +60,7 @@ pub fn model(model: Model) -> &'static str {
 /// The key to OpenRouter, if there is one: the environment's, or else the
 /// one kept from a sign-in.
 pub fn key() -> Option<String> {
-    hosted::key::find(&HOST)
+    keys::find(Kind::OpenRouter)
 }
 
 /// Adds to a request what OpenRouter is asked in its own way: to say what

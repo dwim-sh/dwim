@@ -377,10 +377,11 @@ fn server<F: FnMut(session::Status) + Send + 'static>(
     action: ServerAction,
     on_status: impl Fn() -> F,
 ) -> Result<String, Box<dyn Error>> {
-    if let Some(host) = harness.session().provider().kind().host() {
+    let kind = harness.session().provider().kind();
+    if !kind.is_local() {
         return Ok(format!(
             "This session's model runs at {} · it has no dwim server",
-            host.name
+            kind.name()
         ));
     }
     match action {

@@ -12,7 +12,8 @@ use crate::{
     model::{Effort, Model, Result, Sampling},
     providers::{
         Kind,
-        hosted::{self, Host, Hosted},
+        hosted::{Host, Hosted},
+        keys,
     },
 };
 
@@ -33,6 +34,11 @@ pub const HOST: Host = Host {
     settle: None,
 };
 
+/// Whether `model` runs at Cerebras.
+pub fn supports(model: Model) -> bool {
+    model == Model::InklingSmall
+}
+
 /// The preview Inkling 2 Small at Cerebras, with the key in the
 /// environment or kept from signing in, reasoning at `effort`, with room
 /// for `context` tokens of conversation, or as many as a model at a host
@@ -44,7 +50,7 @@ pub fn open(
     context: Option<usize>,
     temperature: Option<f32>,
 ) -> Result<Hosted> {
-    if model != Model::InklingSmall {
+    if !supports(model) {
         return Err(format!("{model} does not run at Cerebras").into());
     }
     let key = key()
@@ -66,7 +72,7 @@ pub fn model(model: Model) -> &'static str {
 /// The key to Cerebras, if there is one: the environment's, or else the
 /// one kept from signing in.
 pub fn key() -> Option<String> {
-    hosted::key::find(&HOST)
+    keys::find(Kind::Cerebras)
 }
 
 /// Adds to a request what Cerebras is asked in its own way. It says what

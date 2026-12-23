@@ -15,11 +15,9 @@ use crate::{
     inference::{self, Loaded, Progress},
     model::{Device, Effort, Model, Tally},
     providers::{
-        Conversation, Kind, cerebras,
+        Auth, Conversation, Kind, cerebras,
         dwim::{self as server},
-        endpoint,
-        hosted::{self, Host},
-        openrouter, vercel,
+        endpoint, keys, openrouter, vercel,
     },
     sys::memory,
     tools::Toolset,
@@ -101,14 +99,14 @@ pub struct Ready {
 /// for it.
 pub fn provider(provider: Option<Kind>, model: Model) -> Result<Option<Kind>, Box<dyn Error>> {
     match provider {
-        Some(kind) if !runs(kind, model) => {
-            let place = match kind.host() {
-                None => "on this machine".to_string(),
-                Some(host) => format!("at {}", host.name),
+        Some(kind) if !kind.supports(model) => {
+            let place = if kind.is_local() {
+                "on this machine".to_string()
+            } else {
+                format!("at {}", kind.name())
             };
-            let named: Vec<String> = KINDS
-                .into_iter()
-                .filter(|&kind| kind != Kind::Endpoint && runs(kind, model))
+            let named: Vec<String> = priority()
+                .filter(|&kind| kind != Kind::Endpoint && kind.supports(model))
                 .map(|kind| kind.to_string())
                 .collect();
             Err(format!(
@@ -124,9 +122,7 @@ pub fn provider(provider: Option<Kind>, model: Model) -> Result<Option<Kind>, Bo
         Some(kind) => Ok(Some(kind)),
         None => {
             let config = Config::load()?;
-            Ok(KINDS
-                .into_iter()
-                .find(|&kind| !config.disabled(kind) && ready(kind, model)))
+            Ok(priority().find(|&kind| !config.disabled(kind) && ready(kind, model)))
         }
     }
 }
@@ -146,56 +142,35 @@ pub fn kept(config: &Config) -> Option<(Kind, Model)> {
 /// host. The shell then asks where the model is to run, and does not
 /// pick a provider by itself.
 pub fn first_run() -> bool {
-    let signed_in = |kind: Kind| {
-        kind.host()
-            .is_some_and(|host| hosted::key::kept(host).is_some())
-    };
-    config::path().is_some_and(|path| !path.exists()) && !KINDS.into_iter().any(signed_in)
+    let signed_in = |kind: Kind| !kind.is_local() && keys::stored(kind).is_some();
+    config::path().is_some_and(|path| !path.exists()) && !priority().any(signed_in)
 }
 
 /// The providers, in the order a model is run at the first that can run
 /// it.
-const KINDS: [Kind; 5] = [
-    Kind::Endpoint,
-    Kind::Local,
-    Kind::OpenRouter,
-    Kind::Vercel,
-    Kind::Cerebras,
-];
-
-/// Whether `model` can run at `kind` as things are: on this machine with
-/// the memory for it, at a host that runs it with a key to the host, at
-/// the user's own server once its address is kept.
-pub fn ready(kind: Kind, model: Model) -> bool {
-    runs(kind, model)
-        && match kind {
-            Kind::Local => memory::check().is_ok(),
-            Kind::OpenRouter => openrouter::key().is_some(),
-            Kind::Vercel => vercel::key().is_some(),
-            Kind::Cerebras => cerebras::key().is_some(),
-            Kind::Endpoint => server_address().is_some(),
-        }
+fn priority() -> impl Iterator<Item = Kind> {
+    [Kind::Endpoint, Kind::Local].into_iter().chain(Kind::CLOUD)
 }
 
-/// Whether `kind` is a provider of `model`: on this machine the ones with
-/// weights, at Cerebras the preview Inkling 2 Small, and
-/// on the user's own server and at the other hosts any.
-pub fn runs(kind: Kind, model: Model) -> bool {
-    match kind {
-        Kind::Local => model.weights().is_some(),
-        Kind::Cerebras => model == Model::InklingSmall,
-        Kind::OpenRouter | Kind::Vercel | Kind::Endpoint => true,
-    }
+/// Whether `model` can run at `kind` as things are: on this machine with
+/// the memory for it, at a cloud provider that runs it with a key to it,
+/// or at the user's own server once its address is kept.
+pub fn ready(kind: Kind, model: Model) -> bool {
+    kind.supports(model)
+        && match kind {
+            Kind::Local => memory::check().is_ok(),
+            Kind::Endpoint => server_address().is_some(),
+            _ => keys::find(kind).is_some(),
+        }
 }
 
 /// Why `model` has nowhere to run, when [`provider`] finds none: providers
 /// of it are disabled in `config`, or else it does not run on this
-/// machine, which leaves the hosts, without a key.
+/// machine, which leaves the cloud providers, without a key.
 pub fn nowhere(model: Model, config: &Config) -> String {
-    let disabled: Vec<&str> = KINDS
-        .into_iter()
-        .filter(|&kind| runs(kind, model) && config.disabled(kind))
-        .map(name)
+    let disabled: Vec<&str> = priority()
+        .filter(|&kind| kind.supports(model) && config.disabled(kind))
+        .map(Kind::name)
         .collect();
     if !disabled.is_empty() {
         return format!(
@@ -206,19 +181,18 @@ pub fn nowhere(model: Model, config: &Config) -> String {
     match memory::check() {
         Err(e) if model.weights().is_some() => e.to_string(),
         _ => {
-            let hosts: Vec<&str> = hosts(model).map(|host| host.name).collect();
-            format!("{model} runs only at {}", either(&hosts))
+            let names: Vec<&str> = cloud_providers(model).map(Kind::name).collect();
+            format!("{model} runs only at {}", either(&names))
         }
     }
 }
 
-/// The hosts `model` runs at, in the order it is run at the first there
-/// is a key to.
-fn hosts(model: Model) -> impl Iterator<Item = &'static Host> {
-    KINDS
+/// The cloud providers `model` runs at, in the order it is run at the first
+/// there is a key to.
+fn cloud_providers(model: Model) -> impl Iterator<Item = Kind> {
+    Kind::CLOUD
         .into_iter()
-        .filter(move |&kind| kind != Kind::Endpoint && runs(kind, model))
-        .filter_map(Kind::host)
+        .filter(move |&kind| kind.supports(model))
 }
 
 /// `names` as a choice among them: "a", "a or b", "a, b or c".
@@ -228,11 +202,6 @@ fn either<T: AsRef<str>>(names: &[T]) -> String {
         Some((last, rest)) if !rest.is_empty() => format!("{} or {last}", rest.join(", ")),
         _ => names.concat(),
     }
-}
-
-/// What `kind` is called in a sentence.
-fn name(kind: Kind) -> &'static str {
-    kind.host().map_or("Local", |host| host.name)
 }
 
 /// Fetches the model's files if they are not yet there, reporting the
@@ -454,27 +423,30 @@ pub fn open(
 ) -> Result<(Session, String), Box<dyn Error>> {
     let Some(kind) = provider(settings.provider, settings.model)? else {
         let nowhere = nowhere(settings.model, &Config::load()?);
-        // By signing in where the host has a sign-in, and with a key in
+        // By signing in where the provider has OAuth, and with a key in
         // the environment at any.
-        let ways: Vec<String> = hosts(settings.model)
-            .map(|host| match host.kind {
-                Kind::OpenRouter => format!(
-                    "at {} by signing in with /login in dwim, or by setting {}",
-                    host.name, host.key
+        let ways: Vec<String> = cloud_providers(settings.model)
+            .map(|kind| match kind.auth() {
+                Auth::OAuth { env_var } => format!(
+                    "at {} by signing in with /login in dwim, or by setting {env_var}",
+                    kind.name()
                 ),
-                _ => format!("at {} by setting {}", host.name, host.key),
+                Auth::ApiKey { env_var, .. } => {
+                    format!("at {} by setting {env_var}", kind.name())
+                }
+                Auth::None | Auth::Endpoint => unreachable!(),
             })
             .collect();
         return Err(format!("{nowhere}: run it {}", ways.join(", or ")).into());
     };
-    // A host writes the effort's line into the prompt itself, as the
-    // model's chat template does, so the line is written here only for
-    // the model run here.
+    // A remote provider writes the effort's line into the prompt itself, as
+    // the model's chat template does, so the line is written here only for
+    // the local dwim server.
     let effort = settings.effort;
     let system = harness::system_prompt(
         &env::current_dir()?,
         settings.model,
-        (kind == Kind::Local).then_some(effort),
+        kind.is_local().then_some(effort),
         settings.tools,
     );
     let (model, context, temperature) = (settings.model, settings.context, settings.temperature);
@@ -709,7 +681,7 @@ mod tests {
                 provider.target(),
                 format!(
                     "{} · {}",
-                    endpoint::HOST.name,
+                    Kind::Endpoint.name(),
                     served.name.as_deref().unwrap_or(settings.model.name())
                 )
             );
@@ -720,10 +692,10 @@ mod tests {
 
     #[test]
     fn inkling_2_small_runs_at_cerebras_and_the_other_models_do_not() {
-        assert!(runs(Kind::Cerebras, Model::InklingSmall));
+        assert!(Kind::Cerebras.supports(Model::InklingSmall));
         for model in [Model::Qwen35b, Model::Qwen4Max, Model::InklingMini] {
             assert!(
-                !runs(Kind::Cerebras, model),
+                !Kind::Cerebras.supports(model),
                 "{model} does not run at Cerebras"
             );
         }
