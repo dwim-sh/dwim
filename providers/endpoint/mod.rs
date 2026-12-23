@@ -692,7 +692,7 @@ mod tests {
         let chat = chat(model, "What is 17 * 23? Reply with the number alone.");
         let mut streamed = String::new();
         let completion = provider
-            .reply(&chat, &Generation::default(), |chunk| {
+            .reply(&chat, &Generation::default(), &mut |chunk| {
                 if let Chunk::Text(text) = chunk {
                     streamed.push_str(text);
                 }
@@ -768,7 +768,9 @@ mod tests {
             chat.turns
                 .push(Turn::Results(vec!["42 Cargo.toml".to_string()]));
             let completion = provider
-                .reply(&chat, &Generation::default(), |_| ControlFlow::Continue(()))
+                .reply(&chat, &Generation::default(), &mut |_| {
+                    ControlFlow::Continue(())
+                })
                 .unwrap();
             let stats = completion.state.stats;
             Some(stats.prompt.tokens + stats.cached.tokens)
@@ -803,7 +805,7 @@ mod tests {
             closing: Some("I have to answer now.".to_string()),
         };
         let completion = provider
-            .reply(&chat, &generation, |_| ControlFlow::Continue(()))
+            .reply(&chat, &generation, &mut |_| ControlFlow::Continue(()))
             .unwrap();
 
         assert!(completion.reply.thought_ended, "{completion:?}");

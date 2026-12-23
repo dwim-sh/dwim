@@ -11,7 +11,7 @@ use std::{
 
 use crate::{
     model::{Answer, Chat, Chunk, Generation, Result, Sampling, Size, State, Turn},
-    providers::{Completion, Provider},
+    providers::{Completion, Kind, Provider},
     server::{
         build,
         protocol::{Opened, Piece, Request, Response, Status, Welcome},
@@ -201,6 +201,18 @@ impl Remote {
 }
 
 impl Provider for Remote {
+    fn kind(&self) -> Kind {
+        Kind::Local
+    }
+
+    fn target(&self) -> String {
+        self.device.clone()
+    }
+
+    fn close(&mut self) {
+        Remote::close(self);
+    }
+
     fn capacity(&self) -> usize {
         self.capacity
     }
@@ -220,7 +232,7 @@ impl Provider for Remote {
         })
     }
 
-    fn read(&mut self, chat: &Chat, mut on_progress: impl FnMut(usize, usize)) -> Result<State> {
+    fn read(&mut self, chat: &Chat, on_progress: &mut dyn FnMut(usize, usize)) -> Result<State> {
         let request = Request::Read { chat: chat.clone() };
         let response = self.call(&request, |response| {
             if let Response::Status(Status::Prompting { read, total }) = response {
@@ -238,7 +250,7 @@ impl Provider for Remote {
         &mut self,
         chat: &Chat,
         generation: &Generation,
-        mut on_chunk: impl FnMut(Chunk) -> ControlFlow<()>,
+        on_chunk: &mut dyn FnMut(Chunk) -> ControlFlow<()>,
     ) -> Result<Completion> {
         let request = Request::Reply {
             chat: chat.clone(),
@@ -267,7 +279,7 @@ impl Provider for Remote {
         heads: &[(&str, usize)],
         limit: usize,
         generation: &Generation,
-        mut on_text: impl FnMut(&str) -> ControlFlow<()>,
+        on_text: &mut dyn FnMut(&str) -> ControlFlow<()>,
     ) -> Result<(Answer, State)> {
         let request = Request::Answer {
             chat: chat.clone(),

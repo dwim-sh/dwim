@@ -45,16 +45,16 @@ impl<P: Provider> Conversation<P> {
     }
 
     /// Has the provider read the conversation as it is now.
-    fn read(&mut self, on_progress: impl FnMut(usize, usize)) -> Result<()> {
-        self.state = self.provider.read(&self.chat, on_progress)?;
+    fn read(&mut self, mut on_progress: impl FnMut(usize, usize)) -> Result<()> {
+        self.state = self.provider.read(&self.chat, &mut on_progress)?;
         Ok(())
     }
 
     /// Asks for the reply to the conversation as it is now, and adds it.
-    fn complete(&mut self, on_chunk: impl FnMut(Chunk) -> ControlFlow<()>) -> Result<Reply> {
+    fn complete(&mut self, mut on_chunk: impl FnMut(Chunk) -> ControlFlow<()>) -> Result<Reply> {
         let completion = self
             .provider
-            .reply(&self.chat, &self.generation, on_chunk)?;
+            .reply(&self.chat, &self.generation, &mut on_chunk)?;
         self.state = completion.state;
         self.chat.turns.push(Turn::Reply {
             text: completion.text,
@@ -143,12 +143,12 @@ impl<P: Provider> Session for Conversation<P> {
         message: &str,
         heads: &[(&str, usize)],
         limit: usize,
-        on_text: impl FnMut(&str) -> ControlFlow<()>,
+        mut on_text: impl FnMut(&str) -> ControlFlow<()>,
     ) -> Result<Answer> {
         self.chat.turns.push(Turn::User(message.to_string()));
         let (answer, state) =
             self.provider
-                .answer(&self.chat, heads, limit, &self.generation, on_text)?;
+                .answer(&self.chat, heads, limit, &self.generation, &mut on_text)?;
         self.state = state;
         self.chat.turns.push(Turn::Reply {
             text: answer.text.clone(),
@@ -162,7 +162,7 @@ impl<P: Provider> Session for Conversation<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::Completion;
+    use crate::providers::{Completion, Kind};
 
     /// A provider that keeps the conversations it is asked with, and
     /// replies to each with a call to a tool.
@@ -172,6 +172,14 @@ mod tests {
     }
 
     impl Provider for Asked {
+        fn kind(&self) -> Kind {
+            Kind::Local
+        }
+
+        fn target(&self) -> String {
+            "test".to_string()
+        }
+
         fn capacity(&self) -> usize {
             1000
         }
@@ -194,7 +202,7 @@ mod tests {
             Ok(limit)
         }
 
-        fn read(&mut self, chat: &Chat, _: impl FnMut(usize, usize)) -> Result<State> {
+        fn read(&mut self, chat: &Chat, _: &mut dyn FnMut(usize, usize)) -> Result<State> {
             self.chats.push(chat.clone());
             Ok(State {
                 tokens: 10 * (1 + chat.turns.len()),
@@ -206,7 +214,7 @@ mod tests {
             &mut self,
             chat: &Chat,
             _: &Generation,
-            mut on_chunk: impl FnMut(Chunk) -> ControlFlow<()>,
+            on_chunk: &mut dyn FnMut(Chunk) -> ControlFlow<()>,
         ) -> Result<Completion> {
             self.chats.push(chat.clone());
             let _ = on_chunk(Chunk::Text("Looking."));
@@ -230,7 +238,7 @@ mod tests {
             _: &[(&str, usize)],
             _: usize,
             _: &Generation,
-            _: impl FnMut(&str) -> ControlFlow<()>,
+            _: &mut dyn FnMut(&str) -> ControlFlow<()>,
         ) -> Result<(Answer, State)> {
             self.chats.push(chat.clone());
             let answer = Answer {

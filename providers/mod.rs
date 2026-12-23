@@ -27,7 +27,16 @@ use hosted::{Host, Hosted};
 pub use conversation::Conversation;
 
 /// A model somewhere, asked with the whole conversation each time.
-pub trait Provider {
+pub trait Provider: Send {
+    /// Which provider this is.
+    fn kind(&self) -> Kind;
+
+    /// What the model runs on, as the transcript and status lines name it.
+    fn target(&self) -> String;
+
+    /// Ends the connection to the provider, if it holds one.
+    fn close(&mut self) {}
+
     /// Number of tokens a conversation has room for in all.
     fn capacity(&self) -> usize;
 
@@ -44,7 +53,7 @@ pub trait Provider {
     /// Reads `chat` without replying to it, so that a reply to it, or to
     /// what follows it, starts from there, reporting how many of the
     /// tokens it had yet to read it has read so far, out of how many.
-    fn read(&mut self, chat: &Chat, on_progress: impl FnMut(usize, usize)) -> Result<State>;
+    fn read(&mut self, chat: &Chat, on_progress: &mut dyn FnMut(usize, usize)) -> Result<State>;
 
     /// Replies to `chat`, which ends with a message from the user or the
     /// results of tool calls, streaming the reply to `on_chunk`, which
@@ -53,7 +62,7 @@ pub trait Provider {
         &mut self,
         chat: &Chat,
         generation: &Generation,
-        on_chunk: impl FnMut(Chunk) -> ControlFlow<()>,
+        on_chunk: &mut dyn FnMut(Chunk) -> ControlFlow<()>,
     ) -> Result<Completion>;
 
     /// Answers the message `chat` ends with plainly, under `heads` in
@@ -65,7 +74,7 @@ pub trait Provider {
         heads: &[(&str, usize)],
         limit: usize,
         generation: &Generation,
-        on_text: impl FnMut(&str) -> ControlFlow<()>,
+        on_text: &mut dyn FnMut(&str) -> ControlFlow<()>,
     ) -> Result<(Answer, State)>;
 }
 
@@ -162,6 +171,24 @@ impl Any {
 }
 
 impl Provider for Any {
+    fn kind(&self) -> Kind {
+        Any::kind(self)
+    }
+
+    fn target(&self) -> String {
+        match self {
+            Any::Dwim(provider) => provider.target(),
+            Any::Hosted(provider) => provider.target(),
+        }
+    }
+
+    fn close(&mut self) {
+        match self {
+            Any::Dwim(provider) => provider.close(),
+            Any::Hosted(provider) => provider.close(),
+        }
+    }
+
     fn capacity(&self) -> usize {
         match self {
             Any::Dwim(provider) => provider.capacity(),
@@ -190,7 +217,7 @@ impl Provider for Any {
         }
     }
 
-    fn read(&mut self, chat: &Chat, on_progress: impl FnMut(usize, usize)) -> Result<State> {
+    fn read(&mut self, chat: &Chat, on_progress: &mut dyn FnMut(usize, usize)) -> Result<State> {
         match self {
             Any::Dwim(provider) => provider.read(chat, on_progress),
             Any::Hosted(provider) => provider.read(chat, on_progress),
@@ -201,7 +228,7 @@ impl Provider for Any {
         &mut self,
         chat: &Chat,
         generation: &Generation,
-        on_chunk: impl FnMut(Chunk) -> ControlFlow<()>,
+        on_chunk: &mut dyn FnMut(Chunk) -> ControlFlow<()>,
     ) -> Result<Completion> {
         match self {
             Any::Dwim(provider) => provider.reply(chat, generation, on_chunk),
@@ -215,7 +242,7 @@ impl Provider for Any {
         heads: &[(&str, usize)],
         limit: usize,
         generation: &Generation,
-        on_text: impl FnMut(&str) -> ControlFlow<()>,
+        on_text: &mut dyn FnMut(&str) -> ControlFlow<()>,
     ) -> Result<(Answer, State)> {
         match self {
             Any::Dwim(provider) => provider.answer(chat, heads, limit, generation, on_text),

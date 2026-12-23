@@ -552,6 +552,14 @@ impl Hosted {
 }
 
 impl Provider for Hosted {
+    fn kind(&self) -> Kind {
+        self.host.kind
+    }
+
+    fn target(&self) -> String {
+        format!("{} · {}", self.host.name, self.name)
+    }
+
     fn capacity(&self) -> usize {
         self.capacity
     }
@@ -571,7 +579,7 @@ impl Provider for Hosted {
     /// Nothing is read ahead of a request: where the conversation is said
     /// to be is what the provider last counted, and an estimate of the
     /// rest.
-    fn read(&mut self, chat: &Chat, _: impl FnMut(usize, usize)) -> Result<State> {
+    fn read(&mut self, chat: &Chat, _: &mut dyn FnMut(usize, usize)) -> Result<State> {
         Ok(State {
             tokens: self.count(chat),
             stats: self.stats,
@@ -582,7 +590,7 @@ impl Provider for Hosted {
         &mut self,
         chat: &Chat,
         generation: &Generation,
-        on_chunk: impl FnMut(Chunk) -> ControlFlow<()>,
+        on_chunk: &mut dyn FnMut(Chunk) -> ControlFlow<()>,
     ) -> Result<Completion> {
         let room = self
             .capacity
@@ -639,7 +647,7 @@ impl Provider for Hosted {
         heads: &[(&str, usize)],
         limit: usize,
         _: &Generation,
-        mut on_text: impl FnMut(&str) -> ControlFlow<()>,
+        on_text: &mut dyn FnMut(&str) -> ControlFlow<()>,
     ) -> Result<(Answer, State)> {
         // A plain answer calls no tools, so none are declared.
         let (mut messages, _) = messages(chat);
@@ -867,7 +875,7 @@ mod tests {
             closing: Some("I will decide now.".to_string()),
         };
         provider
-            .reply(&chat, &generation, |_| ControlFlow::Continue(()))
+            .reply(&chat, &generation, &mut |_| ControlFlow::Continue(()))
             .unwrap()
     }
 
@@ -938,10 +946,12 @@ mod tests {
             closing: Some("I will decide now.".to_string()),
         };
         provider
-            .reply(&chat, &generation, |_| ControlFlow::Continue(()))
+            .reply(&chat, &generation, &mut |_| ControlFlow::Continue(()))
             .unwrap();
         provider
-            .answer(&chat, &[], 100, &generation, |_| ControlFlow::Continue(()))
+            .answer(&chat, &[], 100, &generation, &mut |_| {
+                ControlFlow::Continue(())
+            })
             .unwrap();
         let asked = serving.join().unwrap();
 
@@ -967,7 +977,9 @@ mod tests {
             turns: vec![Turn::User("Fix it.".to_string())],
         };
         provider
-            .reply(&chat, &Generation::default(), |_| ControlFlow::Continue(()))
+            .reply(&chat, &Generation::default(), &mut |_| {
+                ControlFlow::Continue(())
+            })
             .unwrap();
 
         let asked = serving.join().unwrap();
@@ -1002,13 +1014,13 @@ mod tests {
             closing: None,
         };
         let completion = provider
-            .reply(&chat, &generation, |_| ControlFlow::Continue(()))
+            .reply(&chat, &generation, &mut |_| ControlFlow::Continue(()))
             .unwrap();
         assert_eq!(completion.text, "Done.");
         assert_eq!(completion.reply.provider.as_deref(), Some("Somewhere"));
         assert_eq!(completion.reply.retried.len(), 1, "{:?}", completion.reply);
         let error = provider
-            .reply(&chat, &generation, |_| ControlFlow::Continue(()))
+            .reply(&chat, &generation, &mut |_| ControlFlow::Continue(()))
             .err()
             .unwrap();
         assert!(
@@ -1040,7 +1052,7 @@ mod tests {
         };
         let mut shown = String::new();
         let completion = provider
-            .reply(&chat, &generation, |chunk| {
+            .reply(&chat, &generation, &mut |chunk| {
                 if let Chunk::Text(piece) = chunk {
                     shown.push_str(piece);
                 }
@@ -1074,7 +1086,7 @@ mod tests {
         for answer in ["One.", "Two."] {
             let mut thought = String::new();
             let completion = provider
-                .reply(&chat, &Generation::default(), |chunk| {
+                .reply(&chat, &Generation::default(), &mut |chunk| {
                     if let Chunk::Thought(piece) = chunk {
                         thought.push_str(piece);
                     }
@@ -1111,7 +1123,7 @@ mod tests {
         };
         let mut thoughts = String::new();
         let completion = provider
-            .reply(&chat, &generation, |chunk| {
+            .reply(&chat, &generation, &mut |chunk| {
                 if let Chunk::Thought(piece) = chunk {
                     thoughts.push_str(piece);
                 }
@@ -1234,7 +1246,7 @@ mod tests {
             closing: Some("I will decide now.".to_string()),
         };
         let completion = provider
-            .reply(&chat, &generation, |_| ControlFlow::Continue(()))
+            .reply(&chat, &generation, &mut |_| ControlFlow::Continue(()))
             .unwrap();
         let asked = serving.join().unwrap();
 
@@ -1284,7 +1296,7 @@ mod tests {
             closing: None,
         };
         let completion = provider
-            .reply(&chat, &generation, |_| ControlFlow::Continue(()))
+            .reply(&chat, &generation, &mut |_| ControlFlow::Continue(()))
             .unwrap();
         serving.join().unwrap();
 
@@ -1307,7 +1319,7 @@ mod tests {
             closing: None,
         };
         let completion = provider
-            .reply(&chat, &generation, |_| ControlFlow::Continue(()))
+            .reply(&chat, &generation, &mut |_| ControlFlow::Continue(()))
             .unwrap();
         serving.join().unwrap();
 
@@ -1378,7 +1390,7 @@ mod tests {
         };
         for answer in ["Done.", "Done again."] {
             let completion = provider
-                .reply(&chat, &generation, |_| ControlFlow::Continue(()))
+                .reply(&chat, &generation, &mut |_| ControlFlow::Continue(()))
                 .unwrap();
             assert_eq!(completion.text, answer);
             assert!(completion.reply.thought_ended);
@@ -1406,7 +1418,9 @@ mod tests {
             turns: vec![Turn::User("Fix it.".to_string())],
         };
         let failure = provider
-            .reply(&chat, &Generation::default(), |_| ControlFlow::Continue(()))
+            .reply(&chat, &Generation::default(), &mut |_| {
+                ControlFlow::Continue(())
+            })
             .unwrap_err();
         assert_eq!(failure.to_string(), "OpenRouter: No such model.");
         assert_eq!(serving.join().unwrap().len(), 1);
@@ -1472,7 +1486,9 @@ mod tests {
             turns: vec![Turn::User("Call bash.".to_string())],
         };
         let completion = provider
-            .reply(&chat, &Generation::default(), |_| ControlFlow::Continue(()))
+            .reply(&chat, &Generation::default(), &mut |_| {
+                ControlFlow::Continue(())
+            })
             .unwrap();
         let asked = serving.join().unwrap();
         assert_eq!(asked[0]["tools"][0]["function"]["name"], "bash");
