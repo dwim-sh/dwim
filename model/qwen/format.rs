@@ -25,6 +25,8 @@
 
 use std::{ops::ControlFlow, sync::Arc};
 
+use serde_json::Value;
+
 use crate::model::{
     Chunk, Format, Result, Tokenizer,
     format::{Read, Reader, Repeats, Utf8Stream},
@@ -147,6 +149,22 @@ impl Format for ChatMl {
             content.push(self.tool_call_end);
         }
         self.turn("assistant", content)
+    }
+
+    /// A `<function=name>` block of `<parameter=name>` values, each on
+    /// lines of its own, as the chat template writes a call: a value that
+    /// is not text as its JSON.
+    fn call(&self, name: &str, arguments: &Value) -> String {
+        let mut call = format!("\n<function={name}>\n");
+        for (key, value) in arguments.as_object().into_iter().flatten() {
+            let value = match value {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            call.push_str(&format!("<parameter={key}>\n{value}\n</parameter>\n"));
+        }
+        call.push_str("</function>\n");
+        call
     }
 
     /// The template's opening of a reply: with the thought open, or with
