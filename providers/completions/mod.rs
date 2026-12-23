@@ -52,7 +52,7 @@ use crate::{
 };
 
 use messages::{FRAMING, encode, ended_thought, estimate, tokens_of};
-use stream::{Failure, Outcome, Thinking, Usage};
+use stream::{Failure, FailureKind, Outcome, Thinking, Usage};
 
 /// Default context window for chat completions sessions when none is
 /// specified: half of what the models were trained with. Every request
@@ -304,7 +304,7 @@ impl Client {
                 self.ask_unthinking(&mut body, most, &mut on_chunk)
             };
             let (outcome, over) = match asked_for {
-                Err(failure) if continuing && failure.refused => {
+                Err(failure) if continuing && failure.kind == FailureKind::Refused => {
                     self.continues = false;
                     if let Some(messages) = body["messages"].as_array_mut() {
                         messages.pop();
@@ -408,7 +408,9 @@ impl Client {
                 },
             );
             match self.ask_within(body, self.thinking(false), most, on_chunk) {
-                Err(failure) if failure.refused => self.requires_reasoning = true,
+                Err(failure) if failure.kind == FailureKind::Refused => {
+                    self.requires_reasoning = true;
+                }
                 asked => return asked,
             }
         }
@@ -469,13 +471,15 @@ impl Client {
                     outcome.retried = retried;
                     return Ok((outcome, over));
                 }
-                Err(failure) if failure.again && !shown => match retries.next() {
-                    Some(wait) => {
-                        retried.push(failure.message);
-                        thread::sleep(*wait);
+                Err(failure) if failure.kind == FailureKind::Transient && !shown => {
+                    match retries.next() {
+                        Some(wait) => {
+                            retried.push(failure.message);
+                            thread::sleep(*wait);
+                        }
+                        None => return Err(failure),
                     }
-                    None => return Err(failure),
-                },
+                }
                 Err(failure) => return Err(failure),
             }
         }
@@ -544,21 +548,13 @@ impl Client {
                         _ => format!("{name}: {status}"),
                     };
                     if status.as_u16() == 401 {
-                        return Err(Failure {
-                            message: format!(
-                                "{message} · the key to {name} was refused: {}",
-                                self.dialect.auth_refused_hint()
-                            ),
-                            again: false,
-                            refused: false,
-                        });
+                        return Err(Failure::fatal(format!(
+                            "{message} · the key to {name} was refused: {}",
+                            self.dialect.auth_refused_hint()
+                        )));
                     }
                     if !(status.as_u16() == 429 || status.is_server_error()) {
-                        return Err(Failure {
-                            message,
-                            again: false,
-                            refused: true,
-                        });
+                        return Err(Failure::refused(message));
                     }
                     message
                 }
@@ -566,13 +562,7 @@ impl Client {
             };
             match retries.next() {
                 Some(wait) => thread::sleep(*wait),
-                None => {
-                    return Err(Failure {
-                        message: failure,
-                        again: false,
-                        refused: false,
-                    });
-                }
+                None => return Err(Failure::fatal(failure)),
             }
         }
     }
