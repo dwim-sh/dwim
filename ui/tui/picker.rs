@@ -23,7 +23,7 @@ use crate::{
     server,
 };
 
-use super::screen::{Line, span, wrap};
+use super::screen::{Line, span, wrap, wrap_indented};
 
 /// The providers and the models to pick from, and which the cursor is on.
 pub struct Picker {
@@ -339,11 +339,13 @@ impl OnExit {
     /// The question as rows wrapped to the terminal's `columns`, and
     /// which of them the cursor is on: keeping the server and stopping
     /// it, under them what comes of the one the cursor is on, and that
-    /// the answer is kept, with how to change it.
+    /// the answer is kept, with how to change it. The question and the
+    /// answer the cursor is on stand out, the answer in the green of the
+    /// prompt it is asked in place of, and the commands in the colour the
+    /// status line names an action in; what only goes with them is
+    /// dimmed, so that it does not read as one block of text.
     pub fn rows(&self, columns: usize) -> (Vec<Line>, usize) {
         let minutes = server::IDLE.as_secs() / 60;
-        let question = "The dwim inference server is running in the background. \
-            Do you want to keep it running or stop it on exit?";
         let keep = (
             "Keep the server running",
             format!(
@@ -357,21 +359,27 @@ impl OnExit {
              Starting dwim again is slower because the model has to be reloaded."
                 .to_string(),
         );
-        let kept = "dwim remembers your choice. To change it later, type \
-            /server on-exit keep or /server on-exit stop.";
+        let columns = columns.min(MEASURE);
+        let margin = columns.saturating_sub(4);
 
-        let mut rows: Vec<Line> = wrap(question, columns.saturating_sub(4))
-            .into_iter()
-            .map(|row| vec![span(format!("  {row}")).bold()])
-            .collect();
+        let mut rows: Vec<Line> = Vec::new();
+        for row in wrap(
+            "The dwim inference server is running in the background.",
+            margin,
+        ) {
+            rows.push(vec![span(format!("  {row}")).dark_gray()]);
+        }
+        for row in wrap("Do you want to keep it running or stop it on exit?", margin) {
+            rows.push(vec![span(format!("  {row}")).bold()]);
+        }
         rows.push(Line::new());
         let mut cursor = 0;
         for (answer, stops) in [(&keep, false), (&stop, true)] {
             rows.push(if stops == self.stop {
                 cursor = rows.len();
-                vec![span(format!("  › {}", answer.0)).bold()]
+                vec![span(format!("  › {}", answer.0)).green().bold()]
             } else {
-                vec![span(format!("    {}", answer.0)).dark_gray()]
+                vec![span(format!("    {}", answer.0))]
             });
         }
         rows.push(Line::new());
@@ -392,14 +400,26 @@ impl OnExit {
             });
         }
         rows.push(Line::new());
+        // The commands stand out of the sentence they are in.
+        let kept = vec![
+            span("  dwim remembers your choice. To change it later, type ").dark_gray(),
+            span("/server on-exit keep").light_cyan(),
+            span(" or ").dark_gray(),
+            span("/server on-exit stop").light_cyan(),
+            span(".").dark_gray(),
+        ];
         rows.extend(
-            wrap(kept, columns.saturating_sub(4))
+            wrap_indented(&kept, columns.saturating_sub(2), 2)
                 .into_iter()
-                .map(|row| vec![span(format!("  {row}"))]),
+                .map(|row| row.line),
         );
         (rows, cursor)
     }
 }
+
+/// Most columns the question about the server is wrapped to: text that
+/// runs the width of a wide terminal is hard to read.
+const MEASURE: usize = 76;
 
 #[cfg(test)]
 mod tests {
