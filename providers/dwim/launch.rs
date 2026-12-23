@@ -41,6 +41,11 @@ const STARTING: Duration = Duration::from_secs(10);
 /// than there is.
 const RETIRING: Duration = Duration::from_secs(30);
 
+/// Longest a shell that is exiting waits for its session to be gone from
+/// the server, and then for the server it asked to go to exit: it is
+/// someone at a terminal who waits.
+const LEAVING: Duration = Duration::from_secs(1);
+
 /// How often a session looks again while it waits for a server.
 const POLL: Duration = Duration::from_millis(50);
 
@@ -70,8 +75,51 @@ pub fn stop(session: &mut Remote) -> Result<()> {
     connection.retire()?;
     drop(connection);
     session.close();
-    wait_for_exit(welcome.pid);
+    wait_for_exit(welcome.pid, RETIRING);
     Ok(())
+}
+
+/// What became of the server a shell left.
+pub enum Left {
+    /// It keeps running: another session is on it, or none is listening.
+    Running,
+    /// It was asked to go, and has exited.
+    Stopped,
+    /// It was asked to go, and exits once it is done with what it is on,
+    /// such as loading the model.
+    Stopping,
+}
+
+/// Stops the server if the session that has just ended was its last, as
+/// a shell does on its way out: asks the server to go, and waits a moment
+/// for it to exit. `before` is how many sessions the server had while that
+/// one was still open, or opening. A server that another session is on is
+/// left to it, and so is one the session is not gone from after a moment.
+pub fn stop_unused(before: usize) -> Result<Left> {
+    let Ok(mut connection) = Connection::connect(&server::socket_path()) else {
+        return Ok(Left::Running);
+    };
+    let deadline = Instant::now() + LEAVING;
+    let welcome = loop {
+        let welcome = connection.hello()?;
+        // The server hears of a session's end a moment after its client
+        // hangs up.
+        if welcome.sessions == 0 || welcome.sessions < before || Instant::now() >= deadline {
+            break welcome;
+        }
+        thread::sleep(POLL);
+    };
+    if welcome.sessions > 0 {
+        return Ok(Left::Running);
+    }
+    connection.retire()?;
+    drop(connection);
+    wait_for_exit(welcome.pid, LEAVING);
+    Ok(if sys::process::alive(welcome.pid) {
+        Left::Stopping
+    } else {
+        Left::Stopped
+    })
 }
 
 /// Whether `welcome` is from a server of this build of dwim.
@@ -103,7 +151,7 @@ pub fn connect(options: &Options, on_status: &mut impl FnMut(Status)) -> Result<
                 on_status(Status::Restarting);
                 connection.retire()?;
                 drop(connection);
-                wait_for_exit(welcome.pid);
+                wait_for_exit(welcome.pid, RETIRING);
                 started = None;
             } else {
                 return Ok(connection);
@@ -172,9 +220,9 @@ fn plural(n: usize, word: &str) -> String {
     }
 }
 
-/// Waits for the process `pid` to exit, up to a while.
-fn wait_for_exit(pid: u32) {
-    let deadline = Instant::now() + RETIRING;
+/// Waits for the process `pid` to exit, for `longest` at most.
+fn wait_for_exit(pid: u32, longest: Duration) {
+    let deadline = Instant::now() + longest;
     while sys::process::alive(pid) && Instant::now() < deadline {
         thread::sleep(POLL);
     }

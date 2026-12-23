@@ -1,8 +1,9 @@
 //! What the `dwim` command keeps from one run to the next: the model
-//! picked and where it runs, the providers that are disabled, and where
-//! the user's own server is. It is a JSON file in the user's
-//! configuration directory, written by the shell's `/model`, `/provider`
-//! and `/login` and fit to edit by hand:
+//! picked and where it runs, the providers that are disabled, where the
+//! user's own server is, and whether the dwim server is stopped when the
+//! shell exits. It is a JSON file in the user's configuration directory,
+//! written by the shell's `/model`, `/provider`, `/login` and `/server
+//! on-exit` and fit to edit by hand:
 //!
 //! ```json
 //! {
@@ -43,8 +44,8 @@ pub struct Config {
     endpoint: Option<Endpoint>,
     #[serde(default, skip_serializing_if = "Steering::is_default")]
     steering_off: Steering,
-    /// Whether the local server is stopped when the shell exits: asked the
-    /// first time, when the file does not say.
+    /// Whether the dwim server is stopped when the shell exits, which the
+    /// shell asks the first time it is quit with the server running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stop_server_on_exit: Option<bool>,
     /// What else the file has, which is another version's to read.
@@ -115,13 +116,13 @@ impl Config {
         self.steering_off
     }
 
-    /// Whether the local server is stopped when the shell exits, if the
-    /// file says; nothing yet, until the first exit asks.
+    /// Whether the dwim server is stopped when the shell exits, if it was
+    /// said yet.
     pub fn stop_server_on_exit(&self) -> Option<bool> {
         self.stop_server_on_exit
     }
 
-    /// Keeps whether the local server is stopped when the shell exits.
+    /// Keeps whether the dwim server is stopped when the shell exits.
     pub fn set_stop_server_on_exit(&mut self, stop: bool) {
         self.stop_server_on_exit = Some(stop);
     }

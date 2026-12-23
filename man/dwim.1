@@ -489,6 +489,17 @@ stops it and starts it again, from the dwim installed now.
 The session goes on where it was, with the conversation read back into
 the server. A server with other sessions open is not stopped.
 .TP
+.BR "/server on\-exit" " stop | keep"
+Alone, show whether the dwim server is stopped when the shell exits.
+.B stop
+has every shell stop it on its way out, unless another session is on
+it, which gives its memory back at once and has the next session load
+the model again;
+.B keep
+leaves it running, to exit by itself once it has gone ten minutes
+without a session. The shell asks which the first time it is quit with
+the server running, and quits on the answer.
+.TP
 .B /help
 List the commands and the keys.
 .TP
@@ -613,8 +624,10 @@ by the names
 .B \-\-provider
 takes, as in
 .BR "{ \(dqdisabled_providers\(dq: [\(dqlocal\(dq] }" ,
-and whether the local server is stopped when the shell exits, which the
-first exit asks once and keeps, as in
+and whether the dwim server is stopped when the shell exits, kept by
+.B /server on\-exit
+and by the answer the shell asks for the first time it is quit with the
+server running, as in
 .BR "{ \(dqstop_server_on_exit\(dq: true }" ,
 and where your own server is, kept by
 .BR /login ,
@@ -624,11 +637,7 @@ the model being the name of the one to run at a server that serves
 several.
 A disabled provider is not where the model runs unless
 .B \-\-provider
-names it, and cannot be picked in the shell. The local server keeps
-running when the shell exits unless
-.B stop_server_on_exit
-is true, or the first exit that finds it running asks and the answer is
-yes; the server is not stopped while another session is on it. On macOS the file is in
+names it, and cannot be picked in the shell. On macOS the file is in
 .IR "~/Library/Application Support/dwim/" .
 .TP
 .IR ~/.config/dwim/openrouter.key ", " vercel.key ", " cerebras.key ", " endpoint.key

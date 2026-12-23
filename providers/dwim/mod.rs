@@ -4,5 +4,5 @@
 mod launch;
 mod remote;
 
-pub use launch::{Options, connect, log_path, running, same_build, stop};
+pub use launch::{Left, Options, connect, log_path, running, same_build, stop, stop_unused};
 pub use remote::{Connection, Remote};
