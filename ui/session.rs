@@ -27,6 +27,9 @@ pub use crate::server::protocol::Status;
 pub struct Settings {
     /// The model to run.
     pub model: Model,
+    /// Whether the command line named the model, which the user's own
+    /// server does not override with the one it serves.
+    pub model_given: bool,
     /// Where it runs, if the command line says.
     pub provider: Option<Kind>,
     pub device: Device,
@@ -39,6 +42,9 @@ pub struct Settings {
     pub thinking_budget: Option<usize>,
     pub steering: Steering,
     pub effort: Effort,
+    /// Whether the command line named the effort, which the user's own
+    /// server does not override with the served model's default.
+    pub effort_given: bool,
     /// The sampling temperature, or the model file's.
     pub temperature: Option<f32>,
     /// Tokens the model drafts after each token picked, or none.
@@ -333,18 +339,19 @@ pub fn switch(
 }
 
 /// Asks the user's own server, if the session runs there, what it serves,
-/// keeps the answer in `settings` and runs that model. Returns what to tell
-/// the user.
-pub fn follow_server(
-    settings: &mut Settings,
-    model_given: bool,
-    effort_given: bool,
-) -> Option<String> {
+/// keeps the answer in `settings` and runs that model, unless the command
+/// line named it, as `settings` say. Returns what to tell the user.
+pub fn follow_server(settings: &mut Settings) -> Option<String> {
     if provider(settings.provider, settings.model).ok()?? != Kind::Endpoint {
         return None;
     }
     let served = endpoint::served(&server_address()?);
-    let mut note = follow(settings, &served, model_given, effort_given);
+    let mut note = follow(
+        settings,
+        &served,
+        settings.model_given,
+        settings.effort_given,
+    );
     if let Some(warning) = served.warning {
         note.push_str(&format!("\nwarning: {} {warning}", served.base));
     }
@@ -685,6 +692,7 @@ mod tests {
     fn endpoint_settings(model: Model) -> Settings {
         Settings {
             model,
+            model_given: false,
             provider: Some(Kind::Endpoint),
             device: Device::Cpu,
             context: None,
@@ -692,6 +700,7 @@ mod tests {
             thinking_budget: None,
             steering: Steering::default(),
             effort: model.default_effort(),
+            effort_given: false,
             temperature: None,
             speculate: 0,
             shell: None,

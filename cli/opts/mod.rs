@@ -175,6 +175,7 @@ impl Opts {
             .unwrap_or_default();
         Settings {
             model,
+            model_given: self.model.is_some(),
             provider: self.provider.or(kept.map(|(provider, _)| provider)),
             device: self.device,
             context: self.context,
@@ -184,6 +185,7 @@ impl Opts {
             effort: self
                 .reasoning_effort
                 .unwrap_or_else(|| model.default_effort()),
+            effort_given: self.reasoning_effort.is_some(),
             temperature: self.temperature,
             speculate: self.speculate,
             shell: self.shell.clone(),

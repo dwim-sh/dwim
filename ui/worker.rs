@@ -445,7 +445,8 @@ fn server<F: FnMut(session::Status) + Send + 'static>(
 /// server serves, if `provider` is it.
 fn pick(settings: &mut Settings, provider: Kind, model: Model, replies: &Sender<Reply>) {
     (settings.provider, settings.model) = (Some(provider), model);
-    if let Some(note) = session::follow_server(settings, false, true) {
+    settings.model_given = true;
+    if let Some(note) = session::follow_server(settings) {
         let _ = replies.send(Reply::Notice(note));
     }
 }
