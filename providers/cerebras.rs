@@ -10,9 +10,8 @@ use serde_json::{Value, json};
 use crate::{
     model::{Effort, Model, Result},
     providers::{
-        Kind, Params,
-        completions::{Client, Config, Dialect, RequestMeta},
-        keys,
+        Kind, Params, keys,
+        openai::{Client, Config, Dialect, RequestMeta},
     },
 };
 

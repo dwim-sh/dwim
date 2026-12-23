@@ -35,9 +35,9 @@ use crate::{
     harness::{self, Event, Transcript},
     model::{Device, Model, Size},
     providers::{
-        Auth, Kind, completions,
+        Auth, Kind,
         dwim::{self, Left},
-        endpoint, keys,
+        endpoint, keys, openai,
         openrouter::{self, login::Login},
     },
     sys::browser,
@@ -86,7 +86,7 @@ pub fn run(
     } else {
         session::provider(settings.provider, model)?
     };
-    let context = settings.context.unwrap_or(completions::DEFAULT_CONTEXT);
+    let context = settings.context.unwrap_or(openai::DEFAULT_CONTEXT);
     let device = settings.device;
     let thinking_budget = settings.thinking_budget;
     let served = settings.served.as_ref().and_then(|served| served.model);
