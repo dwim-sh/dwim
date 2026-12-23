@@ -12,7 +12,7 @@ use std::{
 
 use crate::{
     model::{Device, Result},
-    providers::dwim::{Connection, Remote},
+    providers::{Provider, dwim::Connection},
     server::{
         self,
         protocol::{Status, Welcome},
@@ -54,7 +54,7 @@ pub fn running() -> Option<Welcome> {
 
 /// Stops the server `session` is on, if it has no other: asks it
 /// to go, ends the session, and waits for the server to exit.
-pub fn stop(session: &mut Remote) -> Result<()> {
+pub fn stop(session: &mut dyn Provider) -> Result<()> {
     let mut connection =
         Connection::connect(&server::socket_path()).map_err(|_| "no dwim server is running")?;
     let welcome = connection.hello()?;

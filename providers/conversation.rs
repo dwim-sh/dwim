@@ -10,19 +10,19 @@ use crate::{
 /// A session on a provider: the conversation so far, kept here and sent
 /// whole with each request, and where the provider said it was after the
 /// last one.
-pub struct Conversation<P> {
-    provider: P,
+pub struct Conversation {
+    provider: Box<dyn Provider>,
     chat: Chat,
     generation: Generation,
     state: State,
 }
 
-impl<P: Provider> Conversation<P> {
+impl Conversation {
     /// A conversation with the model `provider` reaches, yet to be opened
     /// with a system prompt.
-    pub fn new(provider: P) -> Self {
+    pub fn new(provider: impl Provider + 'static) -> Self {
         Self {
-            provider,
+            provider: Box::new(provider),
             chat: Chat::default(),
             generation: Generation::default(),
             state: State::default(),
@@ -30,8 +30,8 @@ impl<P: Provider> Conversation<P> {
     }
 
     /// The provider the conversation is on.
-    pub fn provider(&mut self) -> &mut P {
-        &mut self.provider
+    pub fn provider(&mut self) -> &mut dyn Provider {
+        &mut *self.provider
     }
 
     /// Opens the conversation with the system prompt, which the provider
@@ -65,7 +65,7 @@ impl<P: Provider> Conversation<P> {
     }
 }
 
-impl<P: Provider> Session for Conversation<P> {
+impl Session for Conversation {
     fn clear(&mut self) -> Result<()> {
         self.chat = Chat::default();
         self.state.tokens = 0;
@@ -161,14 +161,22 @@ impl<P: Provider> Session for Conversation<P> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use super::*;
     use crate::providers::{Completion, Kind};
 
     /// A provider that keeps the conversations it is asked with, and
     /// replies to each with a call to a tool.
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     struct Asked {
-        chats: Vec<Chat>,
+        chats: Arc<Mutex<Vec<Chat>>>,
+    }
+
+    impl Asked {
+        fn last(&self) -> Chat {
+            self.chats.lock().unwrap().last().unwrap().clone()
+        }
     }
 
     impl Provider for Asked {
@@ -203,7 +211,7 @@ mod tests {
         }
 
         fn read(&mut self, chat: &Chat, _: &mut dyn FnMut(usize, usize)) -> Result<State> {
-            self.chats.push(chat.clone());
+            self.chats.lock().unwrap().push(chat.clone());
             Ok(State {
                 tokens: 10 * (1 + chat.turns.len()),
                 ..State::default()
@@ -216,7 +224,7 @@ mod tests {
             _: &Generation,
             on_chunk: &mut dyn FnMut(Chunk) -> ControlFlow<()>,
         ) -> Result<Completion> {
-            self.chats.push(chat.clone());
+            self.chats.lock().unwrap().push(chat.clone());
             let _ = on_chunk(Chunk::Text("Looking."));
             Ok(Completion {
                 reply: Reply {
@@ -240,7 +248,7 @@ mod tests {
             _: &Generation,
             _: &mut dyn FnMut(&str) -> ControlFlow<()>,
         ) -> Result<(Answer, State)> {
-            self.chats.push(chat.clone());
+            self.chats.lock().unwrap().push(chat.clone());
             let answer = Answer {
                 text: "noted".to_string(),
                 cut: false,
@@ -251,7 +259,8 @@ mod tests {
 
     #[test]
     fn asks_with_the_whole_conversation_each_time() {
-        let mut conversation = Conversation::new(Asked::default());
+        let asked = Asked::default();
+        let mut conversation = Conversation::new(asked.clone());
         conversation.start("Be brief.", |_, _| {}).unwrap();
         let reply = conversation
             .send("What is here?", |_| ControlFlow::Continue(()))
@@ -261,7 +270,7 @@ mod tests {
             .respond(&["a.rs".to_string()], |_| ControlFlow::Continue(()))
             .unwrap();
 
-        let last = conversation.provider().chats.last().unwrap().clone();
+        let last = asked.last();
         assert_eq!(last.system, "Be brief.");
         assert_eq!(
             last.turns,
@@ -283,7 +292,8 @@ mod tests {
 
     #[test]
     fn opens_over_with_what_is_replayed_once_cleared() {
-        let mut conversation = Conversation::new(Asked::default());
+        let asked = Asked::default();
+        let mut conversation = Conversation::new(asked.clone());
         conversation.start("Be brief.", |_, _| {}).unwrap();
         conversation
             .send("What is here?", |_| ControlFlow::Continue(()))
@@ -294,7 +304,7 @@ mod tests {
         let note = [Turn::User("The note.".to_string())];
         conversation.replay(&note).unwrap();
 
-        let last = conversation.provider().chats.last().unwrap().clone();
+        let last = asked.last();
         assert_eq!(last.system, "Be brief.");
         assert_eq!(last.turns, note);
     }

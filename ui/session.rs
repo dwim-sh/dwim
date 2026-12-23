@@ -6,6 +6,7 @@ use std::{
     env,
     error::Error,
     path::PathBuf,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -14,7 +15,7 @@ use crate::{
     inference::{self, Loaded, Progress},
     model::{Device, Effort, Model, Tally},
     providers::{
-        Any, Conversation, Kind, cerebras,
+        Conversation, Kind, cerebras,
         dwim::{self as server},
         endpoint,
         hosted::{self, Host},
@@ -78,7 +79,7 @@ pub fn budget(tokens: usize) -> Option<usize> {
 
 /// The session the harness runs on: a conversation at whichever provider
 /// the model runs at.
-pub type Session = Conversation<Any>;
+pub type Session = Conversation;
 
 /// The harness around the model, ready for a message.
 pub struct Ready {
@@ -439,10 +440,7 @@ fn follow(
 
 /// What a session's model runs on, as the transcript names it.
 fn device(session: &mut Session) -> String {
-    match session.provider() {
-        Any::Dwim(remote) => remote.device().to_string(),
-        Any::Hosted(hosted) => format!("{} · {}", hosted.host().name, hosted.model()),
-    }
+    session.provider().target()
 }
 
 /// Opens a session where the model runs, with the system prompt for the
@@ -452,7 +450,7 @@ fn device(session: &mut Session) -> String {
 /// another's request; or at a host, where there is nothing to wait for.
 pub fn open(
     settings: &Settings,
-    mut on_status: impl FnMut(Status) + Send + 'static,
+    on_status: impl FnMut(Status) + Send + 'static,
 ) -> Result<(Session, String), Box<dyn Error>> {
     let Some(kind) = provider(settings.provider, settings.model)? else {
         let nowhere = nowhere(settings.model, &Config::load()?);
@@ -491,36 +489,37 @@ pub fn open(
         }
     };
     if let Some(hosted) = hosted {
-        let mut session = Conversation::new(Any::Hosted(hosted));
+        let mut session = Conversation::new(hosted);
         session.start(&system, |_, _| {})?;
         return Ok((session, system));
     }
-    let connection = server::connect(&settings.server(), &mut on_status)?;
-    on_status(Status::Opening);
+    let on_status = Arc::new(Mutex::new(on_status));
+    let mut notify = |status| (on_status.lock().unwrap())(status);
+    let connection = server::connect(&settings.server(), &mut notify)?;
+    notify(Status::Opening);
     // A session that connects once the model is loaded, or part way
     // through, is told of the device and the size afterwards instead.
     let (mut device_told, mut size_told) = (false, false);
-    let remote = connection.open(settings.temperature, settings.speculate, |status| {
+    let mut remote = connection.open(settings.temperature, settings.speculate, |status| {
         match status {
             Status::Device(_) => device_told = true,
             Status::Sized(_) => size_told = true,
             _ => {}
         }
-        on_status(status)
+        notify(status)
     })?;
     if !device_told {
-        on_status(Status::Device(remote.device().to_string()));
+        notify(Status::Device(remote.device().to_string()));
     }
     if !size_told {
-        on_status(Status::Sized(remote.size()));
+        notify(Status::Sized(remote.size()));
     }
-    let mut session = Conversation::new(Any::Dwim(remote));
+    let busy = on_status.clone();
+    remote.on_status(move |status| (busy.lock().unwrap())(status));
+    let mut session = Conversation::new(remote);
     session.start(&system, |read, total| {
-        on_status(Status::Prompting { read, total })
+        notify(Status::Prompting { read, total })
     })?;
-    if let Some(remote) = session.provider().dwim() {
-        remote.on_status(on_status);
-    }
     Ok((session, system))
 }
 
@@ -703,13 +702,16 @@ mod tests {
             ),
         ] {
             switch(settings, harness, |_| {}).unwrap();
-            let Any::Hosted(hosted) = harness.session().provider() else {
-                panic!("the session did not switch to a hosted model");
-            };
+            let provider = harness.session().provider();
+            assert_eq!(provider.kind(), Kind::Endpoint);
             let served = settings.served.as_ref().unwrap();
             assert_eq!(
-                hosted.model(),
-                served.name.as_deref().unwrap_or(settings.model.name())
+                provider.target(),
+                format!(
+                    "{} · {}",
+                    endpoint::HOST.name,
+                    served.name.as_deref().unwrap_or(settings.model.name())
+                )
             );
             let text = ask(harness, prompt);
             assert!(text.contains(label), "{text:?}");

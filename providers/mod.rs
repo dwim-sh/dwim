@@ -22,7 +22,7 @@ use std::{fmt, ops::ControlFlow, str::FromStr};
 
 use crate::model::{Answer, Chat, Chunk, Generation, Reply, Result, Sampling, State, Turn};
 
-use hosted::{Host, Hosted};
+use hosted::Host;
 
 pub use conversation::Conversation;
 
@@ -141,112 +141,6 @@ impl FromStr for Kind {
             _ => Err(format!(
                 "unknown provider '{value}' (expected local, openrouter, vercel, cerebras or endpoint)"
             )),
-        }
-    }
-}
-
-/// A provider of either kind, as a command that runs on whichever was
-/// asked for holds one.
-pub enum Any {
-    Dwim(dwim::Remote),
-    Hosted(Hosted),
-}
-
-impl Any {
-    /// Which provider this is.
-    pub fn kind(&self) -> Kind {
-        match self {
-            Any::Dwim(_) => Kind::Local,
-            Any::Hosted(hosted) => hosted.host().kind,
-        }
-    }
-
-    /// The session on the dwim server, if that is the provider.
-    pub fn dwim(&mut self) -> Option<&mut dwim::Remote> {
-        match self {
-            Any::Dwim(remote) => Some(remote),
-            Any::Hosted(_) => None,
-        }
-    }
-}
-
-impl Provider for Any {
-    fn kind(&self) -> Kind {
-        Any::kind(self)
-    }
-
-    fn target(&self) -> String {
-        match self {
-            Any::Dwim(provider) => provider.target(),
-            Any::Hosted(provider) => provider.target(),
-        }
-    }
-
-    fn close(&mut self) {
-        match self {
-            Any::Dwim(provider) => provider.close(),
-            Any::Hosted(provider) => provider.close(),
-        }
-    }
-
-    fn capacity(&self) -> usize {
-        match self {
-            Any::Dwim(provider) => provider.capacity(),
-            Any::Hosted(provider) => provider.capacity(),
-        }
-    }
-
-    fn sampling(&self) -> Sampling {
-        match self {
-            Any::Dwim(provider) => provider.sampling(),
-            Any::Hosted(provider) => provider.sampling(),
-        }
-    }
-
-    fn measure(&mut self, turn: &Turn) -> Result<usize> {
-        match self {
-            Any::Dwim(provider) => provider.measure(turn),
-            Any::Hosted(provider) => provider.measure(turn),
-        }
-    }
-
-    fn answer_tokens(&mut self, message: &str, limit: usize) -> Result<usize> {
-        match self {
-            Any::Dwim(provider) => provider.answer_tokens(message, limit),
-            Any::Hosted(provider) => provider.answer_tokens(message, limit),
-        }
-    }
-
-    fn read(&mut self, chat: &Chat, on_progress: &mut dyn FnMut(usize, usize)) -> Result<State> {
-        match self {
-            Any::Dwim(provider) => provider.read(chat, on_progress),
-            Any::Hosted(provider) => provider.read(chat, on_progress),
-        }
-    }
-
-    fn reply(
-        &mut self,
-        chat: &Chat,
-        generation: &Generation,
-        on_chunk: &mut dyn FnMut(Chunk) -> ControlFlow<()>,
-    ) -> Result<Completion> {
-        match self {
-            Any::Dwim(provider) => provider.reply(chat, generation, on_chunk),
-            Any::Hosted(provider) => provider.reply(chat, generation, on_chunk),
-        }
-    }
-
-    fn answer(
-        &mut self,
-        chat: &Chat,
-        heads: &[(&str, usize)],
-        limit: usize,
-        generation: &Generation,
-        on_text: &mut dyn FnMut(&str) -> ControlFlow<()>,
-    ) -> Result<(Answer, State)> {
-        match self {
-            Any::Dwim(provider) => provider.answer(chat, heads, limit, generation, on_text),
-            Any::Hosted(provider) => provider.answer(chat, heads, limit, generation, on_text),
         }
     }
 }

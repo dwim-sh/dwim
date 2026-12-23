@@ -18,7 +18,7 @@ use crate::{
     model::Model,
     providers::{
         Kind,
-        dwim::{Remote, log_path, running, same_build, stop},
+        dwim::{log_path, running, same_build, stop},
     },
     ui::{
         session::{self, Session, Settings},
@@ -390,7 +390,7 @@ fn server<F: FnMut(session::Status) + Send + 'static>(
                 let device = if *stopped {
                     welcome.device.to_uppercase()
                 } else {
-                    remote(harness).device().to_string()
+                    harness.session().provider().target()
                 };
                 let mut notice = format!(
                     "dwim server {} · {} on {device} · {} of {} {} open",
@@ -417,7 +417,7 @@ fn server<F: FnMut(session::Status) + Send + 'static>(
             Ok("The dwim server is stopped · the next message starts it".to_string())
         }
         ServerAction::Stop => {
-            stop(remote(harness))?;
+            stop(harness.session().provider())?;
             *stopped = true;
             Ok("Stopped the dwim server · the next message starts it again".to_string())
         }
@@ -426,7 +426,7 @@ fn server<F: FnMut(session::Status) + Send + 'static>(
         }
         ServerAction::Start | ServerAction::Restart => {
             if !*stopped {
-                stop(remote(harness))?;
+                stop(harness.session().provider())?;
                 *stopped = true;
             }
             session::reopen(settings, harness, on_status())?;
@@ -438,15 +438,6 @@ fn server<F: FnMut(session::Status) + Send + 'static>(
             .to_string())
         }
     }
-}
-
-/// The session `harness` runs on the dwim server.
-fn remote(harness: &mut Harness<session::Session>) -> &mut Remote {
-    harness
-        .session()
-        .provider()
-        .dwim()
-        .expect("the session is on the dwim server")
 }
 
 /// Has `settings` run `model` at `provider`, or the model the user's own
