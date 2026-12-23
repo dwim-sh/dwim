@@ -8,7 +8,8 @@
 //! {
 //!   "model": { "name": "inkling2-mini", "provider": "openrouter" },
 //!   "disabled_providers": ["local"],
-//!   "endpoint": { "url": "http://localhost:8080", "model": "Qwen/Qwen4-35B-A3B" }
+//!   "endpoint": { "url": "http://localhost:8080", "model": "Qwen/Qwen4-35B-A3B" },
+//!   "stop_server_on_exit": true
 //! }
 //! ```
 
@@ -42,6 +43,10 @@ pub struct Config {
     endpoint: Option<Endpoint>,
     #[serde(default, skip_serializing_if = "Steering::is_default")]
     steering_off: Steering,
+    /// Whether the local server is stopped when the shell exits: asked the
+    /// first time, when the file does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stop_server_on_exit: Option<bool>,
     /// What else the file has, which is another version's to read.
     #[serde(flatten)]
     rest: Map<String, Value>,
@@ -108,6 +113,17 @@ impl Config {
 
     pub fn steering(&self) -> Steering {
         self.steering_off
+    }
+
+    /// Whether the local server is stopped when the shell exits, if the
+    /// file says; nothing yet, until the first exit asks.
+    pub fn stop_server_on_exit(&self) -> Option<bool> {
+        self.stop_server_on_exit
+    }
+
+    /// Keeps whether the local server is stopped when the shell exits.
+    pub fn set_stop_server_on_exit(&mut self, stop: bool) {
+        self.stop_server_on_exit = Some(stop);
     }
 
     pub fn set_endpoint(&mut self, address: Option<Address>) {
@@ -205,6 +221,24 @@ mod tests {
             config.model(),
             Some((Kind::OpenRouter, Model::InklingSmall))
         );
+    }
+
+    #[test]
+    fn the_stop_server_on_exit_answer_is_kept_when_a_provider_is_disabled() {
+        let dir = std::env::temp_dir().join(format!("dwim-stop-server-{}", std::process::id()));
+        let path = dir.join("config.json");
+        let mut config = Config::default();
+        config.set_stop_server_on_exit(true);
+        config.write(&path).unwrap();
+
+        let mut config = Config::read(&path).unwrap();
+        config.set_disabled(Kind::Local, true);
+        config.write(&path).unwrap();
+        let config = Config::read(&path).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(config.stop_server_on_exit(), Some(true));
+        assert!(config.disabled(Kind::Local));
     }
 
     #[test]

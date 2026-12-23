@@ -613,6 +613,9 @@ by the names
 .B \-\-provider
 takes, as in
 .BR "{ \(dqdisabled_providers\(dq: [\(dqlocal\(dq] }" ,
+and whether the local server is stopped when the shell exits, which the
+first exit asks once and keeps, as in
+.BR "{ \(dqstop_server_on_exit\(dq: true }" ,
 and where your own server is, kept by
 .BR /login ,
 as in
@@ -621,7 +624,11 @@ the model being the name of the one to run at a server that serves
 several.
 A disabled provider is not where the model runs unless
 .B \-\-provider
-names it, and cannot be picked in the shell. On macOS the file is in
+names it, and cannot be picked in the shell. The local server keeps
+running when the shell exits unless
+.B stop_server_on_exit
+is true, or the first exit that finds it running asks and the answer is
+yes; the server is not stopped while another session is on it. On macOS the file is in
 .IR "~/Library/Application Support/dwim/" .
 .TP
 .IR ~/.config/dwim/openrouter.key ", " vercel.key ", " cerebras.key ", " endpoint.key

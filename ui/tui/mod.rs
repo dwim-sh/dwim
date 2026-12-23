@@ -15,6 +15,7 @@ mod welcome;
 use std::{
     env,
     error::Error,
+    io::{self, IsTerminal, Write},
     mem,
     path::{Path, PathBuf},
     sync::{
@@ -46,7 +47,7 @@ use crate::{
         report::{Need, Report, State},
         session::{self, Settings},
         tilde,
-        worker::{Reply, Request, Worker},
+        worker::{Reply, Request, ServerAction, Worker},
     },
 };
 
@@ -179,13 +180,90 @@ pub fn run(
     }
     // With no more messages to answer, and the turn in progress stopped,
     // the model's thread ends the transcript; while the model is still
-    // loading, there is no transcript to end.
+    // loading, there is no transcript to end. The screen is gone by the
+    // time the worker is taken from the app, so the question about the
+    // server is asked on the plain terminal.
     let ready = app.ready;
-    app.into_worker().finish(ready);
+    let provider = app.provider;
+    let mut worker = app.into_worker();
+    if let Some(true) = stop_server_on_exit(provider) {
+        stop_server(&mut worker);
+    }
+    worker.finish(ready);
     if let Some(path) = transcript {
         println!("Transcript in {}", tilde(&path));
     }
     result
+}
+
+/// Decides whether the local server is stopped when the shell exits.
+/// Nothing to decide where the session was not on a local server, or one
+/// that is gone already; otherwise the configuration says, which the
+/// first exit to find a server running asks and keeps. With no terminal
+/// to answer, as in a script, the server is left running.
+fn stop_server_on_exit(provider: Option<Kind>) -> Option<bool> {
+    if provider != Some(Kind::Local) {
+        return None;
+    }
+    // Nothing to decide where the session stopped it, or it went on its own.
+    crate::providers::dwim::running()?;
+    match Config::load() {
+        Ok(mut config) => {
+            if let Some(stop) = config.stop_server_on_exit() {
+                return Some(stop);
+            }
+            // The question goes to the terminal; with the output piped it
+            // would land in the pipe and leave nothing on screen to answer.
+            if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+                return Some(false);
+            }
+            println!("The dwim server keeps running after the shell exits.");
+            print!("Stop it when dwim exits? [y/N] ");
+            let _ = io::stdout().flush();
+            let mut answer = String::new();
+            if io::stdin().read_line(&mut answer).is_err() {
+                return Some(false);
+            }
+            let stop = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+            config.set_stop_server_on_exit(stop);
+            if let Err(e) = config.save() {
+                eprintln!("The answer is not kept: {e}");
+            }
+            Some(stop)
+        }
+        Err(e) => {
+            eprintln!("The configuration is not read: {e}");
+            Some(false)
+        }
+    }
+}
+
+/// Stops the local server, as `/server stop` does, and waits a while
+/// for the answer, which is printed on the plain terminal.
+fn stop_server(worker: &mut Worker) {
+    worker.send(Request::Server(ServerAction::Stop));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match worker.try_recv() {
+            Ok(Reply::Notice(notice)) => {
+                println!("{notice}");
+                return;
+            }
+            Ok(Reply::Error(error)) => {
+                eprintln!("The dwim server is not stopped: {error}");
+                return;
+            }
+            Ok(_) => continue,
+            Err(TryRecvError::Empty) => {
+                if Instant::now() >= deadline {
+                    eprintln!("The dwim server did not stop in time · it was not stopped");
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(TryRecvError::Disconnected) => return,
+        }
+    }
 }
 
 /// A key to a host, or the address of the user's own server, being typed
