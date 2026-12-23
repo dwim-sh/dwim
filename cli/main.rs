@@ -7,7 +7,7 @@ use std::error::Error;
 use dwim::ui::{config, session, tui};
 
 use crate::{
-    cmd::{bench, download, once, serve},
+    cmd::{bench, download, once, serve, version},
     config::Config,
     opts::{Command, Opts},
 };
@@ -25,10 +25,7 @@ fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
     let config = Config::load()?;
     let settings = opts.settings(&command, &config);
     match command {
-        Command::Version => {
-            println!("dwim {}", env!("CARGO_PKG_VERSION"));
-            Ok(())
-        }
+        Command::Version => version::run(),
         Command::Download => download::run(&settings),
         Command::Bench => bench::run(&settings),
         Command::Serve => serve::run(&settings),
