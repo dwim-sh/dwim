@@ -12,7 +12,8 @@ builds or pulls each task's image, starts its container, has the agent
 work in it, and runs the tests there. `dwim` runs in the container, where
 its tools see what the tests will, as agent.py has it; the model runs on
 this machine, in a `dwim` server this script starts and keeps running for
-the run, which the container reaches through its socket.
+the run, which the container asks over the network, at the address of
+the machine the container runs on.
 
     evals/terminalbench/run.py --task hello-world
     evals/terminalbench/run.py --limit 10
@@ -35,10 +36,12 @@ report to evals/results/ as well, to be kept in git. The same command
 again takes the run up where it stopped.
 
 The tasks run as root in their containers, with the network, and some
-are built from Dockerfiles that fetch what they need: run this in a
-virtual machine rather than on a machine you care about.
+are built from Dockerfiles that fetch what they need. For the containers
+to reach it, the server listens on every address this machine has, and
+answers whoever asks. Run this in a virtual machine rather than on a
+machine you care about.
 """
-import argparse, datetime, json, os, pathlib, platform, shutil, subprocess, sys, threading, time
+import argparse, datetime, json, os, pathlib, platform, shutil, socket, subprocess, sys, threading, time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 HERE = pathlib.Path(__file__).resolve().parent
@@ -51,11 +54,14 @@ DATASET = "terminal-bench/terminal-bench@4.1.0"
 # are newer, and the tasks' images are of those or later.
 GLIBC = "2.28"
 
-# Where the program, the server's socket's directory, and a Python for
-# `--tools python` are mounted in a task's container, as agent.py has them.
+# Where the program and a Python for `--tools python` are mounted in a
+# task's container, as agent.py has them.
 PROGRAM = "/opt/dwim/dwim"
-SOCKETS = "/run/dwim"
 PYTHON = "/opt/dwim/python"
+
+# The port the server listens on, which is the one `dwim` looks for a
+# server at.
+PORT = 3946
 
 # How long the server has to start listening, which it does before it
 # loads the model.
@@ -198,25 +204,21 @@ def manifest(args, binary):
 
 class Server:
     """The `dwim` server the containers' sessions are on, run from the
-    program they run, with its socket in a directory of its own: a short
-    path, since a socket's has to fit in 108 bytes, and one a container
-    can have mounted without the rest of the user's runtime directory. A
-    server exits after a while without a session, as it can between tasks
-    while an image builds, so it is started again whenever it exits until
-    the run is over."""
+    program they run, listening on every address this machine has: a
+    container reaches it at its gateway, which is this machine. A server
+    exits after a while without a session, as it can between tasks while
+    an image builds, so it is started again whenever it exits until the
+    run is over."""
 
     def __init__(self, binary, log, sessions):
         self.binary, self.log, self.sessions = binary, log, sessions
-        self.dir = pathlib.Path(f"/tmp/dwim-terminalbench-{os.getuid()}")
-        self.socket = f"dwim-{os.getuid()}.sock"
         self.process = None
         self.stopping = threading.Event()
 
     def start(self):
-        self.dir.mkdir(mode=0o700, exist_ok=True)
         self.spawn()
         deadline = time.monotonic() + LISTENING
-        while not (self.dir / self.socket).is_socket():
+        while not self.listening():
             if self.process.poll() is not None or time.monotonic() > deadline:
                 sys.exit(f"the dwim server did not start: see {self.log}")
             time.sleep(0.1)
@@ -226,9 +228,16 @@ class Server:
         with open(self.log, "a") as log:
             self.process = subprocess.Popen(
                 [self.binary, "--serve", "--sessions", str(self.sessions)],
-                env=os.environ | {"XDG_RUNTIME_DIR": str(self.dir)},
+                env=os.environ | {"DWIM_SERVER": f"0.0.0.0:{PORT}"},
                 stdin=subprocess.DEVNULL, stdout=log, stderr=log,
             )
+
+    def listening(self):
+        try:
+            socket.create_connection(("127.0.0.1", PORT), timeout=1).close()
+            return True
+        except OSError:
+            return False
 
     def watch(self):
         while not self.stopping.is_set():
@@ -241,9 +250,6 @@ class Server:
         if self.process and self.process.poll() is None:
             self.process.terminate()
             self.process.wait()
-
-    def mounts(self):
-        return [{"type": "bind", "source": str(self.dir), "target": SOCKETS}]
 
 
 def harbor(args, binary, run, server):
@@ -259,8 +265,7 @@ def harbor(args, binary, run, server):
         mounts = [{"type": "bind", "source": str(binary), "target": PROGRAM, "read_only": True}]
         kwargs = {"provider": args.provider, "args": args.dwim_args, "version": json.loads((run / "manifest.json").read_text())["agent"]["version"]}
         if server:
-            mounts += server.mounts()
-            kwargs["socket"] = server.socket
+            kwargs["port"] = PORT
         if args.endpoint:
             kwargs["endpoint"] = args.endpoint
         if args.python:
