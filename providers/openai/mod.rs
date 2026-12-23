@@ -31,8 +31,8 @@
 //! counted by what the provider said the last request took, with an
 //! estimate of what was added since.
 
-mod messages;
-mod stream;
+pub mod messages;
+pub mod stream;
 
 use std::{
     io::{BufReader, Read},

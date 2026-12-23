@@ -11,6 +11,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::model::{Chunk, Result, Tokenizer};
 
@@ -66,6 +67,13 @@ pub trait Format: Send + Sync {
     /// A reply already made as a turn: its text, and its tool calls as
     /// written, without the thought behind it.
     fn reply(&self, text: &str, calls: &[String]) -> Result<Vec<u32>>;
+
+    /// A call to the tool `name` with `arguments` as the model writes
+    /// one, which is how [`Format::reply`] takes a reply's calls: a JSON
+    /// object of the two, unless the format has a way of its own.
+    fn call(&self, name: &str, arguments: &Value) -> String {
+        json!({ "name": name, "arguments": arguments }).to_string()
+    }
 
     /// The opening of a reply, for the model to go on from: with the
     /// thought open, for it to think, or as the format opens a reply made

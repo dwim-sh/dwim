@@ -45,8 +45,10 @@ standard error.
 
 The model is loaded by a server, `dwim --serve`, which a session starts
 itself when none is listening and which exits after ten minutes without a
-session, so a second session, in another terminal, finds the model loaded
-and takes turns with the first. The weights are shared, and each session
+session or a request, so a second session, in another terminal, finds the
+model loaded and takes turns with the first. The server speaks the OpenAI
+chat completions API at `http://127.0.0.1:3946/v1`, or where `DWIM_SERVER`
+says, so `curl` or another agent can ask the model too. The weights are shared, and each session
 has its own key/value caches and recurrent states on the device, room for
 `--sessions` of them (two by default) allocated when the server starts.
 The server is the same binary as the
@@ -63,7 +65,7 @@ macOS).
 dwim has two sides that meet in `model`. The agent side is `harness`, the
 `tools` it calls, and the `providers` it asks for a reply. The engine side is
 `server`, `inference`, and `gpu`. Neither side imports the other: a provider
-reaches the dwim server over a Unix socket, so the agent builds and runs
+reaches the dwim server over HTTP, so the agent builds and runs
 without the transformer or a GPU. `model` is what both sides know of the
 model (the chat format, the tokenizer, its size), `sys` is what is asked of
 the operating system, and `cli` puts it all together.
@@ -250,9 +252,10 @@ evals/terminalbench/run.py --provider openrouter -- --model large
 Unlike in the SWE-bench runner, `dwim` runs in the task's container, since
 the tests look at the whole container and `dwim`'s tools have to see what
 they see. The model still runs here: the script starts a `dwim` server
-with room for `--workers` sessions and keeps it running for the run, and
-Harbor mounts the server's socket's directory and the program into each
-container. A session will only use a server of its own build, so the
+with room for `--workers` sessions and keeps it running for the run,
+listening on every address of the machine, and Harbor mounts the program
+into each container, where `DWIM_SERVER` names the container's gateway.
+A session will only use a server of its own build, so the
 containers run the very program the server runs from. It is built with
 [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild) for glibc
 2.28, which the tasks' images have or newer, so it needs that and zig as

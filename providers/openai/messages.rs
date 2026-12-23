@@ -18,14 +18,17 @@ pub const FRAMING: usize = 8;
 /// reply made since the user's last message carries its thought as `reasoning`.
 pub fn encode(chat: &Chat) -> (Vec<Value>, Vec<Value>) {
     let (system, tools) = declared(&chat.system);
-    let asked = chat
-        .turns
-        .iter()
-        .rposition(|turn| matches!(turn, Turn::User(_)));
+    (messages(&system, &chat.turns), tools)
+}
+
+/// The messages of the conversation that opens with `system`, as it is,
+/// and goes on with `turns`, as [`encode`] writes them.
+pub fn messages(system: &str, turns: &[Turn]) -> Vec<Value> {
+    let asked = turns.iter().rposition(|turn| matches!(turn, Turn::User(_)));
     let mut messages = vec![json!({ "role": "system", "content": system })];
     // The IDs of the calls of the last reply, for their results.
     let mut ids: Vec<String> = Vec::new();
-    for (n, turn) in chat.turns.iter().enumerate() {
+    for (n, turn) in turns.iter().enumerate() {
         match turn {
             Turn::User(message) => {
                 messages.push(json!({ "role": "user", "content": message }));
@@ -64,7 +67,7 @@ pub fn encode(chat: &Chat) -> (Vec<Value>, Vec<Value>) {
             }
         }
     }
-    (messages, tools)
+    messages
 }
 
 /// About how many tokens `turn` takes: its text at three bytes a token,

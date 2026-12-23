@@ -1,112 +1,36 @@
-//! What a client and the server say to each other, over a Unix socket:
-//! JSON, one message a line. A request is answered with a response, with
-//! what the server has to say in the meantime, such as a reply's pieces or
-//! how loading is going, streamed ahead of it. One connection holds one
-//! session, and makes one request at a time.
+//! What a dwim session and the server say to each other beside the OpenAI
+//! API the server speaks to everyone.
 //!
-//! A request for a reply carries the whole conversation, as a chat API's
-//! does, and nothing a client asks depends on what it asked before. The
-//! server keeps what its session has read of the conversation, and reads
-//! only what a request adds to it.
+//! A reply is asked for as anyone asks for one, with `POST
+//! /v1/chat/completions`, and streamed back as server-sent events. A
+//! session of dwim's own asks for more than that API has a place for, in a
+//! `dwim` field of the request, an [`Asked`], and is told more, in events
+//! of their own that carry a `dwim` field, a [`Said`]: how a prompt is
+//! being read, and what the reply came to, with where the conversation is
+//! after it. A request without the field gets none of them.
+//!
+//! The rest is under `/dwim`, as JSON:
+//!
+//! - `GET /dwim` is answered with a [`Welcome`]: who the server is.
+//! - `POST /dwim/retire` has the server go, and is answered with a
+//!   [`Retired`].
+//! - `POST /dwim/session` opens a session as an [`Open`] has it. The answer
+//!   is a stream of events, [`Said::Status`] while the model loads and then
+//!   [`Said::Opened`], that stays open for as long as the session does:
+//!   the session ends when its client hangs up.
+//! - `POST /dwim/measure` counts the tokens of a [`Measure`], and is
+//!   answered with a [`Count`].
+//! - `POST /dwim/interrupt` ends the reply being made for the session an
+//!   [`Interrupt`] names. The reply is answered as it would have been.
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Answer, Chat, Chunk, Generation, Reply, Sampling, Size, State, Turn};
-
-/// What a client asks of the server.
-#[derive(Debug, Deserialize, Serialize)]
-pub enum Request {
-    /// Who is calling: the build of dwim the client is. Answered with
-    /// [`Response::Welcome`] at once, whatever the server is doing.
-    Hello { build: String },
-    /// Asks the server to go: to give up its socket at once, so that
-    /// another can take it, and to exit as soon as it has no sessions.
-    /// Answered with [`Response::Retired`].
-    Retire,
-    /// Opens the connection's session: a conversation with the model,
-    /// sampled at `temperature`, or as the model's file recommends, with
-    /// `speculate` tokens drafted after each token picked. Answered with
-    /// [`Response::Opened`], once the model is loaded: nothing else the
-    /// connection asks is read until then.
-    Open {
-        temperature: Option<f32>,
-        speculate: usize,
-    },
-    /// Reads the conversation, without a reply to it: what the session has
-    /// not read of it yet, or all of it if it is not the conversation the
-    /// session has read, from the state saved after an earlier reading of
-    /// its system prompt where there is one, reporting
-    /// [`Status::Prompting`] as the prompt is read. Answered with
-    /// [`Response::Read`].
-    Read { chat: Chat },
-    /// How many tokens a turn takes when fed. Answered with
-    /// [`Response::Count`] at once, without waiting for the model.
-    Measure { turn: Turn },
-    /// Most tokens a plain answer to the message takes with its framing,
-    /// limited to `limit` tokens. Answered with [`Response::Count`] at
-    /// once.
-    AnswerTokens { message: String, limit: usize },
-    /// Replies to the conversation, which ends with a message from the
-    /// user or the results of tool calls, having read it as
-    /// [`Request::Read`] does: the reply's pieces are streamed as
-    /// [`Response::Chunk`]s, and then it is answered with
-    /// [`Response::Reply`].
-    Reply { chat: Chat, generation: Generation },
-    /// Has the model answer the message the conversation ends with
-    /// plainly, under `heads` in turn, each with its section's share of
-    /// at most `limit` tokens: the answer's text is streamed as
-    /// [`Response::Chunk`]s of text, and then it is answered with
-    /// [`Response::Answered`].
-    Answer {
-        chat: Chat,
-        heads: Vec<(String, usize)>,
-        limit: usize,
-        generation: Generation,
-    },
-    /// Ends the reply being generated for this connection early, as
-    /// breaking from the chunks does in this process. It is not answered:
-    /// the reply it ends is, as it would have been. Sent before the
-    /// request it ends was taken up, it ends the reply as it starts.
-    Interrupt,
-}
-
-/// What the server says back.
-#[derive(Debug, Deserialize, Serialize)]
-pub enum Response {
-    /// The answer to [`Request::Hello`].
-    Welcome(Welcome),
-    /// The answer to [`Request::Retire`]: how many sessions the server
-    /// has, which it exits after.
-    Retired { sessions: usize },
-    /// What the server is doing while a request waits: loading the model
-    /// when it is new, or serving another session. Sent ahead of a
-    /// request's answer, to every connection while the model loads.
-    Status(Status),
-    /// The answer to [`Request::Open`].
-    Opened(Opened),
-    /// A piece of the reply being generated.
-    Chunk(Piece),
-    /// The answer to [`Request::Read`]: where the conversation is.
-    Read(State),
-    /// The answer to [`Request::Measure`] and [`Request::AnswerTokens`].
-    Count(usize),
-    /// The answer to [`Request::Reply`]: the reply, its text as it was
-    /// streamed, which with its calls is the turn it adds to the
-    /// conversation, and where the conversation is after it.
-    Reply {
-        reply: Reply,
-        text: String,
-        state: State,
-    },
-    /// The answer to [`Request::Answer`].
-    Answered { answer: Answer, state: State },
-    /// The request failed, or could not be read.
-    Error { message: String },
-}
+use crate::model::{Answer, Reply, Sampling, Size, State, Turn};
 
 /// Who the server is: its build, its process, the model it has or is
 /// loading, the device it runs on, the context it was asked for, if it was
-/// asked for one, how many sessions it has room for, and how many it has.
+/// asked for one, how many sessions it has room for, how many it has, and
+/// how many requests it has answered that were no session's.
 ///
 /// A session reads this from a server of any build, to find out whether to
 /// replace it, so a field added to it has a default, for a server that
@@ -121,35 +45,105 @@ pub struct Welcome {
     #[serde(default)]
     pub room: usize,
     pub sessions: usize,
+    #[serde(default)]
+    pub guests: usize,
 }
 
-/// A session as opened: the device the model runs on, its size, the tokens
-/// a conversation has room for, and how its tokens are sampled.
+/// The answer to a retirement: how many sessions the server exits after.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Retired {
+    pub sessions: usize,
+}
+
+/// A session to open: a conversation with the model, sampled at
+/// `temperature`, or as the model's file recommends, with `speculate`
+/// tokens drafted after each token picked.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Open {
+    pub temperature: Option<f32>,
+    pub speculate: usize,
+}
+
+/// A session as opened: the number its requests name it by, the device the
+/// model runs on, its size, the tokens a conversation has room for, and
+/// how its tokens are sampled.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Opened {
+    pub session: usize,
     pub device: String,
     pub size: Size,
     pub capacity: usize,
     pub sampling: Sampling,
 }
 
-/// A piece of a reply, as [`crate::model::Chunk`] has it, owned.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub enum Piece {
-    Thought(String),
-    Text(String),
-    Token,
+/// What a session asks of a reply beside what the OpenAI API carries, as
+/// the `dwim` field of its request.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct Asked {
+    /// The session the request is of, which the model reads the
+    /// conversation into. Without one, the request is anyone's.
+    pub session: Option<usize>,
+    /// Tokens of the context kept free: the reply stops short of them.
+    #[serde(default)]
+    pub reserve: usize,
+    /// Most tokens a thought may run to, if they are limited, and what is
+    /// written to close a thought ended early.
+    #[serde(default)]
+    pub thought_limit: Option<usize>,
+    #[serde(default)]
+    pub closing: Option<String>,
+    /// The heads a plain answer is written under, each with its section's
+    /// share of the request's `max_tokens`, if the request is for a plain
+    /// answer and not a reply.
+    #[serde(default)]
+    pub heads: Option<Vec<(String, usize)>>,
 }
 
-impl Piece {
-    /// `chunk`, owned.
-    pub fn of(chunk: Chunk) -> Self {
-        match chunk {
-            Chunk::Thought(text) => Piece::Thought(text.to_string()),
-            Chunk::Text(text) => Piece::Text(text.to_string()),
-            Chunk::Token => Piece::Token,
-        }
-    }
+/// What the server tells a session beside the reply's pieces, as the
+/// `dwim` field of an event.
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
+pub enum Said {
+    /// What the server is doing while a request waits: loading the model
+    /// when it is new, reading a prompt, or serving another session.
+    Status(Status),
+    /// The session is open.
+    Opened(Opened),
+    /// The conversation was read without a reply to it, as a request with
+    /// `max_tokens` of 0 asks: where it is.
+    Read(State),
+    /// What a reply came to: the reply, with its calls as the model wrote
+    /// them, its text as it was streamed, which with the calls is the turn
+    /// the reply adds to the conversation, and where the conversation is
+    /// after it.
+    Reply {
+        reply: Reply,
+        text: String,
+        state: State,
+    },
+    /// What a plain answer came to.
+    Answered { answer: Answer, state: State },
+}
+
+/// What to count the tokens of.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub enum Measure {
+    /// A turn, as it takes them when fed.
+    Turn(Turn),
+    /// A plain answer to `message` with its framing, at most, if it is
+    /// limited to `limit` tokens.
+    Answer { message: String, limit: usize },
+}
+
+/// A number of tokens.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Count {
+    pub tokens: usize,
+}
+
+/// The session whose reply is to end early.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Interrupt {
+    pub session: usize,
 }
 
 /// What the server is doing while a request waits.
@@ -172,8 +166,8 @@ pub enum Status {
     /// The model is reading a system prompt: how many of its tokens so
     /// far, out of how many.
     Prompting { read: usize, total: usize },
-    /// The model is busy with another session's request, and this one
-    /// waits its turn.
+    /// The model is busy with another's request, and this one waits its
+    /// turn.
     Busy,
     /// The server running is not as the session asks for, so the session
     /// asks it to go, to start another. The session tells itself this; a

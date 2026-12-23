@@ -15,4 +15,4 @@ pub use darwin::{browser, clipboard, memory};
 #[cfg(not(target_vendor = "apple"))]
 pub use linux::{browser, clipboard, memory};
 
-pub use unix::{dirs, fs, mmap, net, process, terminal, user};
+pub use unix::{dirs, fs, mmap, process, terminal, user};

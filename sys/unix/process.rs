@@ -111,6 +111,14 @@ pub fn alive(pid: u32) -> bool {
     !refused || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
+/// Returns whether a process with `pid` exists and is another user's:
+/// one this user may not signal.
+pub fn foreign(pid: u32) -> bool {
+    // SAFETY: signal 0 sends nothing; it only checks that `pid` exists.
+    let refused = unsafe { libc::kill(pid as libc::pid_t, 0) } != 0;
+    refused && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 /// Installs [`ended`] for each signal of [`ENDING`] that has no handler
 /// of its own, to run once.
 fn handle_ending() {

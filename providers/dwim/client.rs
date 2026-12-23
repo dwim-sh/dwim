@@ -1,88 +1,202 @@
-//! The model as the server has it, reached over a connection to the
-//! server: a [`Provider`], asked with the whole conversation each time.
+//! The model as the dwim server has it, reached over HTTP: a
+//! [`Provider`], asked with the whole conversation each time, in the
+//! OpenAI chat completions API the server speaks to everyone, with what a
+//! session of dwim's own asks and is told beside, as
+//! [`crate::server::protocol`] has it.
+//!
+//! The system prompt goes as the harness wrote it, with the tools declared
+//! in it: the server's model reads it as it is, so nothing is taken out of
+//! it to be declared apart, as it is for a host. What the server can do
+//! and a host cannot is asked of it: a thought is held to its limit where
+//! it is made, a plain answer is written under its heads, and tokens are
+//! counted, not estimated.
 
 use std::{
-    error::Error,
-    io::{self, BufRead, BufReader, Write},
-    net::Shutdown,
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{Shutdown, TcpStream},
     ops::ControlFlow,
-    path::Path,
+    time::Duration,
 };
+
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use ureq::Agent;
 
 use crate::{
     model::{Answer, Chat, Chunk, Generation, Result, Sampling, Size, State, Turn},
-    providers::{Completion, Kind, Provider},
-    server::{
-        build,
-        protocol::{Opened, Piece, Request, Response, Status, Welcome},
+    providers::{
+        Completion, Kind, Provider,
+        openai::{
+            messages::messages,
+            stream::{self, Thinking},
+        },
     },
-    sys::net::Stream,
+    server::{
+        self,
+        protocol::{
+            Asked, Count, Interrupt, Measure, Open, Opened, Retired, Said, Status, Welcome,
+        },
+    },
 };
 
-/// A connection to the server, before a session is opened on it.
-pub struct Connection {
-    reader: BufReader<Stream>,
-    writer: Stream,
+/// Longest the server has to take a connection, and to answer what it
+/// answers without the model: who it is, and a count of tokens.
+const REACHING: Duration = Duration::from_secs(5);
+const ASKING: Duration = Duration::from_secs(30);
+
+/// What the server is called where a failure of its stream is told.
+const NAME: &str = "dwim server";
+
+/// Where a dwim server is, and how it is asked.
+#[derive(Clone)]
+pub struct Address {
+    /// The server's host and port.
+    at: String,
+    agent: Agent,
 }
 
-impl Connection {
-    /// Connects to the server listening at `path`.
-    pub fn connect(path: &Path) -> io::Result<Self> {
-        let writer = Stream::connect(path)?;
-        let reader = BufReader::new(writer.try_clone()?);
-        Ok(Self { reader, writer })
+impl Address {
+    /// The server at `at`, a host and a port.
+    pub fn new(at: &str) -> Self {
+        // The server is asked itself, whatever proxy the environment
+        // names for the rest of the network.
+        let agent = Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_connect(Some(REACHING))
+            .proxy(None)
+            .build()
+            .new_agent();
+        Self {
+            at: at.to_string(),
+            agent,
+        }
+    }
+
+    /// The server this machine's sessions are on, as
+    /// [`server::address`] has it.
+    pub fn local() -> Self {
+        Self::new(&server::address())
+    }
+
+    /// The host and the port.
+    pub fn at(&self) -> &str {
+        &self.at
+    }
+
+    /// Whether the server is on this machine, where a session may start
+    /// it.
+    pub fn is_here(&self) -> bool {
+        let host = self
+            .at
+            .rsplit_once(':')
+            .map_or(self.at.as_str(), |(host, _)| host);
+        matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "0.0.0.0")
+    }
+
+    /// Whether anything takes a connection at the address, a dwim server
+    /// or not.
+    pub fn answers(&self) -> bool {
+        TcpStream::connect(self.reached()).is_ok()
     }
 
     /// Asks the server who it is.
-    pub fn hello(&mut self) -> Result<Welcome> {
-        match self.call(&Request::Hello { build: build() }, |_| {
-            ControlFlow::Continue(())
-        })? {
-            Response::Welcome(welcome) => Ok(welcome),
-            other => Err(unexpected(&other)),
-        }
+    pub fn hello(&self) -> Result<Welcome> {
+        let response = self
+            .agent
+            .get(self.url("/dwim"))
+            .config()
+            .timeout_global(Some(REACHING))
+            .build()
+            .call()?;
+        answer(response)
     }
 
     /// Asks the server to go, and returns how many sessions it exits
     /// after.
-    pub fn retire(&mut self) -> Result<usize> {
-        match self.call(&Request::Retire, |_| ControlFlow::Continue(()))? {
-            Response::Retired { sessions } => Ok(sessions),
-            other => Err(unexpected(&other)),
-        }
+    pub fn retire(&self) -> Result<usize> {
+        let retired: Retired = self.ask("/dwim/retire", &json!({}))?;
+        Ok(retired.sessions)
     }
 
-    /// Opens the session: a conversation with the model, sampled at
+    /// Opens a session: a conversation with the model, sampled at
     /// `temperature` or as the model's file recommends, drafting
     /// `speculate` tokens after each token picked. Waits for the model to
-    /// load if it is loading, reporting how that goes to `on_status`.
+    /// load if it is loading, reporting how that goes to `on_status`. The
+    /// session lasts as long as the connection it is opened on, which the
+    /// client holds.
     pub fn open(
-        mut self,
+        self,
         temperature: Option<f32>,
         speculate: usize,
         mut on_status: impl FnMut(Status),
     ) -> Result<Client> {
-        let request = Request::Open {
+        let open = serde_json::to_vec(&Open {
             temperature,
             speculate,
-        };
-        let opened = match self.call(&request, |response| {
-            if let Response::Status(status) = response {
-                on_status(status.clone());
+        })?;
+        let mut held = TcpStream::connect(self.reached())
+            .map_err(|e| format!("the dwim server at {} does not answer: {e}", self.at))?;
+        let _ = held.set_nodelay(true);
+        write!(
+            held,
+            "POST /dwim/session HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            self.at,
+            open.len()
+        )?;
+        held.write_all(&open)?;
+        let mut reader = BufReader::new(held.try_clone()?);
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        let streamed = line.split_whitespace().nth(1) == Some("200");
+        let mut length = 0;
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 || line.trim().is_empty() {
+                break;
             }
-            ControlFlow::Continue(())
-        })? {
-            Response::Opened(opened) => opened,
-            other => return Err(unexpected(&other)),
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap_or(0);
+            }
+        }
+        if !streamed {
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body)?;
+            return Err(refusal(&String::from_utf8_lossy(&body)).into());
+        }
+        let opened = loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                return Err("the dwim server hung up".into());
+            }
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let event: Value = serde_json::from_str(data.trim())?;
+            if let Some(error) = event.get("error") {
+                return Err(error["message"]
+                    .as_str()
+                    .unwrap_or("the dwim server refused the session")
+                    .into());
+            }
+            match serde_json::from_value(event["dwim"].clone()) {
+                Ok(Said::Status(status)) => on_status(status),
+                Ok(Said::Opened(opened)) => break opened,
+                _ => {}
+            }
         };
         let Opened {
+            session,
             device,
             size,
             capacity,
             sampling,
         } = opened;
         Ok(Client {
-            connection: self,
+            address: self,
+            held,
+            session,
             device,
             size,
             capacity,
@@ -91,58 +205,61 @@ impl Connection {
         })
     }
 
-    /// Writes a request and reads what comes back until its answer, passing
-    /// what comes ahead of the answer to `on`: when `on` breaks, the server
-    /// is asked to end the reply early, and what else comes ahead of the
-    /// answer is dropped. An error the server answers with is returned as
-    /// one.
-    fn call(
-        &mut self,
-        request: &Request,
-        mut on: impl FnMut(&Response) -> ControlFlow<()>,
-    ) -> Result<Response> {
-        self.write(request)?;
-        let mut interrupted = false;
-        loop {
-            let response = self.read()?;
-            match response {
-                Response::Status(_) | Response::Chunk(_) => {
-                    if !interrupted && on(&response).is_break() {
-                        interrupted = true;
-                        self.write(&Request::Interrupt)?;
-                    }
-                }
-                Response::Error { message } => return Err(message.into()),
-                response => return Ok(response),
-            }
-        }
+    /// Asks `path` of the server with `body`, for what it answers at once.
+    fn ask<T: DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T> {
+        let response = self
+            .agent
+            .post(self.url(path))
+            .header("Content-Type", "application/json")
+            .config()
+            .timeout_global(Some(ASKING))
+            .build()
+            .send(serde_json::to_string(body)?)?;
+        answer(response)
     }
 
-    fn write(&mut self, request: &Request) -> Result<()> {
-        let mut line = serde_json::to_vec(request)?;
-        line.push(b'\n');
-        self.writer.write_all(&line)?;
-        Ok(())
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.reached())
     }
 
-    fn read(&mut self) -> Result<Response> {
-        let mut line = String::new();
-        if self.reader.read_line(&mut line)? == 0 {
-            return Err("the dwim server hung up".into());
+    /// The address as a connection is made to it: this machine, where the
+    /// address is the one a server listens at on every interface.
+    fn reached(&self) -> String {
+        match self.at.strip_prefix("0.0.0.0:") {
+            Some(port) => format!("127.0.0.1:{port}"),
+            None => self.at.clone(),
         }
-        Ok(serde_json::from_str(&line)?)
     }
 }
 
-fn unexpected(response: &Response) -> Box<dyn Error> {
-    format!("unexpected response from the dwim server: {response:?}").into()
+/// What the server answered, read as the type asked for, or what it said
+/// was wrong.
+fn answer<T: DeserializeOwned>(response: ureq::http::Response<ureq::Body>) -> Result<T> {
+    let answered = response.status().is_success();
+    let text = response.into_body().read_to_string()?;
+    if !answered {
+        return Err(refusal(&text).into());
+    }
+    Ok(serde_json::from_str(&text)
+        .map_err(|e| format!("unexpected answer from the dwim server: {e}"))?)
 }
 
-/// A session on the dwim server, held over a connection to it. The server
-/// keeps what the session has read of a conversation, so a request that
-/// goes on from the last costs only what it adds.
+/// What a refusal says is wrong, as the server words it.
+fn refusal(text: &str) -> String {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|body| Some(body["error"]["message"].as_str()?.to_string()))
+        .unwrap_or_else(|| "what answers is not a dwim server".to_string())
+}
+
+/// A session on the dwim server. The server keeps what the session has
+/// read of a conversation, so a request that goes on from the last costs
+/// only what it adds, and keeps the session for as long as the connection
+/// it was opened on is held.
 pub struct Client {
-    connection: Connection,
+    address: Address,
+    held: TcpStream,
+    session: usize,
     device: String,
     size: Size,
     capacity: usize,
@@ -155,7 +272,7 @@ impl Client {
     /// Ends the session: the server is told it is over, and whatever is
     /// asked of it after fails.
     pub fn close(&mut self) {
-        let _ = self.connection.writer.shutdown(Shutdown::Both);
+        let _ = self.held.shutdown(Shutdown::Both);
     }
 
     /// The name of the device the model runs on.
@@ -169,34 +286,71 @@ impl Client {
     }
 
     /// Has `on_status` told what the server is doing while a request of
-    /// this session's waits: that the model is busy with another session's.
+    /// this session's waits: that the model is busy with another's.
     pub fn on_status(&mut self, on_status: impl FnMut(Status) + Send + 'static) {
         self.on_status = Box::new(on_status);
     }
 
-    /// Makes a request, as [`Connection::call`] does, telling `on_status`
-    /// when the session waits for another's request.
-    fn call(
-        &mut self,
-        request: &Request,
-        mut on: impl FnMut(&Response) -> ControlFlow<()>,
-    ) -> Result<Response> {
-        let on_status = &mut self.on_status;
-        self.connection.call(request, |response| {
-            if let Response::Status(Status::Busy) = response {
-                on_status(Status::Busy);
-                return ControlFlow::Continue(());
-            }
-            on(response)
-        })
+    /// What the session asks of a reply made as `generation` has it.
+    fn asked(&self, generation: &Generation) -> Asked {
+        Asked {
+            session: Some(self.session),
+            reserve: generation.reserve,
+            thought_limit: generation.thought_limit,
+            closing: generation.closing.clone(),
+            heads: None,
+        }
     }
 
-    /// Makes a request answered with a count.
-    fn count(&mut self, request: &Request) -> Result<usize> {
-        match self.call(request, |_| ControlFlow::Continue(()))? {
-            Response::Count(count) => Ok(count),
-            other => Err(unexpected(&other)),
+    /// Asks for a reply with `body`, a chat completions request, showing
+    /// `on_chunk` the reply as it streams and `on_progress` how the
+    /// reading of a prompt goes, and returns what the server says the
+    /// reply came to. When `on_chunk` breaks, the server is asked to end
+    /// the reply early, and what else comes of it is dropped: the server
+    /// says what it came to regardless, which is what it keeps of it.
+    fn complete(
+        &mut self,
+        body: &Value,
+        on_chunk: &mut dyn FnMut(Chunk) -> ControlFlow<()>,
+        on_progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<Said> {
+        let Self {
+            address,
+            session,
+            on_status,
+            ..
+        } = self;
+        let response = address
+            .agent
+            .post(address.url("/v1/chat/completions"))
+            .header("Content-Type", "application/json")
+            .send(body.to_string())
+            .map_err(|e| format!("the dwim server at {} does not answer: {e}", address.at))?;
+        if !response.status().is_success() {
+            return Err(refusal(&response.into_body().read_to_string()?).into());
         }
+        let mut came = None;
+        let mut on_said = |said: Said| match said {
+            Said::Status(Status::Busy) => on_status(Status::Busy),
+            Said::Status(Status::Prompting { read, total }) => on_progress(read, total),
+            Said::Status(_) | Said::Opened(_) => {}
+            said => came = Some(said),
+        };
+        let mut events = Events {
+            inner: BufReader::new(response.into_body().into_reader()),
+            line: Vec::new(),
+            at: 0,
+            on_said: &mut on_said,
+        };
+        let outcome = stream::read(&mut events, NAME, Thinking::Apart, on_chunk).map_err(|e| {
+            let said = e.message.strip_prefix(NAME).unwrap_or(&e.message);
+            said.trim_start_matches(": ").to_string()
+        })?;
+        if outcome.interrupted {
+            address.ask::<Value>("/dwim/interrupt", &Interrupt { session: *session })?;
+        }
+        io::copy(&mut events, &mut io::sink())?;
+        came.ok_or_else(|| "the dwim server hung up".into())
     }
 }
 
@@ -222,26 +376,31 @@ impl Provider for Client {
     }
 
     fn measure(&mut self, turn: &Turn) -> Result<usize> {
-        self.count(&Request::Measure { turn: turn.clone() })
+        let count: Count = self
+            .address
+            .ask("/dwim/measure", &Measure::Turn(turn.clone()))?;
+        Ok(count.tokens)
     }
 
     fn answer_tokens(&mut self, message: &str, limit: usize) -> Result<usize> {
-        self.count(&Request::AnswerTokens {
+        let measure = Measure::Answer {
             message: message.to_string(),
             limit,
-        })
+        };
+        let count: Count = self.address.ask("/dwim/measure", &measure)?;
+        Ok(count.tokens)
     }
 
     fn read(&mut self, chat: &Chat, on_progress: &mut dyn FnMut(usize, usize)) -> Result<State> {
-        let request = Request::Read { chat: chat.clone() };
-        let response = self.call(&request, |response| {
-            if let Response::Status(Status::Prompting { read, total }) = response {
-                on_progress(*read, *total);
-            }
-            ControlFlow::Continue(())
-        })?;
-        match response {
-            Response::Read(state) => Ok(state),
+        let body = json!({
+            "messages": messages(&chat.system, &chat.turns),
+            "stream": true,
+            // No reply: the conversation is read, and that is all.
+            "max_tokens": 0,
+            "dwim": self.asked(&Generation::default()),
+        });
+        match self.complete(&body, &mut |_| ControlFlow::Continue(()), on_progress)? {
+            Said::Read(state) => Ok(state),
             other => Err(unexpected(&other)),
         }
     }
@@ -252,16 +411,13 @@ impl Provider for Client {
         generation: &Generation,
         on_chunk: &mut dyn FnMut(Chunk) -> ControlFlow<()>,
     ) -> Result<Completion> {
-        let request = Request::Reply {
-            chat: chat.clone(),
-            generation: generation.clone(),
-        };
-        let response = self.call(&request, |response| match response {
-            Response::Chunk(piece) => on_chunk(piece.chunk()),
-            _ => ControlFlow::Continue(()),
-        })?;
-        match response {
-            Response::Reply { reply, text, state } => Ok(Completion {
+        let body = json!({
+            "messages": messages(&chat.system, &chat.turns),
+            "stream": true,
+            "dwim": self.asked(generation),
+        });
+        match self.complete(&body, on_chunk, &mut |_, _| {})? {
+            Said::Reply { reply, text, state } => Ok(Completion {
                 reply,
                 text,
                 // The server's model has read the thought already, and
@@ -281,32 +437,79 @@ impl Provider for Client {
         generation: &Generation,
         on_text: &mut dyn FnMut(&str) -> ControlFlow<()>,
     ) -> Result<(Answer, State)> {
-        let request = Request::Answer {
-            chat: chat.clone(),
-            heads: heads
-                .iter()
-                .map(|(head, share)| (head.to_string(), *share))
-                .collect(),
-            limit,
-            generation: generation.clone(),
-        };
-        let response = self.call(&request, |response| match response {
-            Response::Chunk(Piece::Text(text)) => on_text(text),
+        let heads = heads
+            .iter()
+            .map(|(head, share)| (head.to_string(), *share))
+            .collect();
+        let body = json!({
+            "messages": messages(&chat.system, &chat.turns),
+            "stream": true,
+            "max_tokens": limit,
+            "dwim": Asked { heads: Some(heads), ..self.asked(generation) },
+        });
+        let mut on_chunk = |chunk: Chunk| match chunk {
+            Chunk::Text(text) => on_text(text),
             _ => ControlFlow::Continue(()),
-        })?;
-        match response {
-            Response::Answered { answer, state } => Ok((answer, state)),
+        };
+        match self.complete(&body, &mut on_chunk, &mut |_, _| {})? {
+            Said::Answered { answer, state } => Ok((answer, state)),
             other => Err(unexpected(&other)),
         }
     }
 }
 
-impl Piece {
-    fn chunk(&self) -> Chunk<'_> {
-        match self {
-            Piece::Thought(text) => Chunk::Thought(text),
-            Piece::Text(text) => Chunk::Text(text),
-            Piece::Token => Chunk::Token,
+fn unexpected(said: &Said) -> Box<dyn std::error::Error> {
+    format!("unexpected answer from the dwim server: {said:?}").into()
+}
+
+/// The events of a reply's stream, without the ones that are a session's
+/// alone: those are taken out as they come and given to `on_said`, and the
+/// rest is read as any chat completions stream is.
+struct Events<'a, R> {
+    inner: R,
+    /// The line being read out, and how far into it the reading is.
+    line: Vec<u8>,
+    at: usize,
+    on_said: &'a mut dyn FnMut(Said),
+}
+
+impl<R: BufRead> Events<'_, R> {
+    /// What the server says to a session in `line`, if the line is such an
+    /// event.
+    fn said(line: &[u8]) -> Option<Said> {
+        let data = line.strip_prefix(b"data:")?;
+        let event: Value = serde_json::from_slice(data).ok()?;
+        serde_json::from_value(event.get("dwim")?.clone()).ok()
+    }
+}
+
+impl<R: BufRead> BufRead for Events<'_, R> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        while self.at >= self.line.len() {
+            self.line.clear();
+            self.at = 0;
+            if self.inner.read_until(b'\n', &mut self.line)? == 0 {
+                break;
+            }
+            if let Some(said) = Self::said(&self.line) {
+                (self.on_said)(said);
+                self.line.clear();
+            }
         }
+        Ok(&self.line[self.at..])
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.at = (self.at + amount).min(self.line.len());
+    }
+}
+
+impl<R: BufRead> Read for Events<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let ready = self.fill_buf()?;
+        let amount = ready.len().min(buffer.len());
+        buffer[..amount].copy_from_slice(&ready[..amount]);
+        self.consume(amount);
+        Ok(amount)
     }
 }

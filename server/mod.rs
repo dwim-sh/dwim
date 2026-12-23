@@ -1,33 +1,41 @@
-//! The server that has the model, and the sessions on it.
+//! The server that has the model, and the conversations on it.
 //!
 //! The model takes most of the memory a machine has, so one process loads
-//! it, and every `dwim` session is a client of that process over a Unix
-//! socket: `dwim` starts the server itself when none is running, and the
-//! server exits once it has gone a while without a session. The harness,
-//! the tools, and the terminal stay in the client; the server has the
-//! model, the sampling, and each session's conversation with it, as a
-//! [`Local`], and speaks the [`protocol`].
+//! it, and speaks the OpenAI chat completions API over HTTP to whoever
+//! asks: a `dwim` session, which starts the server itself when none is
+//! running, or any other program that speaks the API. The harness, the
+//! tools, and the terminal stay in the client; the server has the model,
+//! the sampling, and each conversation with it, as a [`Local`].
 //!
 //! A request carries the whole conversation, and the server answers it
-//! from what it is asked alone, as a chat API does. What a session has
-//! read of a conversation stays in its sequence, so a request that goes on
-//! from it costs only what it adds: the server reads the turns that are
-//! new, and reads the conversation over, from the state saved after its
-//! system prompt, only when it is not the one the session has read.
+//! from what it is asked alone. What the model has read of a conversation
+//! stays in its sequence, so a request that goes on from it costs only
+//! what it adds: the server reads the turns that are new, and reads the
+//! conversation over, from the state saved after its system prompt, only
+//! when it is not the one the sequence has read.
 //!
-//! The model's weights are shared, and each session has a sequence of its
-//! own on the device: its key/value caches, its linear layers' recurrent
-//! states, and what the drafter carries over. The server allocates as many
-//! sequences as it has room for sessions when it starts, and a session
-//! takes one when it opens and gives it back when it closes; a session
-//! that finds none free is refused. Changing from one session's sequence to
-//! another's copies nothing.
+//! The model's weights are shared, and each conversation has a sequence of
+//! its own on the device: its key/value caches, its linear layers'
+//! recurrent states, and what the drafter carries over. The server
+//! allocates as many sequences as it has room for when it starts. A `dwim`
+//! session takes one when it opens and keeps it until it closes, which is
+//! when its client hangs up the connection the session was opened on; a
+//! session that finds none free is refused. A request that is of no
+//! session is a guest's: it is answered on the sequence that has read the
+//! most of its conversation, or on one that is free, or else on the one a
+//! guest used the longest ago. Sessions come first: one that opens with no
+//! sequence free takes a guest's. Changing from one sequence to another
+//! copies nothing.
 //!
 //! Requests are served one at a time, in the order they arrive, each whole,
-//! so sessions take turns with the model at reply granularity. The ones
-//! that need no model, such as measuring a turn, are answered at once, by
-//! the thread that reads the connection.
+//! so conversations take turns with the model at reply granularity. The
+//! ones that need no model, such as measuring a turn, are answered at
+//! once, by the thread that reads the connection.
+//!
+//! What a session asks and is told beside the API is in [`protocol`].
 
+pub mod http;
+pub mod openai;
 pub mod protocol;
 
 use std::{
@@ -36,40 +44,54 @@ use std::{
     env,
     error::Error,
     fs,
-    io::{self, BufRead, BufReader, Lines, Write},
+    io::{self, BufReader, Read},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     ops::ControlFlow,
-    path::{Path, PathBuf},
     process,
     rc::Rc,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread,
-    time::{Duration, UNIX_EPOCH},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
+
+use serde_json::{Map, Value, json};
 
 use crate::{
     inference::{LanguageModel, Local, Sampler},
-    model::{Chat, Chunk, Format, Generation, Session, Size, State, Turn},
-    server::protocol::{Opened, Piece, Request, Response, Status, Welcome},
-    sys::{
-        self,
-        net::{Listener, Stream},
+    model::{Chat, Chunk, Format, Generation, Model, Session, Size, State, Stats, Turn},
+    server::{
+        http::{Answer, Refused, Request},
+        openai::{Named, Usage},
+        protocol::{Count, Interrupt, Measure, Open, Opened, Retired, Said, Status, Welcome},
     },
 };
 
-/// How long the server goes without a session before it exits, by
-/// default: long enough that a session started soon after the last ended
-/// finds the model loaded.
+/// How long the server goes without a session or a request before it
+/// exits, by default: long enough that a session started soon after the
+/// last ended finds the model loaded.
 pub const IDLE: Duration = Duration::from_secs(10 * 60);
 
-/// Where the server listens: in the user's runtime directory, or the
-/// temporary directory where there is none, named for the user.
-pub fn socket_path() -> PathBuf {
-    let dir = sys::dirs::runtime().unwrap_or_else(env::temp_dir);
-    dir.join(format!("dwim-{}.sock", sys::user::id()))
+/// The port the server listens on unless told another.
+pub const PORT: u16 = 3946;
+
+/// Longest a client has to send its request once it has connected, and to
+/// take what is written to it: one that does neither is gone, and the
+/// model is not kept waiting on it.
+const ASKING: Duration = Duration::from_secs(30);
+const WRITING: Duration = Duration::from_secs(30);
+
+/// Where the server is, as `host:port`: where `dwim --serve` listens, and
+/// where a session looks for it. On this machine alone, at [`PORT`], unless
+/// `DWIM_SERVER` says otherwise.
+pub fn address() -> String {
+    env::var("DWIM_SERVER")
+        .ok()
+        .filter(|address| !address.trim().is_empty())
+        .unwrap_or_else(|| format!("127.0.0.1:{PORT}"))
 }
 
 /// Which build of dwim this is: its version, and the size and the
@@ -100,77 +122,111 @@ pub struct Hello {
     pub room: usize,
 }
 
-/// A connection, as the threads share it: where its responses are written,
+/// A connection, as the threads share it: where its request is answered,
 /// and whether the reply being generated for it is to end early.
 #[derive(Clone)]
 struct Peer {
-    writer: Arc<Mutex<Stream>>,
+    answer: Arc<Mutex<Answer>>,
     interrupted: Arc<AtomicBool>,
 }
 
 impl Peer {
-    /// Writes a response, a line of JSON.
-    fn write(&self, response: &Response) -> io::Result<()> {
-        let mut line = serde_json::to_vec(response)?;
-        line.push(b'\n');
-        self.writer
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .write_all(&line)
+    fn new(stream: TcpStream) -> Self {
+        Self {
+            answer: Arc::new(Mutex::new(Answer::new(stream))),
+            interrupted: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn answer(&self) -> MutexGuard<'_, Answer> {
+        self.answer.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Tells a session what the API has no place for, as an event.
+    fn said(&self, said: &Said) -> io::Result<()> {
+        self.answer().event(&json!({ "dwim": said }))
+    }
+
+    /// Answers that the request failed, and ends the answer.
+    fn fail(&self, status: u16, message: &str) {
+        let _ = self.answer().error(status, message);
     }
 }
 
-/// A connection, as the thread that reads it has it: its number, the
-/// requests yet to be read from it, and where they are answered.
-struct Reader {
-    id: usize,
-    lines: Lines<BufReader<Stream>>,
-    peer: Peer,
-    inner: Arc<Inner>,
-    inbox: Sender<(usize, Message)>,
+/// What a connection's thread sends the model's thread.
+enum Message {
+    /// A client asked for a session, on the connection numbered `id`,
+    /// which is the session's number from then on.
+    Open { id: usize, peer: Peer, open: Open },
+    /// The connection a session was opened on is gone, and the session
+    /// with it.
+    Closed(usize),
+    /// A request for a reply, as its body.
+    Reply { id: usize, peer: Peer, body: Value },
+    /// The server was asked to go, and is to look whether it may.
+    Wake,
 }
 
-/// What a connection's reader sends the model's thread.
-enum Message {
-    /// The client asked for a session. The connection comes with it: the
-    /// model's thread answers, and has it read on from there.
-    Open {
-        connection: Reader,
-        temperature: Option<f32>,
-        speculate: usize,
-    },
-    /// A request of the connection's session.
-    Request(Request),
-    /// The connection is gone.
-    Closed,
+/// What the model is once it is loaded, as the connections' threads need
+/// it: its chat format, and the tokens a conversation has room for.
+struct Loaded {
+    format: Arc<dyn Format>,
+    capacity: usize,
 }
 
 /// What every thread of the server shares.
 struct Inner {
-    path: PathBuf,
+    /// Where the server's own threads reach it.
+    address: SocketAddr,
     hello: Hello,
     build: String,
+    loaded: OnceLock<Loaded>,
+    /// The connections the sessions were opened on, by their numbers.
     peers: Mutex<HashMap<usize, Peer>>,
-    /// How many sessions are open.
+    /// How many sessions are open, and how many requests that were no
+    /// session's have been answered.
     sessions: AtomicUsize,
-    /// Whose request the model is on, if any.
+    guests: AtomicUsize,
+    /// The connection whose request the model is on, if any.
     serving: Mutex<Option<usize>>,
     /// Whether the server was asked to go.
     retiring: AtomicBool,
 }
 
-/// A session as the server has it: the conversation on the model, and what
-/// of a conversation the model has read into it, if anything, which the
-/// next request is read on from.
+/// A conversation as the server has it: the model's sequence for it, and
+/// what of a conversation the model has read into it, if anything, which
+/// the next request is read on from.
 struct Served {
     session: Local<Shared>,
     read: Option<Chat>,
 }
 
-/// The server: listening on its socket, with the model loading or loaded.
+/// A conversation that is no session's, and when it was last asked.
+struct Guest {
+    served: Served,
+    used: Instant,
+}
+
+/// Why a request was not answered: the status that says so, and what was
+/// wrong.
+struct Failed(u16, String);
+
+impl Failed {
+    /// The request is at fault: it is refused whenever it is made.
+    fn wrong(e: impl ToString) -> Self {
+        Self(400, e.to_string())
+    }
+
+    /// The server has no sequence for the request now.
+    fn full(e: impl ToString) -> Self {
+        Self(503, e.to_string())
+    }
+}
+
+/// The server: listening, with the model loading or loaded.
 pub struct Server {
     inner: Arc<Inner>,
-    inbox: Receiver<(usize, Message)>,
+    inbox: Receiver<Message>,
     idle: Duration,
     /// Whether the state after a system prompt is saved, and taken up
     /// from by the next conversation that opens with the prompt.
@@ -178,32 +234,31 @@ pub struct Server {
 }
 
 impl Server {
-    /// Listens on the socket at `path`, saying `hello` to whoever connects,
-    /// and takes connections from then on: the model is loaded after, with
-    /// [`Server::status`] telling the connections how it goes, and
-    /// [`Server::run`] serving them once it is. Fails if another server
-    /// has the socket; a socket left by a server that is gone is replaced.
-    pub fn bind(path: &Path, hello: Hello) -> io::Result<Self> {
-        let listener = match Listener::bind(path) {
-            Ok(listener) => listener,
-            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
-                if Stream::connect(path).is_ok() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AddrInUse,
-                        format!("another dwim server is listening on {}", path.display()),
-                    ));
-                }
-                fs::remove_file(path)?;
-                Listener::bind(path)?
-            }
-            Err(e) => return Err(e),
-        };
+    /// Listens at `address`, saying `hello` to whoever asks, and takes
+    /// connections from then on: the model is loaded after, with
+    /// [`Server::status`] telling the sessions that wait how it goes, and
+    /// [`Server::run`] serving them once it is. Fails if the address is
+    /// taken, as by another server.
+    pub fn bind(address: &str, hello: Hello) -> io::Result<Self> {
+        let listener = TcpListener::bind(address).map_err(|e| match e.kind() {
+            io::ErrorKind::AddrInUse => io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!("{address} is taken: another dwim server may be listening there"),
+            ),
+            _ => io::Error::new(e.kind(), format!("cannot listen at {address}: {e}")),
+        })?;
+        let mut address = listener.local_addr()?;
+        if address.ip().is_unspecified() {
+            address.set_ip(Ipv4Addr::LOCALHOST.into());
+        }
         let inner = Arc::new(Inner {
-            path: path.to_path_buf(),
+            address,
             hello,
             build: build(),
+            loaded: OnceLock::new(),
             peers: Mutex::new(HashMap::new()),
             sessions: AtomicUsize::new(0),
+            guests: AtomicUsize::new(0),
             serving: Mutex::new(None),
             retiring: AtomicBool::new(false),
         });
@@ -220,8 +275,13 @@ impl Server {
         })
     }
 
-    /// Sets how long the server goes without a session before it exits,
-    /// [`IDLE`] unless set.
+    /// Where the server listens, as its own machine reaches it.
+    pub fn address(&self) -> SocketAddr {
+        self.inner.address
+    }
+
+    /// Sets how long the server goes without a session or a request before
+    /// it exits, [`IDLE`] unless set.
     pub fn set_idle(&mut self, idle: Duration) {
         self.idle = idle;
     }
@@ -233,31 +293,31 @@ impl Server {
         self.states = false;
     }
 
-    /// Tells every connection how loading the model is going.
+    /// Tells every session that waits how loading the model is going.
     pub fn status(&self, status: &Status) {
-        self.broadcast(&Response::Status(status.clone()));
-    }
-
-    /// Tells every connection that the model could not be loaded: the
-    /// server is about to exit.
-    pub fn fail(&self, message: &str) {
-        self.broadcast(&Response::Error {
-            message: message.to_string(),
-        });
-    }
-
-    fn broadcast(&self, response: &Response) {
-        let peers: Vec<Peer> = self.inner.peers().values().cloned().collect();
-        for peer in peers {
-            let _ = peer.write(response);
+        for peer in self.peers() {
+            let _ = peer.said(&Said::Status(status.clone()));
         }
     }
 
+    /// Tells every session that waits that the model could not be loaded:
+    /// the server is about to exit.
+    pub fn fail(&self, message: &str) {
+        for peer in self.peers() {
+            peer.fail(503, message);
+        }
+    }
+
+    fn peers(&self) -> Vec<Peer> {
+        self.inner.peers().values().cloned().collect()
+    }
+
     /// Serves the connections with `model`, loaded on `device` at `size`,
-    /// giving it a sequence for each of the sessions the size has room
-    /// for, in `format`, each session sampling with what `sampler` makes of the
-    /// temperature it asks for, until the server has gone the idle time
-    /// without a session, or was asked to go and its sessions have ended.
+    /// giving it a sequence for each of the conversations the size has
+    /// room for, in `format`, each sampling with what `sampler` makes of
+    /// the temperature it asks for, until the server has gone the idle
+    /// time without a session or a request, or was asked to go and its
+    /// sessions have ended.
     pub fn run(
         self,
         mut model: Box<dyn LanguageModel>,
@@ -267,6 +327,10 @@ impl Server {
         sampler: impl Fn(Option<f32>) -> Sampler,
     ) -> Result<(), Box<dyn Error>> {
         let inner = &self.inner;
+        let _ = inner.loaded.set(Loaded {
+            format: format.clone(),
+            capacity: model.max_len(),
+        });
         let mut free = vec![0];
         for _ in 1..size.sessions {
             free.push(model.add_sequence()?);
@@ -274,12 +338,15 @@ impl Server {
         free.reverse();
         let pool = Rc::new(RefCell::new(Pool { model, free }));
         let mut sessions: HashMap<usize, Served> = HashMap::new();
+        let mut guests: Vec<Guest> = Vec::new();
+        let known = inner.hello.model.parse::<Model>().ok();
+        let states = self.states.then_some(inner.hello.model.as_str());
         loop {
             if inner.retiring.load(Ordering::Relaxed) && sessions.is_empty() {
                 eprintln!("retired: exiting");
                 break;
             }
-            let (id, message) = match self.inbox.recv_timeout(self.idle) {
+            let message = match self.inbox.recv_timeout(self.idle) {
                 Ok(message) => message,
                 Err(RecvTimeoutError::Timeout) if sessions.is_empty() => {
                     eprintln!("idle for {} s: exiting", self.idle.as_secs());
@@ -288,42 +355,45 @@ impl Server {
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => break,
             };
-            let request = match message {
-                Message::Request(request) => request,
-                Message::Open {
-                    connection,
-                    temperature,
-                    speculate,
-                } => {
-                    *inner.serving.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
-                    let session = Shared::take(&pool).and_then(|shared| {
-                        Local::new(shared, format.clone(), sampler(temperature))
+            match message {
+                Message::Wake => {}
+                Message::Closed(id) => {
+                    if sessions.remove(&id).is_some() {
+                        eprintln!("session {id} closed");
+                    }
+                    inner.sessions.store(sessions.len(), Ordering::Relaxed);
+                }
+                Message::Open { id, peer, open } => {
+                    // A client that left while it waited takes no
+                    // sequence: its connection's thread has said so.
+                    if !inner.peers().contains_key(&id) {
+                        continue;
+                    }
+                    inner.set_serving(Some(id));
+                    let session = take(&pool, &mut guests).and_then(|shared| {
+                        Local::new(shared, format.clone(), sampler(open.temperature))
+                            .map_err(Failed::wrong)
                     });
-                    *inner.serving.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    inner.set_serving(None);
                     let mut session = match session {
                         Ok(session) => session,
-                        Err(e) => {
-                            // The connection is as it was: without a
-                            // session, and free to ask for one again.
-                            let _ = connection.peer.write(&Response::Error {
-                                message: e.to_string(),
-                            });
-                            connection.read();
+                        Err(Failed(status, message)) => {
+                            peer.fail(status, &message);
                             continue;
                         }
                     };
-                    session.set_drafts(speculate);
-                    let opened = Response::Opened(Opened {
+                    session.set_drafts(open.speculate);
+                    let opened = Said::Opened(Opened {
+                        session: id,
                         device: device.clone(),
                         size,
                         capacity: session.capacity(),
                         sampling: session.sampling(),
                     });
-                    // Nothing read the connection while it waited, so a
-                    // client that left meanwhile is found out here, and
-                    // its sequence goes back for the next to take.
-                    if connection.peer.write(&opened).is_err() {
-                        connection.close();
+                    // A client that left while it waited is found out
+                    // here, or by its connection's thread, which says so
+                    // after: its sequence goes back for the next to take.
+                    if peer.said(&opened).is_err() {
                         continue;
                     }
                     eprintln!("session {id} opened on sequence {}", shared_id(&session));
@@ -335,211 +405,255 @@ impl Server {
                         },
                     );
                     inner.sessions.store(sessions.len(), Ordering::Relaxed);
-                    connection.read_session(format.clone());
-                    continue;
                 }
-                Message::Closed => {
-                    if sessions.remove(&id).is_some() {
-                        eprintln!("session {id} closed");
+                Message::Reply { id, peer, body } => {
+                    let request = match openai::Request::read(&body, &*format, known) {
+                        Ok(request) => request,
+                        Err(message) => {
+                            peer.fail(400, &message);
+                            continue;
+                        }
+                    };
+                    let session = request.dwim.as_ref().and_then(|asked| asked.session);
+                    // The reply ends early when its client is gone, or
+                    // when its session asked for that.
+                    let flags = [
+                        Some(peer.interrupted.clone()),
+                        session.and_then(|session| {
+                            let peers = inner.peers();
+                            Some(peers.get(&session)?.interrupted.clone())
+                        }),
+                    ];
+                    let stop = || {
+                        flags
+                            .iter()
+                            .flatten()
+                            .any(|flag| flag.load(Ordering::Relaxed))
+                    };
+                    inner.set_serving(Some(id));
+                    let served = match session {
+                        Some(session) => sessions.get_mut(&session).ok_or_else(|| {
+                            Failed::wrong("the request names a session that is not open")
+                        }),
+                        None => {
+                            inner.guests.fetch_add(1, Ordering::Relaxed);
+                            guest(&pool, &mut guests, &request, &format, &sampler)
+                        }
+                    };
+                    let answered = served.and_then(|served| {
+                        let named = Named::new(id, &inner.hello.model);
+                        let answered =
+                            serve(served, &request, &peer, &stop, states, &named, &*format);
+                        // A reply that failed part way may leave a batch
+                        // being verified: it is committed before another
+                        // conversation has the model. What the model has
+                        // read is then not known to be a conversation's,
+                        // so the next request is read from its start.
+                        served.session.settle();
+                        if answered.is_err() {
+                            served.read = None;
+                        }
+                        answered
+                    });
+                    inner.set_serving(None);
+                    if let Err(Failed(status, message)) = answered {
+                        peer.fail(status, &message);
                     }
-                    inner.sessions.store(sessions.len(), Ordering::Relaxed);
-                    continue;
+                    peer.answer().end();
                 }
-            };
-            let Some(peer) = inner.peers().get(&id).cloned() else {
-                continue;
-            };
-            *inner.serving.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
-            let response = match sessions.get_mut(&id) {
-                Some(served) => {
-                    let states = self.states.then_some(inner.hello.model.as_str());
-                    let response = serve(served, request, &peer, states);
-                    // A reply that failed part way may leave a batch
-                    // being verified: it is committed before another
-                    // session has the model. What the model has read
-                    // is then not known to be a conversation's, so the
-                    // next request is read from its start.
-                    served.session.settle();
-                    if response.is_err() {
-                        served.read = None;
-                    }
-                    response
-                }
-                None => Err("no session is open on this connection".into()),
-            };
-            *inner.serving.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            let response = response.unwrap_or_else(|e: Box<dyn Error>| Response::Error {
-                message: e.to_string(),
-            });
-            // A client that is gone is found out by its reader, which
-            // says so.
-            let _ = peer.write(&response);
+            }
         }
+        // Nothing is listened for from here on.
+        inner.retire();
         Ok(())
     }
 }
 
-impl Drop for Server {
-    /// Gives up the socket, unless it was given up already.
-    fn drop(&mut self) {
-        if !self.inner.retiring.load(Ordering::Relaxed) {
-            let _ = fs::remove_file(&self.inner.path);
-        }
-    }
-}
-
-/// Takes connections as they come, and reads each on a thread of its own.
-fn accept(listener: &Listener, inner: &Arc<Inner>, inbox: &Sender<(usize, Message)>) {
+/// Takes connections as they come, and reads each on a thread of its own,
+/// until the server is asked to go: it stops listening then, so that
+/// another can.
+fn accept(listener: &TcpListener, inner: &Arc<Inner>, inbox: &Sender<Message>) {
     for (id, stream) in listener.incoming().enumerate() {
+        if inner.retiring.load(Ordering::Relaxed) {
+            break;
+        }
         let Ok(stream) = stream else {
             continue;
         };
-        let Ok(reading) = stream.try_clone() else {
-            continue;
-        };
-        let peer = Peer {
-            writer: Arc::new(Mutex::new(stream)),
-            interrupted: Arc::new(AtomicBool::new(false)),
-        };
-        inner.peers().insert(id, peer.clone());
-        let connection = Reader {
-            id,
-            lines: BufReader::new(reading).lines(),
-            peer,
-            inner: inner.clone(),
-            inbox: inbox.clone(),
-        };
-        connection.read();
+        let (inner, inbox) = (inner.clone(), inbox.clone());
+        thread::spawn(move || connection(id, stream, &inner, &inbox));
     }
 }
 
-impl Reader {
-    /// Reads the connection, which has no session, on a thread of its own:
-    /// says who the server is, and has it go, when asked to. When the
-    /// client asks for a session the reading ends, and the connection goes
-    /// to the model's thread, which opens the session.
-    fn read(mut self) {
-        thread::spawn(move || {
-            while let Some(request) = self.next() {
-                let response = match request {
-                    Request::Hello { .. } => self.inner.welcome(),
-                    Request::Retire => self.inner.retire(),
-                    Request::Open {
-                        temperature,
-                        speculate,
-                    } => {
-                        self.wait();
-                        let (id, inbox) = (self.id, self.inbox.clone());
-                        // A server that is exiting opens no session, and
-                        // the connection ends with it.
-                        let _ = inbox.send((
-                            id,
-                            Message::Open {
-                                connection: self,
-                                temperature,
-                                speculate,
-                            },
-                        ));
-                        return;
-                    }
-                    Request::Interrupt => continue,
-                    Request::Read { .. }
-                    | Request::Measure { .. }
-                    | Request::AnswerTokens { .. }
-                    | Request::Reply { .. }
-                    | Request::Answer { .. } => Response::Error {
-                        message: "no session is open on this connection".to_string(),
-                    },
-                };
-                if self.peer.write(&response).is_err() {
-                    break;
-                }
-            }
-            self.close();
-        });
-    }
+/// What is left to do with a connection once its request is taken up.
+enum Held {
+    /// Nothing: the request is answered.
+    Answered,
+    /// A session was asked for on it, and lasts as long as it does.
+    Session,
+    /// The model's thread answers it, and ends the reply early if the
+    /// client hangs up first.
+    Reply,
+}
 
-    /// Reads the connection, which has a session, on a thread of its own,
-    /// until it closes: answers the requests that need no model, measuring
-    /// in `format`, and passes the rest to the model's thread.
-    fn read_session(mut self, format: Arc<dyn Format>) {
-        thread::spawn(move || {
-            while let Some(request) = self.next() {
-                let response = match request {
-                    Request::Hello { .. } => self.inner.welcome(),
-                    Request::Retire => self.inner.retire(),
-                    Request::Open { .. } => Response::Error {
-                        message: "a session is already open on this connection".to_string(),
-                    },
-                    Request::Measure { turn } => count(format.measure(&turn)),
-                    Request::AnswerTokens { message, limit } => {
-                        count(format.answer_tokens(&message, limit))
-                    }
-                    Request::Interrupt => {
-                        self.peer.interrupted.store(true, Ordering::Relaxed);
-                        continue;
-                    }
-                    request @ (Request::Read { .. }
-                    | Request::Reply { .. }
-                    | Request::Answer { .. }) => {
-                        if !matches!(request, Request::Read { .. }) {
-                            self.peer.interrupted.store(false, Ordering::Relaxed);
-                        }
-                        self.wait();
-                        if self
-                            .inbox
-                            .send((self.id, Message::Request(request)))
-                            .is_err()
-                        {
-                            break;
-                        }
-                        continue;
-                    }
-                };
-                if self.peer.write(&response).is_err() {
-                    break;
-                }
-            }
-            self.close();
-        });
-    }
-
-    /// The next request the client makes, or nothing once it is gone. A
-    /// line that is not a request is answered with an error.
-    fn next(&mut self) -> Option<Request> {
-        loop {
-            let line = self.lines.next()?.ok()?;
-            match serde_json::from_str(&line) {
-                Ok(request) => return Some(request),
-                Err(e) => {
-                    let _ = self.peer.write(&Response::Error {
-                        message: format!("malformed request: {e}"),
-                    });
-                }
-            }
+/// Reads the request a connection makes and answers it, or passes it to
+/// the model's thread, and then waits for the client to hang up.
+fn connection(id: usize, stream: TcpStream, inner: &Arc<Inner>, inbox: &Sender<Message>) {
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(WRITING));
+    let _ = stream.set_read_timeout(Some(ASKING));
+    let (Ok(reading), Ok(mut writing)) = (stream.try_clone(), stream.try_clone()) else {
+        return;
+    };
+    let mut reader = BufReader::new(reading);
+    let peer = Peer::new(stream);
+    let held = match Request::read(&mut reader, &mut writing) {
+        Ok(Some(request)) => route(id, &request, &peer, inner, inbox),
+        Ok(None) => return,
+        Err(refused) => Err(refused),
+    };
+    let held = match held {
+        Ok(held) => held,
+        Err(Refused(status, message)) => {
+            peer.fail(status, &message);
+            return;
         }
+    };
+    if matches!(held, Held::Answered) {
+        return;
     }
-
-    /// Tells the client that what it asked waits for another session's
-    /// request, if the model is on one.
-    fn wait(&self) {
-        if self.inner.busy_for(self.id) {
-            let _ = self.peer.write(&Response::Status(Status::Busy));
+    // A client says nothing more on the connection: what is read of it
+    // from here is that it hung up, or that the answer has ended.
+    let _ = reader.get_ref().set_read_timeout(None);
+    let mut rest = [0; 256];
+    while matches!(reader.read(&mut rest), Ok(read) if read > 0) {}
+    match held {
+        Held::Session => {
+            inner.peers().remove(&id);
+            let _ = inbox.send(Message::Closed(id));
         }
+        _ => peer.interrupted.store(true, Ordering::Relaxed),
     }
+}
 
-    /// Forgets the connection, which is gone, and tells the model's
-    /// thread, which ends its session if it has one.
-    fn close(self) {
-        self.inner.peers().remove(&self.id);
-        let _ = self.inbox.send((self.id, Message::Closed));
+/// Answers `request`, made on the connection numbered `id`, if it needs no
+/// model, and passes it to the model's thread if it does.
+fn route(
+    id: usize,
+    request: &Request,
+    peer: &Peer,
+    inner: &Arc<Inner>,
+    inbox: &Sender<Message>,
+) -> Result<Held, Refused> {
+    if request.from_page {
+        return Err(Refused(
+            403,
+            "the dwim server does not answer pages in a browser".to_string(),
+        ));
+    }
+    let gone = || Refused(503, "the dwim server is exiting".to_string());
+    let answer = |body: Value| {
+        let _ = peer.answer().json(200, &body);
+        Ok(Held::Answered)
+    };
+    match (request.method.as_str(), request.path.as_str()) {
+        ("GET", "/dwim") => answer(json!(inner.welcome())),
+        ("GET", "/health") => match inner.loaded.get() {
+            Some(_) => answer(json!({ "status": "ok" })),
+            None => Err(Refused(503, "the model is loading".to_string())),
+        },
+        ("GET", "/v1/models" | "/models") => {
+            let capacity = inner.loaded.get().map(|loaded| loaded.capacity);
+            answer(openai::models(&inner.hello.model, capacity))
+        }
+        ("POST", "/dwim/retire") => {
+            let retired = inner.retire();
+            let _ = inbox.send(Message::Wake);
+            answer(json!(retired))
+        }
+        ("POST", "/dwim/measure") => {
+            let format = &inner
+                .loaded
+                .get()
+                .ok_or_else(|| Refused(503, "the model is loading".to_string()))?
+                .format;
+            let tokens = match request.json::<Measure>()? {
+                Measure::Turn(turn) => format.measure(&turn),
+                Measure::Answer { message, limit } => format.answer_tokens(&message, limit),
+            }
+            .map_err(|e| Refused(400, e.to_string()))?;
+            answer(json!(Count { tokens }))
+        }
+        ("POST", "/dwim/interrupt") => {
+            let Interrupt { session } = request.json()?;
+            if let Some(peer) = inner.peers().get(&session) {
+                peer.interrupted.store(true, Ordering::Relaxed);
+            }
+            answer(json!({}))
+        }
+        ("POST", "/dwim/session") => {
+            let open: Open = request.json()?;
+            inner.peers().insert(id, peer.clone());
+            if inner.busy() {
+                let _ = peer.said(&Said::Status(Status::Busy));
+            }
+            // A server that is exiting opens no session, and the
+            // connection ends with it.
+            inbox
+                .send(Message::Open {
+                    id,
+                    peer: peer.clone(),
+                    open,
+                })
+                .map_err(|_| gone())?;
+            Ok(Held::Session)
+        }
+        ("POST", "/v1/chat/completions" | "/chat/completions") => {
+            let body: Value = request.json()?;
+            let asked = &body["dwim"];
+            if let Some(session) = asked["session"].as_u64()
+                && body["max_tokens"] != 0
+                && let Some(peer) = inner.peers().get(&(session as usize))
+            {
+                // The reply that was to end early was the one before.
+                peer.interrupted.store(false, Ordering::Relaxed);
+            }
+            if !asked.is_null() && inner.busy() {
+                let _ = peer.said(&Said::Status(Status::Busy));
+            }
+            inbox
+                .send(Message::Reply {
+                    id,
+                    peer: peer.clone(),
+                    body,
+                })
+                .map_err(|_| gone())?;
+            Ok(Held::Reply)
+        }
+        (
+            _,
+            "/dwim"
+            | "/health"
+            | "/v1/models"
+            | "/models"
+            | "/dwim/retire"
+            | "/dwim/measure"
+            | "/dwim/interrupt"
+            | "/dwim/session"
+            | "/v1/chat/completions"
+            | "/chat/completions",
+        ) => Err(Refused(
+            405,
+            format!("{} is not asked with {}", request.path, request.method),
+        )),
+        (_, path) => Err(Refused(404, format!("the dwim server has no {path}"))),
     }
 }
 
 impl Inner {
     /// Who the server is.
-    fn welcome(&self) -> Response {
-        Response::Welcome(Welcome {
+    fn welcome(&self) -> Welcome {
+        Welcome {
             build: self.build.clone(),
             pid: process::id(),
             model: self.hello.model.clone(),
@@ -547,41 +661,38 @@ impl Inner {
             context: self.hello.context,
             room: self.hello.room,
             sessions: self.sessions.load(Ordering::Relaxed),
-        })
+            guests: self.guests.load(Ordering::Relaxed),
+        }
     }
 
-    /// Has the server go: gives up its socket, and says how many sessions
+    /// Has the server go: it stops listening, and says how many sessions
     /// it exits after.
-    fn retire(&self) -> Response {
-        // Only the retire that sets `retiring` unlinks the socket: by a
-        // later one, a new server may have bound the path.
+    fn retire(&self) -> Retired {
+        // The thread that takes connections finds out with the next one
+        // it takes, which this makes.
         if !self.retiring.swap(true, Ordering::Relaxed) {
-            let _ = fs::remove_file(&self.path);
+            let _ = TcpStream::connect_timeout(&self.address, ASKING);
         }
-        Response::Retired {
+        Retired {
             sessions: self.sessions.load(Ordering::Relaxed),
         }
     }
 
-    fn peers(&self) -> std::sync::MutexGuard<'_, HashMap<usize, Peer>> {
+    fn peers(&self) -> MutexGuard<'_, HashMap<usize, Peer>> {
         self.peers.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Whether the model is on another connection's request.
-    fn busy_for(&self, id: usize) -> bool {
+    /// Notes whose request the model is on, if anyone's.
+    fn set_serving(&self, connection: Option<usize>) {
+        *self.serving.lock().unwrap_or_else(|e| e.into_inner()) = connection;
+    }
+
+    /// Whether the model is on a request.
+    fn busy(&self) -> bool {
         self.serving
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_some_and(|serving| serving != id)
-    }
-}
-
-fn count(result: crate::inference::Result<usize>) -> Response {
-    match result {
-        Ok(count) => Response::Count(count),
-        Err(e) => Response::Error {
-            message: e.to_string(),
-        },
+            .is_some()
     }
 }
 
@@ -593,155 +704,459 @@ fn state<M: LanguageModel>(session: &Local<M>) -> State {
     }
 }
 
-/// Serves a session's request on the model, streaming what there is to
-/// `peer` along the way. The state after a system prompt is saved and
-/// taken up from under the model's name, which `states` is, if it is to
-/// be.
-fn serve(
-    served: &mut Served,
-    request: Request,
-    peer: &Peer,
-    states: Option<&str>,
-) -> Result<Response, Box<dyn Error>> {
-    let progress = |read: usize, total: usize| {
-        let _ = peer.write(&Response::Status(Status::Prompting { read, total }));
-    };
-    // A chunk goes to the client; the reply ends early when the client
-    // asked it to, or is gone.
-    let stream = |piece: Piece| -> ControlFlow<()> {
-        if peer.write(&Response::Chunk(piece)).is_err() || peer.interrupted.load(Ordering::Relaxed)
-        {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    };
-    Ok(match request {
-        Request::Read { chat } => {
-            served.catch_up(&chat.system, &chat.turns, states, progress)?;
-            Response::Read(state(&served.session))
-        }
-        Request::Reply { chat, generation } => {
-            let (last, before) = asked(&chat)?;
-            served.catch_up(&chat.system, before, states, progress)?;
-            generation.apply(&mut served.session);
-            // The reply's text as it is streamed, which is the turn the
-            // reply adds, and what the client is told it is.
-            let mut text = String::new();
-            let on_chunk = |chunk: Chunk| {
-                if let Chunk::Text(piece) = chunk {
-                    text.push_str(piece);
-                }
-                stream(Piece::of(chunk))
-            };
-            let reply = match last {
-                Turn::User(message) => served.session.send(message, on_chunk)?,
-                Turn::Results(outputs) => served.session.respond(outputs, on_chunk)?,
-                Turn::Reply { .. } => unreachable!("asked ends with what is replied to"),
-            };
-            served.add(last.clone());
-            served.add(Turn::Reply {
-                text: text.clone(),
-                calls: reply.calls.clone(),
-                thought: String::new(),
-            });
-            Response::Reply {
-                reply,
-                text,
-                state: state(&served.session),
-            }
-        }
-        Request::Answer {
-            chat,
-            heads,
-            limit,
-            generation,
-        } => {
-            let (last, before) = asked(&chat)?;
-            let Turn::User(message) = last else {
-                return Err("a plain answer is to a message from the user".into());
-            };
-            served.catch_up(&chat.system, before, states, progress)?;
-            generation.apply(&mut served.session);
-            let heads: Vec<(&str, usize)> = heads
-                .iter()
-                .map(|(head, share)| (head.as_str(), *share))
-                .collect();
-            let answer = served.session.answer(message, &heads, limit, |text| {
-                stream(Piece::Text(text.to_string()))
-            })?;
-            served.add(last.clone());
-            served.add(Turn::Reply {
-                text: answer.text.clone(),
-                calls: Vec::new(),
-                thought: String::new(),
-            });
-            Response::Answered {
-                answer,
-                state: state(&served.session),
-            }
-        }
-        Request::Hello { .. }
-        | Request::Retire
-        | Request::Open { .. }
-        | Request::Measure { .. }
-        | Request::AnswerTokens { .. }
-        | Request::Interrupt => return Err("the request is not a session's".into()),
+/// A sequence no conversation has, taking the one of the guest that asked
+/// the longest ago where none is free.
+fn take(pool: &Rc<RefCell<Pool>>, guests: &mut Vec<Guest>) -> Result<Shared, Failed> {
+    Shared::take(pool).or_else(|e| {
+        let oldest = guests
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, guest)| guest.used)
+            .map(|(at, _)| at)
+            .ok_or_else(|| Failed::full(&e))?;
+        // The guest gives its sequence back as it goes.
+        guests.remove(oldest);
+        Shared::take(pool).map_err(Failed::full)
     })
 }
 
-/// What `chat` asks a reply to, a message from the user or the results of
-/// tool calls, and the turns before it.
-fn asked(chat: &Chat) -> Result<(&Turn, &[Turn]), Box<dyn Error>> {
-    match chat.turns.split_last() {
-        Some((last, before)) if !matches!(last, Turn::Reply { .. }) => Ok((last, before)),
-        _ => Err("the conversation does not end with something to reply to".into()),
+/// The conversation `request`, which is of no session, is answered on:
+/// the guest that has read the most of it, or a new one.
+fn guest<'a>(
+    pool: &Rc<RefCell<Pool>>,
+    guests: &'a mut Vec<Guest>,
+    request: &openai::Request,
+    format: &Arc<dyn Format>,
+    sampler: &impl Fn(Option<f32>) -> Sampler,
+) -> Result<&'a mut Served, Failed> {
+    let chat = &request.chat;
+    let read = |guest: &Guest| {
+        guest
+            .served
+            .read
+            .as_ref()
+            .map_or(0, |read| read.turns.len())
+    };
+    let known = guests
+        .iter()
+        .enumerate()
+        .filter(|(_, guest)| guest.served.goes_on(&chat.system, &chat.turns))
+        .max_by_key(|(_, guest)| read(guest))
+        .map(|(at, _)| at);
+    let at = match known {
+        Some(at) => at,
+        None => {
+            let shared = take(pool, guests)?;
+            let session =
+                Local::new(shared, format.clone(), sampler(None)).map_err(Failed::wrong)?;
+            guests.push(Guest {
+                served: Served {
+                    session,
+                    read: None,
+                },
+                used: Instant::now(),
+            });
+            guests.len() - 1
+        }
+    };
+    let guest = &mut guests[at];
+    guest.used = Instant::now();
+    guest
+        .served
+        .session
+        .set_sampler(sampler(request.temperature));
+    // What the guest before asked of its thoughts is not asked of this
+    // one's.
+    guest.served.session.free_thoughts();
+    Ok(&mut guest.served)
+}
+
+/// Answers `request` on the conversation `served`, to `peer`, as `named`:
+/// reads what the model has not read of the conversation, and replies to
+/// it, streaming the reply if the request asks for a stream, and ending
+/// it early when `stop` says to. The state after a system prompt is saved
+/// and taken up from under the model's name, which `states` is, if it is
+/// to be.
+fn serve(
+    served: &mut Served,
+    request: &openai::Request,
+    peer: &Peer,
+    stop: &dyn Fn() -> bool,
+    states: Option<&str>,
+    named: &Named,
+    format: &dyn Format,
+) -> Result<(), Failed> {
+    let chat = &request.chat;
+    let asked = request.dwim.clone().unwrap_or_default();
+    // A session is told how the reading goes; anyone else waits.
+    let extended = request.dwim.is_some();
+    let progress = |read: usize, total: usize| {
+        if extended {
+            let _ = peer.said(&Said::Status(Status::Prompting { read, total }));
+        }
+    };
+    let before = served.session.stats();
+    let mut out = Out {
+        peer,
+        named,
+        stream: request.stream,
+        stop,
+        limit: None,
+        tokens: 0,
+        capped: false,
+        started: false,
+        thought: String::new(),
+        text: String::new(),
+        unsent: (String::new(), String::new()),
+    };
+    if request.limit == Some(0) {
+        let cached = served.catch_up(&chat.system, &chat.turns, states, progress)?;
+        let state = state(&served.session);
+        let usage = Usage {
+            prompt: state.tokens,
+            cached: cached.min(state.tokens),
+            ..Usage::default()
+        };
+        let said = extended.then_some(Said::Read(state));
+        return out.finish("length", &[], usage, request.usage, said);
+    }
+    let (last, earlier) = match chat.turns.split_last() {
+        Some((last, earlier)) if !matches!(last, Turn::Reply { .. }) => (last, earlier),
+        _ => {
+            return Err(Failed::wrong(
+                "the conversation does not end with something to reply to",
+            ));
+        }
+    };
+    let cached = served.catch_up(&chat.system, earlier, states, progress)?;
+    Generation {
+        reserve: asked.reserve,
+        thought_limit: asked.thought_limit,
+        closing: asked.closing.clone(),
+    }
+    .apply(&mut served.session);
+
+    if let Some(heads) = &asked.heads {
+        let Turn::User(message) = last else {
+            return Err(Failed::wrong(
+                "a plain answer is to a message from the user",
+            ));
+        };
+        let limit = request.limit.ok_or_else(|| {
+            Failed::wrong("a plain answer says how long it may be, as max_tokens")
+        })?;
+        let heads: Vec<(&str, usize)> = heads
+            .iter()
+            .map(|(head, share)| (head.as_str(), *share))
+            .collect();
+        let answer = served
+            .session
+            .answer(message, &heads, limit, |text| out.say(text))
+            .map_err(Failed::wrong)?;
+        served.add(last.clone());
+        served.add(Turn::Reply {
+            text: answer.text.clone(),
+            calls: Vec::new(),
+            thought: String::new(),
+        });
+        let usage = used(served, before, cached, false);
+        let finish = if answer.cut { "length" } else { "stop" };
+        let state = state(&served.session);
+        let said = extended.then_some(Said::Answered { answer, state });
+        return out.finish(finish, &[], usage, request.usage, said);
+    }
+
+    out.limit = request.limit;
+    let reply = match last {
+        Turn::User(message) => served.session.send(message, |chunk| out.push(chunk)),
+        Turn::Results(outputs) => served.session.respond(outputs, |chunk| out.push(chunk)),
+        Turn::Reply { .. } => unreachable!("a reply is replied to by no one"),
+    }
+    .map_err(Failed::wrong)?;
+    // The reply's calls as the API carries them, and as the turn the
+    // reply adds has them, which is how a client sends them back.
+    let read: Vec<Option<(Value, String)>> = reply
+        .calls
+        .iter()
+        .map(|written| openai::call(written, &request.tools, format))
+        .collect();
+    let mut kept = Turn::Reply {
+        text: out.text.clone(),
+        calls: reply
+            .calls
+            .iter()
+            .zip(&read)
+            .map(|(written, read)| match read {
+                Some((_, kept)) => kept.clone(),
+                None => openai::unread(written, format),
+            })
+            .collect(),
+        thought: String::new(),
+    };
+    let mut carried: Vec<Value> = Vec::new();
+    if read.iter().all(Option::is_some) {
+        carried = read.into_iter().flatten().map(|(call, _)| call).collect();
+    } else if !extended {
+        // A call that cannot be read cannot be carried as one. The calls
+        // go as the text the model wrote, for whoever reads the reply to
+        // make of them what they can. A session is told them as written
+        // regardless.
+        let mut text = out.text.clone();
+        for written in &reply.calls {
+            let block = format!("<tool_call>{written}</tool_call>");
+            out.unsent.1.push_str(&block);
+            out.text.push_str(&block);
+            text.push_str(&block);
+        }
+        kept = Turn::Reply {
+            text,
+            calls: Vec::new(),
+            thought: String::new(),
+        };
+    }
+    let text = match &kept {
+        Turn::Reply { text, .. } if extended => text.clone(),
+        _ => String::new(),
+    };
+    served.add(last.clone());
+    served.add(kept);
+    let usage = used(served, before, cached, reply.cut);
+    let finish = match () {
+        () if reply.cut || out.capped => "length",
+        () if !carried.is_empty() => "tool_calls",
+        () => "stop",
+    };
+    let state = state(&served.session);
+    let said = extended.then_some(Said::Reply { reply, text, state });
+    out.finish(finish, &carried, usage, request.usage, said)
+}
+
+/// What a reply used, on the conversation `served`, whose time had gone
+/// where `before` says when the request came, and of which the model had
+/// read `cached` tokens: the reply's thought has been dropped from the
+/// conversation since, unless it was `cut` for room.
+fn used(served: &Served, before: Stats, cached: usize, cut: bool) -> Usage {
+    let after = served.session.stats();
+    let reasoning = after.thought.tokens.saturating_sub(before.thought.tokens);
+    let completion = reasoning + after.answer.tokens.saturating_sub(before.answer.tokens);
+    let left = if cut {
+        completion
+    } else {
+        completion - reasoning
+    };
+    let prompt = served.session.tokens().saturating_sub(left);
+    Usage {
+        prompt,
+        cached: cached.min(prompt),
+        completion,
+        reasoning,
+    }
+}
+
+/// A reply on its way out: as the chunks of a stream, or kept until it is
+/// whole.
+struct Out<'a> {
+    peer: &'a Peer,
+    named: &'a Named,
+    stream: bool,
+    /// Whether the reply is to end early.
+    stop: &'a dyn Fn() -> bool,
+    /// Most tokens the reply may run to, if they are limited, how many it
+    /// has run to, and whether it was ended at the limit.
+    limit: Option<usize>,
+    tokens: usize,
+    capped: bool,
+    /// Whether the stream has begun.
+    started: bool,
+    /// The reply's thought and its text so far.
+    thought: String,
+    text: String,
+    /// What of the two no chunk has carried yet.
+    unsent: (String, String),
+}
+
+impl Out<'_> {
+    /// Takes a piece of a reply as the model makes it. A chunk goes out
+    /// with every token, with what the token added, so that whoever reads
+    /// the stream sees the reply being made while what it adds is hidden,
+    /// as a call's body is.
+    fn push(&mut self, chunk: Chunk) -> ControlFlow<()> {
+        match chunk {
+            Chunk::Thought(piece) => {
+                self.thought.push_str(piece);
+                self.unsent.0.push_str(piece);
+            }
+            Chunk::Text(piece) => {
+                self.text.push_str(piece);
+                self.unsent.1.push_str(piece);
+            }
+            Chunk::Token => {
+                self.tokens += 1;
+                if self.send(Map::new(), None).is_err() || (self.stop)() {
+                    return ControlFlow::Break(());
+                }
+                if self.limit.is_some_and(|limit| self.tokens >= limit) {
+                    self.capped = true;
+                    return ControlFlow::Break(());
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Takes a piece of a plain answer, which goes out as it comes.
+    fn say(&mut self, text: &str) -> ControlFlow<()> {
+        self.text.push_str(text);
+        self.unsent.1.push_str(text);
+        if self.send(Map::new(), None).is_err() || (self.stop)() {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Sends a chunk with what no chunk has carried yet and `more`, which
+    /// ends the reply if it says why it ends. A reply that is not
+    /// streamed sends nothing until it is whole.
+    fn send(&mut self, mut delta: Map<String, Value>, finish: Option<&str>) -> io::Result<()> {
+        if !self.stream {
+            self.unsent = Default::default();
+            return Ok(());
+        }
+        if !self.started {
+            self.started = true;
+            delta.insert("role".to_string(), json!("assistant"));
+        }
+        let (thought, text) = std::mem::take(&mut self.unsent);
+        if !thought.is_empty() {
+            delta.insert("reasoning_content".to_string(), json!(thought));
+        }
+        if !text.is_empty() {
+            delta.insert("content".to_string(), json!(text));
+        }
+        self.peer
+            .answer()
+            .event(&self.named.chunk(Value::Object(delta), finish))
+    }
+
+    /// Ends the reply: for the reason `finish`, with its `calls`, what it
+    /// `usage` was if the request asked to be told, and what a session is
+    /// `said` beside.
+    fn finish(
+        mut self,
+        finish: &str,
+        calls: &[Value],
+        usage: Usage,
+        tell_usage: bool,
+        said: Option<Said>,
+    ) -> Result<(), Failed> {
+        // A client that is gone is not told, and that is no failure.
+        let _ = self.end(finish, calls, usage, tell_usage, said);
+        Ok(())
+    }
+
+    fn end(
+        &mut self,
+        finish: &str,
+        calls: &[Value],
+        usage: Usage,
+        tell_usage: bool,
+        said: Option<Said>,
+    ) -> io::Result<()> {
+        if !self.stream {
+            let mut message = json!({ "role": "assistant", "content": self.text });
+            if !self.thought.is_empty() {
+                message["reasoning_content"] = json!(self.thought);
+            }
+            if !calls.is_empty() {
+                message["tool_calls"] = self.named.calls(calls);
+            }
+            let mut body = self.named.whole(message, finish, &usage);
+            if let Some(said) = said {
+                body["dwim"] = json!(said);
+            }
+            return self.peer.answer().json(200, &body);
+        }
+        let mut delta = Map::new();
+        if !calls.is_empty() {
+            delta.insert("tool_calls".to_string(), self.named.calls(calls));
+        }
+        self.send(delta, Some(finish))?;
+        if tell_usage {
+            self.peer.answer().event(&self.named.used(&usage))?;
+        }
+        if let Some(said) = said {
+            self.peer.said(&said)?;
+        }
+        self.peer.answer().done()
     }
 }
 
 impl Served {
+    /// Whether the conversation that opens with `system` and goes on with
+    /// `turns` goes on from the one the model has read. A reply is the
+    /// same reply whatever space is around its text, which a client may
+    /// not keep.
+    fn goes_on(&self, system: &str, turns: &[Turn]) -> bool {
+        let same = |read: &Turn, turn: &Turn| match (read, turn) {
+            (
+                Turn::Reply {
+                    text: read,
+                    calls: made,
+                    ..
+                },
+                Turn::Reply { text, calls, .. },
+            ) => read.trim() == text.trim() && made == calls,
+            _ => read == turn,
+        };
+        self.read.as_ref().is_some_and(|read| {
+            read.system == system
+                && read.turns.len() <= turns.len()
+                && read
+                    .turns
+                    .iter()
+                    .zip(turns)
+                    .all(|(read, turn)| same(read, turn))
+        })
+    }
+
     /// Has the model read the conversation that opens with `system` and
     /// goes on with `turns`: the turns it has yet to read, if the
     /// conversation goes on from the one it has read, and otherwise all of
     /// it, from the start, telling `on_progress` how the reading of the
-    /// system prompt goes.
+    /// system prompt goes. Returns how many tokens of the conversation the
+    /// model did not have to read.
     fn catch_up(
         &mut self,
         system: &str,
         turns: &[Turn],
         states: Option<&str>,
         on_progress: impl FnMut(usize, usize),
-    ) -> Result<(), Box<dyn Error>> {
-        let goes_on = self
-            .read
-            .as_ref()
-            .is_some_and(|read| read.system == system && turns.starts_with(&read.turns));
-        if !goes_on {
+    ) -> Result<usize, Failed> {
+        let mut known = self.session.tokens();
+        if !self.goes_on(system, turns) {
             self.read = None;
-            self.session.clear()?;
-            match states {
-                Some(model) => {
-                    self.session.start(model, system, on_progress)?;
-                }
-                None => self.session.system(system, on_progress)?,
+            self.session.clear().map_err(Failed::wrong)?;
+            let restored = match states {
+                Some(model) => self.session.start(model, system, on_progress),
+                None => self.session.system(system, on_progress).map(|()| false),
             }
+            .map_err(Failed::wrong)?;
+            known = if restored { self.session.tokens() } else { 0 };
             self.read = Some(Chat {
                 system: system.to_string(),
                 turns: Vec::new(),
             });
         }
-        let read = self.read.as_mut().expect("the conversation is open");
+        // A reading that fails part way leaves the model with turns that
+        // are not known here.
+        let mut read = self.read.take().expect("the conversation is open");
         let new = &turns[read.turns.len()..];
         if !new.is_empty() {
-            // A reading that fails part way leaves the model with turns
-            // that are not known here.
-            let read = self.read.take().expect("the conversation is open");
-            self.session.replay(new)?;
-            let mut read = read;
+            self.session.replay(new).map_err(Failed::wrong)?;
             read.turns.extend_from_slice(new);
-            self.read = Some(read);
         }
-        Ok(())
+        self.read = Some(read);
+        Ok(known)
     }
 
     /// Adds a turn the model has read, or said, to what it has read.
@@ -762,16 +1177,16 @@ impl Generation {
     }
 }
 
-/// The model, shared by the sessions, and the numbers of its sequences
-/// that no session has.
+/// The model, shared by the conversations, and the numbers of its
+/// sequences that none has.
 struct Pool {
     model: Box<dyn LanguageModel>,
     free: Vec<usize>,
 }
 
-/// A session's handle on the shared model: a language model that is the
-/// model running the session's own sequence, which it selects as it is
-/// used, and gives back when it is dropped.
+/// A conversation's handle on the shared model: a language model that is
+/// the model running the conversation's own sequence, which it selects as
+/// it is used, and gives back when it is dropped.
 struct Shared {
     id: usize,
     pool: Rc<RefCell<Pool>>,
@@ -879,33 +1294,25 @@ impl LanguageModel for Shared {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
+    use std::io::Write;
 
     use crate::{
         inference::testing::Scripted,
-        model::{Session, Tokenizer, Turn, qwen::ChatMl},
-        providers::{Conversation, Provider, dwim::Connection},
+        model::{Reply, Tokenizer, qwen::ChatMl},
+        providers::{Conversation, Provider, dwim::Address},
     };
 
     use super::*;
 
-    /// A server on a socket of its own, serving a scripted model that says
-    /// `scripts` in turn, on a thread that ends when the server exits. If
-    /// `hold` is given, the model holds once it has said that many tokens,
-    /// until the server has been asked to interrupt a reply.
-    fn server(scripts: &[&str], hold: Option<usize>) -> (PathBuf, thread::JoinHandle<()>) {
-        static SERVERS: AtomicUsize = AtomicUsize::new(0);
-        let n = SERVERS.fetch_add(1, Ordering::Relaxed);
-        let path = env::temp_dir().join(format!("dwim-test-{}-{n}.sock", process::id()));
+    /// A server at an address of its own, serving a scripted model that
+    /// says `scripts` in turn, on a thread that ends when the server
+    /// exits. If `hold` is given, the model holds once it has said that
+    /// many tokens, until the server has been asked to end a reply early.
+    fn server(scripts: &[&str], hold: Option<usize>) -> (Address, thread::JoinHandle<()>) {
         let scripts: Vec<String> = scripts.iter().map(|s| s.to_string()).collect();
-        let hello = Hello {
-            model: "tiny".to_string(),
-            device: "cpu".to_string(),
-            context: None,
-            room: 2,
-        };
-        let mut server = Server::bind(&path, hello).unwrap();
+        let mut server = Server::bind("127.0.0.1:0", hello(2, None)).unwrap();
         server.keep_no_states();
+        let address = Address::new(&server.address().to_string());
         let inner = server.inner.clone();
         let handle = thread::spawn(move || {
             let tokenizer = Tokenizer::tiny();
@@ -928,33 +1335,45 @@ mod tests {
                     }
                 });
             }
-            let format = Arc::new(ChatMl::new(tokenizer).unwrap());
-            let size = Size {
-                sessions: 2,
-                context: 1 << 12,
-                model: 0,
-                conversation: 0,
-            };
-            server
-                .run(
-                    Box::new(model),
-                    format,
-                    "cpu".to_string(),
-                    size,
-                    |temperature| Sampler::new(temperature.unwrap_or(0.0), 1, 1.0, 0.0, 1),
-                )
-                .unwrap();
+            run(server, model, 2);
         });
-        (path, handle)
+        (address, handle)
     }
 
-    fn open(path: &Path) -> Conversation {
-        let connection = Connection::connect(path).unwrap();
-        Conversation::new(connection.open(None, 0, |_| {}).unwrap())
+    fn hello(room: usize, context: Option<usize>) -> Hello {
+        Hello {
+            model: "tiny".to_string(),
+            device: "cpu".to_string(),
+            context,
+            room,
+        }
+    }
+
+    /// Serves `model` until the server exits, with room for `sessions`.
+    fn run(server: Server, model: Scripted, sessions: usize) {
+        let size = Size {
+            sessions,
+            context: 1 << 12,
+            model: 0,
+            conversation: 0,
+        };
+        server
+            .run(
+                Box::new(model),
+                Arc::new(ChatMl::new(Tokenizer::tiny()).unwrap()),
+                "cpu".to_string(),
+                size,
+                |temperature| Sampler::new(temperature.unwrap_or(0.0), 1, 1.0, 0.0, 1),
+            )
+            .unwrap();
+    }
+
+    fn open(address: &Address) -> Conversation {
+        Conversation::new(address.clone().open(None, 0, |_| {}).unwrap())
     }
 
     /// The text of a reply to `message`.
-    fn ask(session: &mut Conversation, message: &str) -> (String, crate::model::Reply) {
+    fn ask(session: &mut Conversation, message: &str) -> (String, Reply) {
         let mut text = String::new();
         let reply = session
             .send(message, |chunk| {
@@ -967,9 +1386,42 @@ mod tests {
         (text, reply)
     }
 
+    /// What the server answers a chat completions request with `body`, as
+    /// a program that is no session of dwim's makes one: the status, and
+    /// what came.
+    fn post(address: &Address, body: &Value) -> (u16, String) {
+        let response = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .new_agent()
+            .post(format!("http://{}/v1/chat/completions", address.at()))
+            .header("Content-Type", "application/json")
+            .send(body.to_string())
+            .unwrap();
+        let status = response.status().as_u16();
+        (status, response.into_body().read_to_string().unwrap())
+    }
+
+    /// Has the server go, and waits for it to.
+    fn retire(address: &Address, handle: thread::JoinHandle<()>) {
+        address.retire().unwrap();
+        handle.join().unwrap();
+        assert!(stops_listening(address));
+    }
+
+    /// Whether nothing listens at `address` any more, which is so a
+    /// moment after the server is done: another thread has the listener.
+    fn stops_listening(address: &Address) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while address.answers() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        !address.answers()
+    }
+
     #[test]
     fn sessions_take_turns_with_their_own_state() {
-        let (path, handle) = server(
+        let (address, handle) = server(
             &[
                 "</think>\n\nOne.",
                 "</think>\n\nTwo.",
@@ -978,8 +1430,8 @@ mod tests {
             ],
             None,
         );
-        let mut a = open(&path);
-        let mut b = open(&path);
+        let mut a = open(&address);
+        let mut b = open(&address);
         a.start("Be brief.", |_, _| {}).unwrap();
         b.start("Be brief.", |_, _| {}).unwrap();
         assert_eq!(a.tokens(), b.tokens());
@@ -1037,18 +1489,14 @@ mod tests {
 
         // A third session finds no room, until one of the two closes, and
         // then it starts afresh on the sequence given back.
-        let refused = Connection::connect(&path)
-            .unwrap()
-            .open(None, 0, |_| {})
-            .err()
-            .unwrap();
+        let refused = address.clone().open(None, 0, |_| {}).err().unwrap();
         assert!(refused.to_string().contains("no room"), "{refused}");
         drop(b);
         // The server hears of the close on a thread of its own, so the
         // open may come first, and is tried again.
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut c = loop {
-            match Connection::connect(&path).unwrap().open(None, 0, |_| {}) {
+            match address.clone().open(None, 0, |_| {}) {
                 Ok(session) => break Conversation::new(session),
                 Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
                 Err(e) => panic!("{e}"),
@@ -1058,23 +1506,22 @@ mod tests {
         assert_eq!(c.tokens(), start);
         let b = c;
 
-        // The server goes once asked to, and its sessions are gone.
-        let mut connection = Connection::connect(&path).unwrap();
-        let welcome = connection.hello().unwrap();
-        assert_eq!(welcome.sessions, 2);
+        // The server goes once asked to and its sessions are gone, and
+        // listens for no more of them meanwhile.
+        let welcome = address.hello().unwrap();
+        assert_eq!((welcome.sessions, welcome.guests), (2, 0));
         assert_eq!(welcome.build, build());
-        assert_eq!(connection.retire().unwrap(), 2);
-        assert!(!path.exists());
-        drop(connection);
+        assert_eq!(address.retire().unwrap(), 2);
         drop(a);
         drop(b);
         handle.join().unwrap();
+        assert!(stops_listening(&address));
     }
 
     #[test]
     fn a_conversation_sent_whole_again_is_read_once() {
-        let (path, handle) = server(&["</think>\n\nOne.", "</think>\n\nTwo."], None);
-        let mut session = open(&path);
+        let (address, handle) = server(&["</think>\n\nOne.", "</think>\n\nTwo."], None);
+        let mut session = open(&address);
         session.start("Be brief.", |_, _| {}).unwrap();
         let start = session.stats().prompt.tokens;
         ask(&mut session, "first");
@@ -1086,11 +1533,8 @@ mod tests {
         assert_eq!(two.trim(), "Two.");
         assert_eq!(session.stats().prompt.tokens - start, 2 * first);
 
-        let mut connection = Connection::connect(&path).unwrap();
-        connection.retire().unwrap();
-        drop(connection);
         drop(session);
-        handle.join().unwrap();
+        retire(&address, handle);
     }
 
     #[test]
@@ -1099,7 +1543,7 @@ mod tests {
         // The model holds partway into the thought until the server has
         // heard the interrupt, so that the interrupt lands inside the reply
         // however the threads are scheduled.
-        let (path, handle) = server(
+        let (address, handle) = server(
             &[
                 &format!(
                     "{thought}</think>\n\nSaid.<tool_call>\n<function=bash>\n<parameter=command>\necho\n</parameter>\n</function>\n</tool_call>"
@@ -1108,7 +1552,7 @@ mod tests {
             ],
             Some(20),
         );
-        let mut session = open(&path);
+        let mut session = open(&address);
         session.start("Be brief.", |_, _| {}).unwrap();
         let mut thoughts = 0;
         let reply = session
@@ -1128,130 +1572,238 @@ mod tests {
         // never said.
         assert!(thoughts < 100, "{thoughts}");
         assert!(reply.calls.is_empty());
+        // The session and the server have the same reply, cut short, so
+        // the next request goes on from it.
         let (next, _) = ask(&mut session, "on");
         assert_eq!(next.trim(), "Next.");
 
-        // A retired server exits once its session closes. Only the first
-        // retire unlinks the socket: a second, after another server has bound
-        // the path, leaves that one's socket be.
-        let mut connection = Connection::connect(&path).unwrap();
-        connection.retire().unwrap();
-        assert!(!path.exists());
-        fs::write(&path, "").unwrap();
-        connection.retire().unwrap();
-        assert!(path.exists());
-        fs::remove_file(&path).unwrap();
-        drop(connection);
         drop(session);
-        handle.join().unwrap();
+        retire(&address, handle);
     }
 
     #[test]
-    fn a_welcome_from_an_older_build_is_read() {
-        let older = r#"{"Welcome":{"build":"0.0.10-1-2","pid":7,"model":"qwen3.8-27b","device":"gpu","context":null,"sessions":1}}"#;
-        let Response::Welcome(welcome) = serde_json::from_str(older).unwrap() else {
-            panic!("not a welcome");
+    fn a_program_that_is_no_session_is_answered_as_the_api_has_it() {
+        let (address, handle) = server(
+            &[
+                "Listing.</think>\n\nLooking.<tool_call>\n<function=count>\n<parameter=upto>\n3\n</parameter>\n</function>\n</tool_call>",
+                "</think>\n\nThree of them.",
+                "</think>\n\nElsewhere.",
+            ],
+            None,
+        );
+        let tools = json!([{ "type": "function", "function": {
+            "name": "count",
+            "description": "Counts.",
+            "parameters": {
+                "type": "object",
+                "properties": { "upto": { "type": "integer" } },
+                "required": ["upto"],
+            },
+        } }]);
+        let mut messages = vec![
+            json!({ "role": "system", "content": "Be brief." }),
+            json!({ "role": "user", "content": "How many?" }),
+        ];
+        let (status, body) = post(&address, &json!({ "messages": messages, "tools": tools }));
+        assert_eq!(status, 200, "{body}");
+        let first: Value = serde_json::from_str(&body).unwrap();
+        let choice = &first["choices"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        let message = &choice["message"];
+        assert_eq!(message["content"].as_str().unwrap().trim(), "Looking.");
+        assert_eq!(
+            message["reasoning_content"].as_str().unwrap().trim(),
+            "Listing."
+        );
+        let call = &message["tool_calls"][0];
+        assert_eq!(call["function"]["name"], "count");
+        // The model wrote the number as text, and the tool takes a number.
+        let arguments: Value =
+            serde_json::from_str(call["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(arguments, json!({ "upto": 3 }));
+        // Nothing of dwim's own is said to a program that did not ask.
+        assert!(first.get("dwim").is_none());
+
+        // The program sends the reply back as it got it, with the call's
+        // result, and the server goes on from what the model has read.
+        messages.push(message.clone());
+        messages.push(json!({
+            "role": "tool",
+            "tool_call_id": call["id"],
+            "content": "1 2 3",
+        }));
+        let body = json!({
+            "messages": messages,
+            "tools": tools,
+            "stream": true,
+            "stream_options": { "include_usage": true },
+        });
+        let (status, stream) = post(&address, &body);
+        assert_eq!(status, 200, "{stream}");
+        let events: Vec<Value> = stream
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|data| *data != "[DONE]")
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        assert!(stream.trim_end().ends_with("data: [DONE]"), "{stream}");
+        assert!(events.iter().all(|event| event.get("dwim").is_none()));
+        let said: String = events
+            .iter()
+            .filter_map(|event| event["choices"][0]["delta"]["content"].as_str())
+            .collect();
+        assert_eq!(said.trim(), "Three of them.");
+        let finishes: Vec<&str> = events
+            .iter()
+            .filter_map(|event| event["choices"][0]["finish_reason"].as_str())
+            .collect();
+        assert_eq!(finishes, ["stop"]);
+        let usage = &events.last().unwrap()["usage"];
+        let prompt = usage["prompt_tokens"].as_u64().unwrap();
+        let cached = usage["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap();
+        let before = first["usage"]["prompt_tokens"].as_u64().unwrap();
+        assert!(cached > before && cached < prompt, "{usage}");
+
+        // Another conversation is another's: nothing of it was read.
+        let other = json!({ "messages": [{ "role": "user", "content": "Where?" }] });
+        let (status, body) = post(&address, &other);
+        assert_eq!(status, 200, "{body}");
+        let third: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            third["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap()
+                .trim(),
+            "Elsewhere."
+        );
+        assert_eq!(third["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+
+        // What is asked wrongly is refused as the API refuses it.
+        let (status, body) = post(&address, &json!({ "messages": [] }));
+        assert_eq!(status, 400, "{body}");
+        let refused: Value = serde_json::from_str(&body).unwrap();
+        assert!(refused["error"]["message"].is_string(), "{body}");
+
+        let welcome = address.hello().unwrap();
+        assert_eq!((welcome.sessions, welcome.guests), (0, 4));
+        retire(&address, handle);
+    }
+
+    #[test]
+    fn a_session_takes_the_sequence_of_a_program_that_is_none() {
+        let (address, handle) = server(
+            &[
+                "</think>\n\nOne.",
+                "</think>\n\nTwo.",
+                "</think>\n\nThree.",
+                "</think>\n\nFour.",
+            ],
+            None,
+        );
+        // Two programs have the server's two sequences.
+        let ask_as = |who: &str| {
+            let body =
+                json!({ "messages": [{ "role": "user", "content": who }], "max_tokens": 64 });
+            let (status, body) = post(&address, &body);
+            assert_eq!(status, 200, "{body}");
         };
-        assert_eq!((welcome.pid, welcome.room, welcome.sessions), (7, 0, 1));
+        ask_as("first");
+        ask_as("second");
+        // A session opens regardless, and a third program is answered
+        // too, on the sequence the one that asked the longest ago had.
+        let mut session = open(&address);
+        session.start("Be brief.", |_, _| {}).unwrap();
+        let (three, _) = ask(&mut session, "third");
+        assert_eq!(three.trim(), "Three.");
+        ask_as("fourth");
+
+        drop(session);
+        retire(&address, handle);
+    }
+
+    #[test]
+    fn a_page_in_a_browser_is_not_answered() {
+        let (address, handle) = server(&[], None);
+        let response = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .new_agent()
+            .post(format!("http://{}/dwim/retire", address.at()))
+            .header("Origin", "http://example.com")
+            .send("{}")
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 403);
+        assert!(address.hello().is_ok());
+        retire(&address, handle);
     }
 
     #[test]
     fn an_idle_server_exits() {
-        let path = env::temp_dir().join(format!("dwim-test-idle-{}.sock", process::id()));
-        let hello = Hello {
-            model: "tiny".to_string(),
-            device: "cpu".to_string(),
-            context: Some(7),
-            room: 1,
-        };
-        let mut server = Server::bind(&path, hello).unwrap();
+        let mut server = Server::bind("127.0.0.1:0", hello(1, Some(7))).unwrap();
         server.set_idle(Duration::from_millis(200));
-        // A client that connects while the model loads is told of it, and
-        // of who the server is at once.
-        let mut connection = Connection::connect(&path).unwrap();
-        let welcome = connection.hello().unwrap();
+        let address = Address::new(&server.address().to_string());
+        // Who the server is, it says at once, while the model loads.
+        let welcome = address.hello().unwrap();
         assert_eq!(welcome.context, Some(7));
         assert_eq!(welcome.pid, process::id());
+        // A session that opens meanwhile is told how the loading goes.
+        let opening = thread::spawn({
+            let address = address.clone();
+            move || {
+                let mut seen = Vec::new();
+                let session = address.open(None, 0, |status| seen.push(status)).unwrap();
+                (seen, session.capacity())
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while server.inner.peers().is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
         server.status(&Status::Weights { done: 1, total: 2 });
         let started = Instant::now();
         let handle = thread::spawn(move || {
-            let tokenizer = Tokenizer::tiny();
-            let model = Scripted::new(&tokenizer, &[], 1 << 12);
-            server
-                .run(
-                    Box::new(model),
-                    Arc::new(ChatMl::new(tokenizer).unwrap()),
-                    "cpu".to_string(),
-                    Size {
-                        sessions: 1,
-                        context: 1 << 12,
-                        model: 0,
-                        conversation: 0,
-                    },
-                    |_| Sampler::new(0.0, 1, 1.0, 0.0, 1),
-                )
-                .unwrap();
+            run(server, Scripted::new(&Tokenizer::tiny(), &[], 1 << 12), 1);
         });
-        let mut seen = Vec::new();
-        let session = connection
-            .open(None, 0, |status| seen.push(status))
-            .unwrap();
+        // The session ends as the thread that opened it does.
+        let (seen, capacity) = opening.join().unwrap();
         assert_eq!(seen, [Status::Weights { done: 1, total: 2 }]);
-        assert_eq!(session.capacity(), 1 << 12);
-        drop(session);
+        assert_eq!(capacity, 1 << 12);
         handle.join().unwrap();
         assert!(started.elapsed() >= Duration::from_millis(200));
-        assert!(!path.exists());
+        assert!(stops_listening(&address));
     }
 
     #[test]
     fn a_client_gone_before_its_session_opens_takes_no_room() {
-        let path = env::temp_dir().join(format!("dwim-test-gone-{}.sock", process::id()));
-        let hello = Hello {
-            model: "tiny".to_string(),
-            device: "cpu".to_string(),
-            context: None,
-            room: 1,
-        };
-        let mut server = Server::bind(&path, hello).unwrap();
+        let mut server = Server::bind("127.0.0.1:0", hello(1, None)).unwrap();
         server.set_idle(Duration::from_millis(200));
+        let address = Address::new(&server.address().to_string());
         // A client asks for a session while the model loads, and is gone
         // before it has loaded.
-        let mut gone = Stream::connect(&path).unwrap();
-        let mut open = serde_json::to_vec(&Request::Open {
+        let mut gone = TcpStream::connect(server.address()).unwrap();
+        let open = json!(Open {
             temperature: None,
             speculate: 0,
         })
+        .to_string();
+        write!(
+            gone,
+            "POST /dwim/session HTTP/1.1\r\nHost: dwim\r\nContent-Length: {}\r\n\r\n{open}",
+            open.len()
+        )
         .unwrap();
-        open.push(b'\n');
-        gone.write_all(&open).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while server.inner.peers().is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
         drop(gone);
-        // The server takes requests in the order its threads pass them on:
-        // the one that is gone is ahead once the server has heard of it.
-        thread::sleep(Duration::from_millis(50));
         let handle = thread::spawn(move || {
-            let tokenizer = Tokenizer::tiny();
-            let model = Scripted::new(&tokenizer, &[], 1 << 12);
-            server
-                .run(
-                    Box::new(model),
-                    Arc::new(ChatMl::new(tokenizer).unwrap()),
-                    "cpu".to_string(),
-                    Size {
-                        sessions: 1,
-                        context: 1 << 12,
-                        model: 0,
-                        conversation: 0,
-                    },
-                    |_| Sampler::new(0.0, 1, 1.0, 0.0, 1),
-                )
-                .unwrap();
+            run(server, Scripted::new(&Tokenizer::tiny(), &[], 1 << 12), 1);
         });
         // The one sequence there is goes to the client that is there.
-        let session = Connection::connect(&path)
-            .unwrap()
-            .open(None, 0, |_| {})
-            .unwrap();
+        let session = address.clone().open(None, 0, |_| {}).unwrap();
         drop(session);
         handle.join().unwrap();
     }

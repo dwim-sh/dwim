@@ -4,9 +4,9 @@ Terminal-Bench scores a task by the state the agent leaves its container
 in, so `dwim` runs in the container, where its tools see the files the
 tests do. It is the program run.py built, mounted at /opt/dwim/dwim, which
 runs on any image with glibc 2.28 or later. The model runs on this
-machine, in the `dwim` server run.py started from the same program, whose
-socket's directory is mounted at /run/dwim: a session checks that its
-server is of its own build, and the program mounted is the same file.
+machine, in the `dwim` server run.py started from the same program, which
+the container asks at its gateway, this machine: a session checks that
+its server is of its own build, and the program mounted is the same file.
 With a host for its provider, `dwim` asks the host from the container,
 with the key from Harbor's environment.
 """
@@ -16,16 +16,25 @@ from harbor.agents.base import BaseAgent
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
-# Where run.py mounts the program, the server's socket's directory, and
-# the Python that `--tools python` runs, which the task's image may lack.
+# Where run.py mounts the program, and the Python that `--tools python`
+# runs, which the task's image may lack.
 PROGRAM = "/opt/dwim/dwim"
-SOCKETS = "/run/dwim"
 PYTHON = "/opt/dwim/python/bin/python3"
 
-# Where `dwim` looks for the server's socket in the container: a directory
-# of its own, with a link named for the user the task runs as to the
-# socket mounted, which is named for the user the server runs as.
+# Where the number of the process `dwim` runs as is kept in the container.
 RUNTIME = "/tmp/dwim-runtime"
+
+# Sets `gateway` to the address the container's packets leave by, which
+# is the machine it runs on, from the kernel's table of routes: the
+# address is there in hexadecimal, its last part first. In the shell
+# alone, since a task's image may have no program that would tell.
+GATEWAY = (
+    "gateway=; while read -r _ to via _; do "
+    'if [ "$to" = 00000000 ]; then a=${via#??????}; via=${via%??}; b=${via#????}; via=${via%??}; '
+    'gateway=$(printf "%d.%d.%d.%d" 0x$a 0x$b 0x${via#??} 0x${via%??}); break; fi; '
+    "done < /proc/net/route; "
+    '[ -n "$gateway" ] || { echo "no route out of the container to ask the dwim server by" >&2; exit 1; }'
+)
 
 CONFIG = "/tmp/dwim-config"
 
@@ -37,10 +46,10 @@ KEYS = ("OPENROUTER_API_KEY", "AI_GATEWAY_API_KEY", "CEREBRAS_API_KEY")
 class Dwim(BaseAgent):
     """`dwim` answering the task's instruction as a one-off prompt."""
 
-    def __init__(self, logs_dir, model_name=None, *, provider="local", socket=None, endpoint=None, args=None, version=None, python=False, **kwargs):
+    def __init__(self, logs_dir, model_name=None, *, provider="local", port=None, endpoint=None, args=None, version=None, python=False, **kwargs):
         super().__init__(logs_dir, None, **kwargs)
         self.provider = provider
-        self.socket = socket
+        self.port = port
         self.endpoint = endpoint
         self.args = list(args or [])
         self._version = version
@@ -54,17 +63,13 @@ class Dwim(BaseAgent):
         return self._version
 
     async def setup(self, environment: BaseEnvironment) -> None:
-        """Checks that the program runs in the task's image and, for the
-        model on this machine, that the server's socket is there: without
-        it, `dwim` would start a server of its own in the container, and
-        download the model to it."""
+        """Checks that the program runs in the task's image. That the
+        server answers, `dwim` finds out itself: it starts none of its own
+        where the server it is told of is on another machine, as the
+        container's gateway is."""
         ran = await environment.exec(f"{PROGRAM} --version", timeout_sec=60)
         if ran.return_code != 0:
             raise RuntimeError(f"dwim does not run in this image: {(ran.stderr or ran.stdout or '').strip()}")
-        if self.provider == "local":
-            found = await environment.exec(f"test -S {SOCKETS}/{shlex.quote(self.socket)}", timeout_sec=60)
-            if found.return_code != 0:
-                raise RuntimeError(f"the dwim server's socket is not at {SOCKETS}/{self.socket} in the container")
 
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
         """Runs `dwim` on the instruction in the task's directory, with its
@@ -82,9 +87,9 @@ class Dwim(BaseAgent):
             config = shlex.quote(json.dumps({"endpoint": {"url": self.endpoint}}))
             script += f"mkdir -p {CONFIG}/dwim && printf %s {config} > {CONFIG}/dwim/config.json && "
         if self.provider == "local":
-            script += f"ln -sf {SOCKETS}/{shlex.quote(self.socket)} {RUNTIME}/dwim-$(id -u).sock && "
+            script += f"{{ {GATEWAY}; }} && export DWIM_SERVER=$gateway:{int(self.port)} && "
         script += f"exec {shlex.join(command)} > {logs}/dwim.txt 2>&1"
-        env = {"XDG_RUNTIME_DIR": RUNTIME, "XDG_CONFIG_HOME": CONFIG} | {key: os.environ[key] for key in KEYS if os.environ.get(key)}
+        env = {"XDG_CONFIG_HOME": CONFIG} | {key: os.environ[key] for key in KEYS if os.environ.get(key)}
         if self.python:
             env["DWIM_PYTHON"] = PYTHON
         try:
