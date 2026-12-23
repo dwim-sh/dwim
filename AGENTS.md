@@ -49,14 +49,14 @@ in one program. One package: `lib.rs` is the library, `cli/` and
 - `harness/` - the agent: system prompt (includes this file), tool loop,
   the plan of the work, compaction, thinking budget, transcript
 - `providers/` - where a session's model runs: `Provider` is a model
-  asked with the whole conversation each time, as a chat API is, and
-  `conversation` the `Session` the harness holds on one. A directory
-  each: `dwim` is the dwim server over its Unix socket (`remote`), and
-  reaching or starting that server (`launch`); `hosted` is a model at a
-  host over its chat completions API, and `openrouter`, `vercel`
-  (Vercel's AI Gateway) and `cerebras` the hosts: where each is asked,
-  what it is asked in its own way, and the key to it; `endpoint` the
-  user's own server
+  asked with the whole conversation each time, as a chat API is,
+  `conversation` the `Session` the harness holds on one (owning
+  `Box<dyn Provider>`), and `keys` API key lookup and storage. `dwim/`
+  is the local dwim server over its Unix socket (`client`, `launch`);
+  `completions/` is the HTTP chat completions API client (`Client`,
+  `Dialect`, `messages`, `stream`); `openrouter/` (with OAuth `login`),
+  `vercel`, `cerebras`, and `endpoint/` (with server `probe`) each
+  implement `Dialect`
 - `server/` - the process that has the model, and the `protocol` it is
   asked in: a request carries the whole conversation, and the server
   reads only what it has not read of it

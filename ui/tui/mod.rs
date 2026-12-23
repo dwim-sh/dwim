@@ -35,8 +35,7 @@ use crate::{
     harness::{self, Event, Transcript},
     model::{Device, Model, Size},
     providers::{
-        Kind, endpoint,
-        hosted::{self, Host},
+        Auth, Kind, completions, endpoint, keys,
         openrouter::{self, login::Login},
     },
     sys::browser,
@@ -82,7 +81,7 @@ pub fn run(
     } else {
         session::provider(settings.provider, model)?
     };
-    let context = settings.context.unwrap_or(hosted::CONTEXT);
+    let context = settings.context.unwrap_or(completions::DEFAULT_CONTEXT);
     let device = settings.device;
     let thinking_budget = settings.thinking_budget;
     let served = settings.served.as_ref().and_then(|served| served.model);
@@ -188,10 +187,10 @@ pub fn run(
     result
 }
 
-/// A key to a host, or the address of the user's own server, being typed
+/// A key to a provider, or the address of the user's own server, being typed
 /// or pasted in.
 struct KeyEntry {
-    host: &'static Host,
+    provider: Kind,
     /// The key, or the address, so far.
     key: String,
     /// What was wrong with the last thing pasted, if it was not taken.
@@ -225,15 +224,12 @@ impl KeyEntry {
             return "Where it answers the chat completions API, as http://localhost:8080"
                 .to_string();
         }
-        match self.host.kind {
-            Kind::Endpoint => {
+        match self.provider.auth() {
+            Auth::Endpoint => {
                 "Paste the key the server takes, or enter to go on without one".to_string()
             }
-            Kind::Vercel => {
-                "Paste a key made in the Vercel dashboard, under AI Gateway".to_string()
-            }
-            Kind::Cerebras => "Paste a key made in the Cerebras cloud console".to_string(),
-            Kind::OpenRouter | Kind::Local => "Paste a key made in its settings".to_string(),
+            Auth::ApiKey { hint, .. } => hint.to_string(),
+            Auth::OAuth { .. } | Auth::None => "Paste a key made in its settings".to_string(),
         }
     }
 
@@ -269,7 +265,7 @@ impl KeyEntry {
             key.push(span(format!("  {length} characters")).dark_gray());
         }
         let mut rows = vec![
-            vec![span(format!("  Key to {}", self.host.name)).bold()],
+            vec![span(format!("  Key to {}", self.provider.name())).bold()],
             Line::new(),
             vec![span(format!("  {}", self.hint())).dark_gray()],
             Line::new(),
@@ -947,12 +943,12 @@ impl App {
     /// The model the session goes on with at `provider`: the one it is on
     /// if it runs there, and the first of the models that does otherwise.
     fn model_at(&self, provider: Kind) -> Model {
-        if session::runs(provider, self.model) {
+        if provider.supports(self.model) {
             return self.model;
         }
         Model::ALL
             .into_iter()
-            .find(|&model| session::runs(provider, model))
+            .find(|&model| provider.supports(model))
             .unwrap_or(self.model)
     }
 
@@ -982,41 +978,41 @@ impl App {
             KeyCode::Esc => self.logins = None,
             KeyCode::Char('c') if ctrl => self.logins = None,
             KeyCode::Char('d') => {
-                let (host, kept) = (logins.account().host, logins.account().kept);
+                let (provider, kept) = (logins.account().provider, logins.account().kept);
                 self.logins = None;
-                if host.kind == Kind::Endpoint {
+                if provider == Kind::Endpoint {
                     self.forget_server(kept);
                 } else {
-                    self.sign_out(host, kept);
+                    self.sign_out(provider, kept);
                 }
             }
             KeyCode::Enter => {
-                let host = logins.account().host;
+                let provider = logins.account().provider;
                 self.logins = None;
-                self.sign_in_at(host);
+                self.sign_in_at(provider);
             }
             _ => {}
         }
     }
 
-    /// Starts signing in to `host`: in the browser for OpenRouter, by
+    /// Starts signing in to `provider`: in the browser for OpenRouter, by
     /// taking the address of the user's own server, and with a key made
-    /// at the host for the others.
-    fn sign_in_at(&mut self, host: &'static Host) {
-        match host.kind {
-            Kind::OpenRouter => self.sign_in(),
-            Kind::Endpoint => {
+    /// at the provider for the others.
+    fn sign_in_at(&mut self, provider: Kind) {
+        match provider.auth() {
+            Auth::OAuth { .. } => self.sign_in(),
+            Auth::Endpoint => {
                 let kept = self.config().and_then(|config| config.endpoint());
                 self.key_entry = Some(KeyEntry {
-                    host,
+                    provider,
                     key: kept.map(|address| address.url).unwrap_or_default(),
                     refused: None,
                     address: true,
                 });
             }
-            _ => {
+            Auth::ApiKey { .. } | Auth::None => {
                 self.key_entry = Some(KeyEntry {
-                    host,
+                    provider,
                     key: String::new(),
                     refused: None,
                     address: false,
@@ -1051,23 +1047,23 @@ impl App {
             KeyCode::Enter => match welcome.entered() {
                 Entered::Nothing => {}
                 Entered::Download(model) => self.fetch(model),
-                Entered::Start(provider, model) => match provider.host() {
-                    Some(host) if !session::ready(provider, model) => {
-                        self.sign_in_at(host);
-                        // Where such a server most often answers, to
-                        // keep or to type over.
-                        if let Some(entry) = &mut self.key_entry
-                            && entry.address
-                            && entry.key.is_empty()
-                        {
-                            entry.key = "http://localhost:8080".to_string();
-                        }
+                Entered::Start(provider, model)
+                    if !provider.is_local() && !session::ready(provider, model) =>
+                {
+                    self.sign_in_at(provider);
+                    // Where such a server most often answers, to
+                    // keep or to type over.
+                    if let Some(entry) = &mut self.key_entry
+                        && entry.address
+                        && entry.key.is_empty()
+                    {
+                        entry.key = "http://localhost:8080".to_string();
                     }
-                    _ => {
-                        self.welcome = None;
-                        self.switch(provider, model);
-                    }
-                },
+                }
+                Entered::Start(provider, model) => {
+                    self.welcome = None;
+                    self.switch(provider, model);
+                }
             },
             _ => {}
         }
@@ -1192,27 +1188,27 @@ impl App {
         true
     }
 
-    /// Forgets the key to `host` kept from signing in, if one is `kept`,
-    /// and says what is left: a session on the host goes on with the key
+    /// Forgets the key to `provider` kept from signing in, if one is `kept`,
+    /// and says what is left: a session on the provider goes on with the key
     /// it has, and a key in the environment is still there.
-    fn sign_out(&mut self, host: &'static Host, kept: bool) {
-        let name = host.name;
-        let environment = hosted::key::environment(host).is_some();
+    fn sign_out(&mut self, provider: Kind, kept: bool) {
+        let name = provider.name();
+        let env_var = provider.env_var().unwrap_or("");
+        let environment = keys::from_env(provider).is_some();
         if !kept {
             self.say(&view::notice(if environment {
-                format!("The key to {name} is in {}: unset it to sign out", host.key)
+                format!("The key to {name} is in {env_var}: unset it to sign out")
             } else {
                 format!("Not signed in to {name}")
             }));
             return;
         }
-        match hosted::key::forget(host) {
+        match keys::remove(provider) {
             Ok(_) => {
                 self.say(&view::notice(format!("Signed out of {name}")));
                 if environment {
                     self.say(&view::notice(format!(
-                        "{} is set, and is still the key to {name}",
-                        host.key
+                        "{env_var} is set, and is still the key to {name}"
                     )));
                 }
             }
@@ -1230,7 +1226,7 @@ impl App {
                 config.set_endpoint(None);
                 config.save()
             })
-            .and_then(|()| hosted::key::forget(&endpoint::HOST));
+            .and_then(|()| keys::remove(Kind::Endpoint));
         match forgotten {
             Ok(_) => self.say(&view::notice("Forgot your server, and the key to it")),
             Err(e) => self.say(&view::notice(format!("Cannot forget your server: {e}"))),
@@ -1253,11 +1249,11 @@ impl App {
                 entry.key.pop();
             }
             KeyCode::Enter if entry.address && !entry.key.is_empty() => {
-                let (host, url) = (entry.host, std::mem::take(&mut entry.key));
+                let (provider, url) = (entry.provider, std::mem::take(&mut entry.key));
                 self.key_entry = None;
                 if self.keep_server(url) {
                     self.key_entry = Some(KeyEntry {
-                        host,
+                        provider,
                         key: String::new(),
                         refused: None,
                         address: false,
@@ -1265,23 +1261,23 @@ impl App {
                 }
             }
             // The user's server may take no key.
-            KeyCode::Enter if entry.host.kind == Kind::Endpoint && !entry.address => {
+            KeyCode::Enter if entry.provider == Kind::Endpoint && !entry.address => {
                 let key = std::mem::take(&mut entry.key);
                 self.key_entry = None;
                 if key.is_empty() {
                     self.server_given(None);
                 } else {
-                    match hosted::key::keep(&endpoint::HOST, &key) {
+                    match keys::store(Kind::Endpoint, &key) {
                         Ok(path) => self.server_given(Some(&path)),
                         Err(e) => self.say(&view::notice(format!("Cannot keep the key: {e}"))),
                     }
                 }
             }
             KeyCode::Enter if !entry.key.is_empty() => {
-                let (host, key) = (entry.host, std::mem::take(&mut entry.key));
+                let (provider, key) = (entry.provider, std::mem::take(&mut entry.key));
                 self.key_entry = None;
-                match hosted::key::keep(host, &key) {
-                    Ok(path) => self.signed_in_to(host, &path),
+                match keys::store(provider, &key) {
+                    Ok(path) => self.signed_in_to(provider, &path),
                     Err(e) => self.say(&view::notice(format!("Cannot keep the key: {e}"))),
                 }
             }
@@ -1309,7 +1305,6 @@ impl App {
     }
 
     fn server_given(&mut self, key: Option<&Path>) {
-        let host = &endpoint::HOST;
         let url = self
             .config()
             .and_then(|config| config.endpoint())
@@ -1321,48 +1316,47 @@ impl App {
         if let Some(path) = key {
             self.say(&view::notice(format!("Key to it kept in {}", tilde(path))));
         }
-        self.go_on_at(host);
+        self.go_on_at(Kind::Endpoint);
     }
 
-    /// Goes on from signing in to `host`, with the key kept at `path`:
+    /// Goes on from signing in to `provider`, with the key kept at `path`:
     /// says so, and opens the session there if it has no model yet, or
     /// again with the new key if it is there already. A session
     /// elsewhere stays where it is, for `/model` to move.
-    fn signed_in_to(&mut self, host: &'static Host, path: &Path) {
-        let name = host.name;
+    fn signed_in_to(&mut self, provider: Kind, path: &Path) {
+        let name = provider.name();
         self.say(&view::notice(format!(
             "Signed in to {name} · key kept in {}",
             tilde(path)
         )));
-        if hosted::key::environment(host).is_some() {
+        if let Some(env_var) = provider.env_var()
+            && keys::from_env(provider).is_some()
+        {
             self.say(&view::notice(format!(
-                "{} is set, and is used ahead of the key kept: unset it to use this one",
-                host.key
+                "{env_var} is set, and is used ahead of the key kept: unset it to use this one"
             )));
         }
-        self.go_on_at(host);
+        self.go_on_at(provider);
     }
 
-    /// Opens the session at `host` if it has no model yet or is already
+    /// Opens the session at `provider` if it has no model yet or is already
     /// there; a session elsewhere stays, for `/model` to move.
-    fn go_on_at(&mut self, host: &'static Host) {
-        let name = host.name;
-        if self.provider.is_some_and(|provider| provider != host.kind) {
+    fn go_on_at(&mut self, provider: Kind) {
+        let name = provider.name();
+        if self.provider.is_some_and(|current| current != provider) {
             self.say(&view::notice(format!(
                 "/model moves the conversation to {name}"
             )));
             return;
         }
-        let disabled = self.provider.is_none()
-            && self
-                .config()
-                .is_none_or(|config| config.disabled(host.kind));
+        let disabled =
+            self.provider.is_none() && self.config().is_none_or(|config| config.disabled(provider));
         if disabled {
             self.say(&view::notice(format!(
                 "{name} is disabled · /provider enables it"
             )));
         } else {
-            self.switch(host.kind, self.model_at(host.kind));
+            self.switch(provider, self.model_at(provider));
         }
     }
 
@@ -1409,12 +1403,12 @@ impl App {
         };
         self.signin = None;
         match key.and_then(|key| match key {
-            Some(key) => hosted::key::keep(&openrouter::HOST, &key)
+            Some(key) => keys::store(Kind::OpenRouter, &key)
                 .map(Some)
                 .map_err(|e| format!("cannot keep the key: {e}")),
             None => Ok(None),
         }) {
-            Ok(Some(path)) => self.signed_in_to(&openrouter::HOST, &path),
+            Ok(Some(path)) => self.signed_in_to(Kind::OpenRouter, &path),
             Ok(None) => {}
             Err(e) => {
                 self.lines.push(
@@ -2027,15 +2021,16 @@ impl App {
         let Some(provider) = self.provider else {
             return view::notice(view::no_provider(openrouter::key().is_some()));
         };
-        match provider.host() {
-            Some(host) => view::hosted_listing(host, self.model, self.context, columns),
-            None => view::model_listing(
+        if provider.is_local() {
+            view::model_listing(
                 self.model,
                 self.device,
                 self.device_name.as_deref(),
                 self.size.as_ref(),
                 columns,
-            ),
+            )
+        } else {
+            view::provider_listing(provider, self.model, self.context, columns)
         }
     }
 
@@ -2341,7 +2336,7 @@ impl App {
                     span(format!("● Local model is {doing}")),
                     span(" · /model picks another model or provider").dark_gray(),
                 ]),
-                Some(Kind::OpenRouter | Kind::Vercel | Kind::Cerebras | Kind::Endpoint) => None,
+                Some(_) => None,
             };
         }
         let (frame, verb, details) = self.doing()?;
@@ -2520,7 +2515,7 @@ mod tests {
     #[test]
     fn does_not_take_pasted_prose_for_a_key() {
         let mut entry = KeyEntry {
-            host: &openrouter::HOST,
+            provider: Kind::OpenRouter,
             key: String::new(),
             refused: None,
             address: false,

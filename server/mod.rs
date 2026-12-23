@@ -884,10 +884,7 @@ mod tests {
     use crate::{
         inference::testing::Scripted,
         model::{Session, Tokenizer, Turn, qwen::ChatMl},
-        providers::{
-            Conversation, Provider,
-            dwim::{Connection, Remote},
-        },
+        providers::{Conversation, Provider, dwim::Connection},
     };
 
     use super::*;
@@ -951,13 +948,13 @@ mod tests {
         (path, handle)
     }
 
-    fn open(path: &Path) -> Conversation<Remote> {
+    fn open(path: &Path) -> Conversation {
         let connection = Connection::connect(path).unwrap();
         Conversation::new(connection.open(None, 0, |_| {}).unwrap())
     }
 
     /// The text of a reply to `message`.
-    fn ask(session: &mut Conversation<Remote>, message: &str) -> (String, crate::model::Reply) {
+    fn ask(session: &mut Conversation, message: &str) -> (String, crate::model::Reply) {
         let mut text = String::new();
         let reply = session
             .send(message, |chunk| {
