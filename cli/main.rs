@@ -23,16 +23,7 @@ fn main() {
 fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
     let command = opts.command();
     let config = Config::load()?;
-    let mut settings = opts.settings(&command, &config);
-    if command.is_session()
-        && let Some(note) = session::follow_server(
-            &mut settings,
-            opts.model.is_some(),
-            opts.reasoning_effort.is_some(),
-        )
-    {
-        eprintln!("{note}");
-    }
+    let settings = opts.settings(&command, &config);
     match command {
         Command::Version => {
             println!("dwim {}", env!("CARGO_PKG_VERSION"));

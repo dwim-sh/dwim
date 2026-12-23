@@ -70,12 +70,15 @@ const TICK: Duration = Duration::from_millis(80);
 /// place of the screen, which asks where the model is to run, and loads
 /// none until it is told.
 pub fn run(
-    settings: Settings,
+    mut settings: Settings,
     verbose: bool,
     transcript: Option<&Path>,
 ) -> Result<(), Box<dyn Error>> {
     let log = Transcript::open(transcript)?;
     let transcript = log.path().map(Path::to_path_buf);
+    // The user's own server is asked what it serves, unless the command
+    // line named the model, and what it said is shown in the conversation.
+    let served_note = session::follow_server(&mut settings);
     let model = settings.model;
     let first_run = settings.provider.is_none() && session::first_run();
     let provider = if first_run {
@@ -165,6 +168,11 @@ pub fn run(
             columns,
         );
         app.say(&lines);
+    }
+    if let Some(note) = served_note {
+        for line in note.lines() {
+            app.say(&[vec![span(format!("● {line}")).dark_gray()]]);
+        }
     }
     let result = app.run();
     let transcript = app.transcript.clone();
