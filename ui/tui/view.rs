@@ -7,7 +7,7 @@ use ratatui::style::Stylize;
 
 use crate::{
     model::{Device, Model, OnDisk, Size},
-    providers::{Kind, hosted::Host},
+    providers::Kind,
     ui::{tilde, units},
 };
 
@@ -103,14 +103,14 @@ pub fn model_listing(
     report(header, table(rows), columns)
 }
 
-/// The model at `host`, for the `/model` command: what the host calls
-/// it, and how much conversation the session has room for, as a table of
-/// labels and values.
-pub fn hosted_listing(host: &Host, model: Model, context: usize, columns: usize) -> Vec<Line> {
+/// The model at a remote `provider`, for the `/model` command: what the
+/// provider calls it, and how much conversation the session has room for,
+/// as a table of labels and values.
+pub fn provider_listing(provider: Kind, model: Model, context: usize, columns: usize) -> Vec<Line> {
     let header = vec![span("● "), span(model.name().to_string()).bold()];
     let rows = vec![
-        ("provider", host.name.to_string()),
-        ("model", (host.model)(model).to_string()),
+        ("provider", provider.name().to_string()),
+        ("model", provider.model_id(model).to_string()),
         ("context", format!("{context} tokens")),
     ];
     report(header, table(rows), columns)
@@ -118,16 +118,16 @@ pub fn hosted_listing(host: &Host, model: Model, context: usize, columns: usize)
 
 /// Where the model runs, for the provider picked that the session is on.
 pub fn provider_notice(provider: Kind, model: Model) -> String {
-    match provider.host() {
-        None => format!("{model} runs on this machine, in the dwim server · /server shows it"),
-        Some(host) if host.kind == Kind::Endpoint => {
-            format!("{} runs at {}", model.name(), host.name)
+    match provider {
+        Kind::Local => {
+            format!("{model} runs on this machine, in the dwim server · /server shows it")
         }
-        Some(host) => format!(
+        Kind::Endpoint => format!("{} runs at {}", model.name(), provider.name()),
+        _ => format!(
             "{} runs at {}, as {}",
             model.name(),
-            host.name,
-            (host.model)(model)
+            provider.name(),
+            provider.model_id(model)
         ),
     }
 }
@@ -165,9 +165,10 @@ pub fn no_provider(key: bool) -> String {
 
 /// How moving the conversation to another model is acknowledged.
 pub fn switched(model: Model, provider: Kind) -> String {
-    match provider.host() {
-        None => format!("Switched to {model}, on this machine"),
-        Some(host) => format!("Switched to {model}, at {}", host.name),
+    if provider.is_local() {
+        format!("Switched to {model}, on this machine")
+    } else {
+        format!("Switched to {model}, at {}", provider.name())
     }
 }
 

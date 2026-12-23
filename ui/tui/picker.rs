@@ -17,11 +17,7 @@
 use ratatui::style::Stylize;
 use unicode_width::UnicodeWidthStr;
 
-use crate::{
-    model::Model,
-    providers::{Kind, hosted::Host},
-    server,
-};
+use crate::{model::Model, providers::Kind, server};
 
 use super::screen::{Line, span, wrap, wrap_indented};
 
@@ -267,10 +263,10 @@ pub struct Logins {
     at: usize,
 }
 
-/// A host to sign in to: what there is of a key to it, and whether one is
+/// A provider to sign in to: what there is of a key to it, and whether one is
 /// kept from signing in, which signing out forgets.
 pub struct Account {
-    pub host: &'static Host,
+    pub provider: Kind,
     pub note: String,
     pub kept: bool,
 }
@@ -299,12 +295,12 @@ impl Logins {
     /// The picker as rows, and which of them the cursor is on: the hosts,
     /// each with what there is of a key to it.
     pub fn rows(&self) -> (Vec<Line>, usize) {
-        let names = self.accounts.iter().map(|a| a.host.name.len());
+        let names = self.accounts.iter().map(|a| a.provider.name().len());
         let names = names.max().unwrap_or(0);
         let mut rows = vec![vec![span("  Sign in").bold()], Line::new()];
         let mut cursor = 0;
         for (i, account) in self.accounts.iter().enumerate() {
-            let name = format!("{:<names$}  ", account.host.name);
+            let name = format!("{:<names$}  ", account.provider.name());
             rows.push(if i == self.at {
                 cursor = rows.len();
                 vec![span(format!("  › {name}")).bold(), span(&account.note)]
