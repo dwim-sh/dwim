@@ -110,7 +110,13 @@ pub fn provider_listing(provider: Kind, model: Model, context: usize, columns: u
     let header = vec![span("● "), span(model.name().to_string()).bold()];
     let rows = vec![
         ("provider", provider.name().to_string()),
-        ("model", provider.model_id(model).to_string()),
+        (
+            "model",
+            provider
+                .model_id(model)
+                .unwrap_or_else(|| model.name())
+                .to_string(),
+        ),
         ("context", format!("{context} tokens")),
     ];
     report(header, table(rows), columns)
@@ -127,7 +133,7 @@ pub fn provider_notice(provider: Kind, model: Model) -> String {
             "{} runs at {}, as {}",
             model.name(),
             provider.name(),
-            provider.model_id(model)
+            provider.model_id(model).unwrap_or_else(|| model.name())
         ),
     }
 }

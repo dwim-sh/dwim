@@ -803,7 +803,10 @@ mod tests {
         replies: Vec<String>,
     ) -> (Client, thread::JoinHandle<Vec<Value>>) {
         let (url, serving) = server(replies);
-        let model_id = dialect.kind().model_id(model);
+        let model_id = dialect
+            .kind()
+            .model_id(model)
+            .unwrap_or_else(|| model.name());
         let client = Client::new(
             dialect,
             Config::new(
@@ -934,7 +937,7 @@ mod tests {
             Config::new(
                 url,
                 Some("key".to_string()),
-                Kind::OpenRouter.model_id(Model::Qwen35b),
+                Kind::OpenRouter.model_id(Model::Qwen35b).unwrap(),
                 Params {
                     model: Model::Qwen35b,
                     effort: Effort::Medium,
