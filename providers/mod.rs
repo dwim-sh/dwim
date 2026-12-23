@@ -6,7 +6,7 @@
 //! own to reuse. A [`Conversation`] is the session the harness holds on
 //! one.
 //!
-//! There are two transports: [`dwim::Remote`] for the local dwim server over
+//! There are two transports: [`dwim::Client`] for the local dwim server over
 //! its Unix socket, and [`completions::Client`] for HTTP chat completions
 //! providers — OpenRouter, Vercel's AI Gateway, Cerebras, or a server of the
 //! user's own — each customized by a [`completions::Dialect`].

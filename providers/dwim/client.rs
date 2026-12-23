@@ -61,7 +61,7 @@ impl Connection {
         temperature: Option<f32>,
         speculate: usize,
         mut on_status: impl FnMut(Status),
-    ) -> Result<Remote> {
+    ) -> Result<Client> {
         let request = Request::Open {
             temperature,
             speculate,
@@ -81,7 +81,7 @@ impl Connection {
             capacity,
             sampling,
         } = opened;
-        Ok(Remote {
+        Ok(Client {
             connection: self,
             device,
             size,
@@ -138,10 +138,10 @@ fn unexpected(response: &Response) -> Box<dyn Error> {
     format!("unexpected response from the dwim server: {response:?}").into()
 }
 
-/// A session on the server, held over a connection to it. The server
+/// A session on the dwim server, held over a connection to it. The server
 /// keeps what the session has read of a conversation, so a request that
 /// goes on from the last costs only what it adds.
-pub struct Remote {
+pub struct Client {
     connection: Connection,
     device: String,
     size: Size,
@@ -151,7 +151,7 @@ pub struct Remote {
     on_status: Box<dyn FnMut(Status) + Send>,
 }
 
-impl Remote {
+impl Client {
     /// Ends the session: the server is told it is over, and whatever is
     /// asked of it after fails.
     pub fn close(&mut self) {
@@ -200,7 +200,7 @@ impl Remote {
     }
 }
 
-impl Provider for Remote {
+impl Provider for Client {
     fn kind(&self) -> Kind {
         Kind::Local
     }
@@ -210,7 +210,7 @@ impl Provider for Remote {
     }
 
     fn close(&mut self) {
-        Remote::close(self);
+        Client::close(self);
     }
 
     fn capacity(&self) -> usize {

@@ -459,28 +459,15 @@ pub fn open(
     }
     let on_status = Arc::new(Mutex::new(on_status));
     let mut notify = |status| (on_status.lock().unwrap())(status);
-    let connection = server::connect(&settings.server(), &mut notify)?;
-    notify(Status::Opening);
-    // A session that connects once the model is loaded, or part way
-    // through, is told of the device and the size afterwards instead.
-    let (mut device_told, mut size_told) = (false, false);
-    let mut remote = connection.open(settings.temperature, settings.speculate, |status| {
-        match status {
-            Status::Device(_) => device_told = true,
-            Status::Sized(_) => size_told = true,
-            _ => {}
-        }
-        notify(status)
-    })?;
-    if !device_told {
-        notify(Status::Device(remote.device().to_string()));
-    }
-    if !size_told {
-        notify(Status::Sized(remote.size()));
-    }
+    let mut client = server::open(
+        &settings.server(),
+        settings.temperature,
+        settings.speculate,
+        &mut notify,
+    )?;
     let busy = on_status.clone();
-    remote.on_status(move |status| (busy.lock().unwrap())(status));
-    let mut session = Conversation::new(remote);
+    client.on_status(move |status| (busy.lock().unwrap())(status));
+    let mut session = Conversation::new(client);
     session.start(&system, |read, total| {
         notify(Status::Prompting { read, total })
     })?;

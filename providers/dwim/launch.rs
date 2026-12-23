@@ -12,7 +12,10 @@ use std::{
 
 use crate::{
     model::{Device, Result},
-    providers::{Provider, dwim::Connection},
+    providers::{
+        Provider,
+        dwim::{Client, Connection},
+    },
     server::{
         self,
         protocol::{Status, Welcome},
@@ -77,6 +80,37 @@ pub fn stop(session: &mut dyn Provider) -> Result<()> {
 /// Whether `welcome` is from a server of this build of dwim.
 pub fn same_build(welcome: &Welcome) -> bool {
     welcome.build == server::build()
+}
+
+/// Connects to the server, starting or replacing it as needed, and opens a
+/// session sampled at `temperature` (or the model's default) with
+/// `speculate` draft tokens, reporting progress to `on_status`.
+pub fn open(
+    options: &Options,
+    temperature: Option<f32>,
+    speculate: usize,
+    on_status: &mut impl FnMut(Status),
+) -> Result<Client> {
+    let connection = connect(options, on_status)?;
+    on_status(Status::Opening);
+    // A session that connects once the model is loaded, or part way
+    // through, is told of the device and the size afterwards instead.
+    let (mut device_told, mut size_told) = (false, false);
+    let client = connection.open(temperature, speculate, |status| {
+        match status {
+            Status::Device(_) => device_told = true,
+            Status::Sized(_) => size_told = true,
+            _ => {}
+        }
+        on_status(status)
+    })?;
+    if !device_told {
+        on_status(Status::Device(client.device().to_string()));
+    }
+    if !size_told {
+        on_status(Status::Sized(client.size()));
+    }
+    Ok(client)
 }
 
 /// Connects to the server, starting one when none is listening. A server
