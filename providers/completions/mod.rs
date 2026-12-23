@@ -259,57 +259,64 @@ impl Client {
     /// one, is ended the same way, [`ENDINGS`] times in all.
     fn complete(
         &mut self,
-        messages: (Vec<Value>, Vec<Value>),
+        (base_messages, tools): (Vec<Value>, Vec<Value>),
         limit: usize,
         effort: Effort,
         ending: Option<(usize, &str)>,
         mut on_chunk: impl FnMut(Chunk) -> ControlFlow<()>,
     ) -> Result<Outcome> {
-        let (messages, tools) = messages;
-        let mut body = json!({
-            "model": self.model_id(),
-            "messages": messages,
-            "stream": true,
-            "max_tokens": limit.clamp(1, MAX_REPLY),
-            "temperature": self.sampling.temperature,
-            "top_p": self.sampling.top_p,
-        });
-        if !tools.is_empty() {
-            body["tools"] = Value::Array(tools);
-        }
-        self.dialect.prepare_request(
-            &mut body,
-            RequestMeta {
-                sampling: &self.sampling,
-                effort: Some(effort),
-                continuing: false,
-            },
-        );
         let most = ending.map(|(tokens, _)| tokens * THOUGHT_BYTES);
-        let asked = messages
-            .last()
-            .and_then(|last| last["content"].as_str())
-            .unwrap_or("")
-            .to_string();
         let mut thought = String::new();
         let mut endings = 0;
         loop {
             // A reply has to come of the thought, so the one after the
             // last ending is let run.
             let most = most.filter(|_| endings < ENDINGS);
-            let continuing = endings > 0 && self.continuing();
-            let asked_for = if endings == 0 || continuing {
-                self.ask_within(&body, self.thinking(endings == 0), most, &mut on_chunk)
+            let max_tokens = if endings == 0 {
+                limit
             } else {
-                self.ask_unthinking(&mut body, most, &mut on_chunk)
+                limit.saturating_sub(thought.len().div_ceil(THOUGHT_BYTES))
+            };
+            let continuing = endings > 0 && self.continuing();
+            let asked_for = if endings == 0 {
+                let body = self.build_request(
+                    base_messages.clone(),
+                    &tools,
+                    max_tokens,
+                    RequestMeta {
+                        sampling: &self.sampling,
+                        effort: Some(effort),
+                        continuing: false,
+                    },
+                );
+                self.ask_within(&body, self.thinking(true), most, &mut on_chunk)
+            } else if continuing {
+                self.dialect
+                    .before_continue(&self.agent, &self.url, self.api_key.as_deref());
+                let body = self.build_request(
+                    self.continued_messages(&base_messages, &thought),
+                    &tools,
+                    max_tokens,
+                    RequestMeta {
+                        sampling: &self.sampling,
+                        effort: Some(effort),
+                        continuing: true,
+                    },
+                );
+                self.ask_within(&body, self.thinking(false), most, &mut on_chunk)
+            } else {
+                self.ask_unthinking(
+                    &base_messages,
+                    &tools,
+                    max_tokens,
+                    &thought,
+                    most,
+                    &mut on_chunk,
+                )
             };
             let (outcome, over) = match asked_for {
                 Err(failure) if continuing && failure.kind == FailureKind::Refused => {
                     self.continues = false;
-                    if let Some(messages) = body["messages"].as_array_mut() {
-                        messages.pop();
-                    }
-                    self.follow_message(&mut body, &asked, &thought);
                     continue;
                 }
                 asked_for => asked_for?,
@@ -337,33 +344,31 @@ impl Client {
                     ..outcome
                 });
             }
-            body["max_tokens"] = json!(
-                limit
-                    .saturating_sub(thought.len().div_ceil(THOUGHT_BYTES))
-                    .clamp(1, MAX_REPLY)
-            );
-            if !self.continuing() {
-                self.follow_message(&mut body, &asked, &thought);
-                continue;
-            }
-            self.dialect
-                .before_continue(&self.agent, &self.url, self.api_key.as_deref());
-            let start = self.model.thought_to_continue(&thought);
-            if let Some(messages) = body["messages"].as_array_mut() {
-                if endings > 1 {
-                    messages.pop();
-                }
-                messages.push(json!({ "role": "assistant", "content": "", "reasoning": start }));
-            }
-            self.dialect.prepare_request(
-                &mut body,
-                RequestMeta {
-                    sampling: &self.sampling,
-                    effort: Some(effort),
-                    continuing: true,
-                },
-            );
         }
+    }
+
+    /// Builds a fresh chat completions request body from `messages` and
+    /// `tools`, applying the dialect's fields for `meta`.
+    fn build_request(
+        &self,
+        messages: Vec<Value>,
+        tools: &[Value],
+        max_tokens: usize,
+        meta: RequestMeta<'_>,
+    ) -> Value {
+        let mut body = json!({
+            "model": self.model_id(),
+            "messages": messages,
+            "stream": true,
+            "max_tokens": max_tokens.clamp(1, MAX_REPLY),
+            "temperature": self.sampling.temperature,
+            "top_p": self.sampling.top_p,
+        });
+        if !tools.is_empty() {
+            body["tools"] = Value::Array(tools.to_vec());
+        }
+        self.dialect.prepare_request(&mut body, meta);
+        body
     }
 
     /// Whether a thought cut at its budget is continued from where it was:
@@ -373,56 +378,72 @@ impl Client {
         self.continues && self.model.opens_thought()
     }
 
-    /// Puts the thought so far, ended, after `asked`, the message the
-    /// reply is to, in the last message of `body`, to be asked for the
-    /// reply again without a thought.
-    fn follow_message(&self, body: &mut Value, asked: &str, thought: &str) {
-        if let Some(last) = body["messages"]
-            .as_array_mut()
-            .and_then(|messages| messages.last_mut())
-        {
-            last["content"] = Value::String(format!("{asked}\n\n{}", ended_thought(thought)));
-        }
+    /// Base `messages` with a partial assistant message carrying the
+    /// continued thought appended.
+    fn continued_messages(&self, base: &[Value], thought: &str) -> Vec<Value> {
+        let mut messages = base.to_vec();
+        let start = self.model.thought_to_continue(thought);
+        messages.push(json!({ "role": "assistant", "content": "", "reasoning": start }));
+        messages
     }
 
-    /// Asks for the reply `body` asks for, without a thought: the thought
-    /// it had was ended. A provider that refuses to disable reasoning is
-    /// asked for the least reasoning instead, then and from then on:
-    /// OpenRouter answers "Reasoning is mandatory for this endpoint and
-    /// cannot be disabled" for Inkling 2 Small, whoever runs it. A thought
-    /// the reply has all the same is held to `most` bytes, as
-    /// [`Client::ask_within`] holds it.
+    /// Base `messages` with the ended thought reminder appended to the last
+    /// message.
+    fn reminder_messages(base: &[Value], thought: &str) -> Vec<Value> {
+        let mut messages = base.to_vec();
+        if let Some(last) = messages.last_mut() {
+            let asked = last["content"].as_str().unwrap_or("");
+            last["content"] = Value::String(format!("{asked}\n\n{}", ended_thought(thought)));
+        }
+        messages
+    }
+
+    /// Asks for a reply without a thought after the previous thought was
+    /// ended. A provider that refuses to disable reasoning is asked for
+    /// the least reasoning instead, then and from then on: OpenRouter
+    /// answers "Reasoning is mandatory for this endpoint and cannot be
+    /// disabled" for Inkling 2 Small, whoever runs it. A thought the reply
+    /// has all the same is held to `most` bytes, as [`Client::ask_within`]
+    /// holds it.
     fn ask_unthinking(
         &mut self,
-        body: &mut Value,
+        base_messages: &[Value],
+        tools: &[Value],
+        max_tokens: usize,
+        thought: &str,
         most: Option<usize>,
         on_chunk: &mut impl FnMut(Chunk) -> ControlFlow<()>,
     ) -> std::result::Result<(Outcome, bool), Failure> {
+        let messages = Self::reminder_messages(base_messages, thought);
         if !self.requires_reasoning {
-            self.dialect.prepare_request(
-                body,
+            let body = self.build_request(
+                messages.clone(),
+                tools,
+                max_tokens,
                 RequestMeta {
                     sampling: &self.sampling,
                     effort: None,
                     continuing: false,
                 },
             );
-            match self.ask_within(body, self.thinking(false), most, on_chunk) {
+            match self.ask_within(&body, self.thinking(false), most, on_chunk) {
                 Err(failure) if failure.kind == FailureKind::Refused => {
                     self.requires_reasoning = true;
                 }
                 asked => return asked,
             }
         }
-        self.dialect.prepare_request(
-            body,
+        let body = self.build_request(
+            messages,
+            tools,
+            max_tokens,
             RequestMeta {
                 sampling: &self.sampling,
                 effort: Some(Effort::Low),
                 continuing: false,
             },
         );
-        self.ask_within(body, self.thinking(true), most, on_chunk)
+        self.ask_within(&body, self.thinking(true), most, on_chunk)
     }
 
     /// Where the thought of a reply comes, `asked` for one or not.
