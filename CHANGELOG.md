@@ -1,5 +1,20 @@
 # dwim Changelog
 
+## [0.6.3] - 2026-12-23
+
+### Added
+
+- ui: Ask to stop the dwim server when the shell exits (#339)
+
+### Changed
+
+- ci: Cancel superseded runs and bound job timeouts (#338)
+- providers: Clean up the providers module (#337)
+
+### Removed
+
+- gpu: Remove the unused gated_update kernels (#331)
+
 ## [0.6.2] - 2026-12-19
 
 ### Added
@@ -520,7 +535,8 @@
 
 - Initial commit
 
-[0.6.2]: https://github.com/dwim-sh/dwim/compare/v0.6.1...HEAD
+[0.6.3]: https://github.com/dwim-sh/dwim/compare/v0.6.2...HEAD
+[0.6.2]: https://github.com/dwim-sh/dwim/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/dwim-sh/dwim/compare/v0.6.0...HEAD
 [0.6.0]: https://github.com/dwim-sh/dwim/compare/v0.5.3...v0.6.0
 [0.5.3]: https://github.com/dwim-sh/dwim/compare/v0.5.2...v0.5.3
