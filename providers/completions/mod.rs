@@ -54,6 +54,8 @@ use crate::{
 use messages::{FRAMING, encode, ended_thought, estimate, tokens_of};
 use stream::{Failure, FailureKind, Outcome, Thinking, Usage};
 
+pub use stream::has_reasoning_delta;
+
 /// Default context window for chat completions sessions when none is
 /// specified: half of what the models were trained with. Every request
 /// sends the whole conversation, and is charged for it, so compacting

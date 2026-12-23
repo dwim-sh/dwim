@@ -123,6 +123,24 @@ pub struct Usage {
     pub cost: f64,
 }
 
+/// Whether a streamed SSE response sends reasoning in a dedicated delta
+/// field (`reasoning` or `reasoning_content`) rather than inline in text.
+pub fn has_reasoning_delta(events: &str) -> bool {
+    events
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .filter_map(|data| serde_json::from_str::<Value>(data.trim()).ok())
+        .any(|event| reasoning_delta(&event["choices"][0]["delta"]).is_some())
+}
+
+/// Non-empty reasoning text from a streamed choice delta, if present.
+fn reasoning_delta(delta: &Value) -> Option<&str> {
+    delta["reasoning"]
+        .as_str()
+        .or_else(|| delta["reasoning_content"].as_str())
+        .filter(|thought| !thought.is_empty())
+}
+
 /// Reads a reply from the events in `body`, streaming it to `on_chunk`, which ends it
 /// early by breaking.
 pub fn read(
@@ -169,11 +187,7 @@ pub fn read(
         }
         let delta = &choice["delta"];
         let mut flow = ControlFlow::Continue(());
-        let thought = delta["reasoning"]
-            .as_str()
-            .or_else(|| delta["reasoning_content"].as_str())
-            .filter(|thought| !thought.is_empty());
-        if let Some(thought) = thought {
+        if let Some(thought) = reasoning_delta(delta) {
             outcome.apart = true;
             let held = tags.apart();
             flow = think(thought, &mut outcome, &mut on_chunk);

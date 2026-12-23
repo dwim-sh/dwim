@@ -11,7 +11,7 @@ use crate::{
     model::{Effort, Model},
     providers::{
         Kind,
-        completions::{Dialect, RequestMeta},
+        completions::{Dialect, RequestMeta, has_reasoning_delta},
         keys,
     },
 };
@@ -129,7 +129,7 @@ fn ask_server(base: String, named: Option<String>, key: Option<&str>) -> Served 
         .as_deref()
         .map(|name| reading_calls(&probing, &base, name, key));
     let (parses_tools, warning) = match &answer {
-        Some(Ok(events)) if thought_apart(events) => (true, None),
+        Some(Ok(events)) if has_reasoning_delta(events) => (true, None),
         Some(Ok(_)) => (true, Some(THOUGHT_IN_TEXT)),
         Some(Err(ureq::Error::StatusCode(_))) | None => (false, None),
         Some(Err(_)) => (false, Some(UNANSWERED)),
@@ -186,22 +186,6 @@ fn reading_calls(
         .send(body.to_string())?
         .into_body()
         .read_to_string()
-}
-
-/// Whether a streamed reply sends its thought apart from the text.
-fn thought_apart(events: &str) -> bool {
-    events
-        .lines()
-        .filter_map(|line| line.strip_prefix("data:"))
-        .filter_map(|data| serde_json::from_str::<Value>(data.trim()).ok())
-        .any(|event| {
-            let delta = &event["choices"][0]["delta"];
-            ["reasoning", "reasoning_content"].iter().any(|field| {
-                delta[field]
-                    .as_str()
-                    .is_some_and(|thought| !thought.is_empty())
-            })
-        })
 }
 
 /// The model named, or else the only one listed, and its entry.
