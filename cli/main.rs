@@ -22,14 +22,9 @@ fn main() {
 
 fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
     let command = opts.command();
-    let session = matches!(command, Command::Shell | Command::Once(_));
-    let config = if session {
-        Config::load()?
-    } else {
-        Config::default()
-    };
-    let mut settings = opts.settings(&config);
-    if session
+    let config = Config::load()?;
+    let mut settings = opts.settings(&command, &config);
+    if command.is_session()
         && let Some(note) = session::follow_server(
             &mut settings,
             opts.model.is_some(),
