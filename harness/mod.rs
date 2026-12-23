@@ -357,31 +357,6 @@ For example, for "review commit abc123", run `git show abc123` and point out bug
     )
 }
 
-/// How the tools are called, declared as the model's chat template puts it,
-/// after their signatures.
-const CALLING: &str = r#"To call a function, use the following format with NO suffix. A brief message to the user may precede the call:
-
-<tool_call>
-<function=example_function_name>
-<parameter=example_parameter_1>
-value_1
-</parameter>
-<parameter=example_parameter_2>
-This is the value for the second parameter
-that can span
-multiple lines
-</parameter>
-</function>
-</tool_call>
-
-<IMPORTANT>
-Reminder:
-- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags
-- Required parameters MUST be specified
-- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after
-- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls
-</IMPORTANT>"#;
-
 /// The system prompt for an agent on `model` working in `dir`: the
 /// template's line for `effort`, if the prompt is to carry one and the
 /// effort has one, the tools, then how to behave as the model is told
@@ -408,10 +383,7 @@ pub fn system_prompt(dir: &Path, model: Model, effort: Option<Effort>, set: Tool
 /// The tools, declared as the model's chat template puts them: the start of
 /// the system prompt, before what the user's system prompt says.
 fn tools(set: Toolset) -> String {
-    format!(
-        "# Tools\n\nYou have access to the following functions:\n\n<tools>\n{}\n</tools>\n\n{CALLING}",
-        crate::tools::signatures(set)
-    )
+    crate::tools::declaration(&crate::tools::signatures(set))
 }
 
 /// Where the agent is: the working directory and the files in it, whether
@@ -3186,7 +3158,7 @@ mod tests {
             prompt.contains("<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\"")
         );
         assert!(prompt.contains("\n{\"type\": \"function\", \"function\": {\"name\": \"read\""));
-        assert!(prompt.contains(CALLING));
+        assert!(prompt.contains(crate::tools::CALLING));
         assert!(prompt.contains(&instructions(Model::Qwen35b, Toolset::Separate)));
         // The tools' limits as the tools have them.
         assert!(prompt.contains(&format!("a page of up to {} numbered lines", read::PAGE)));
