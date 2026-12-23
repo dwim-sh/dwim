@@ -166,7 +166,7 @@ pub fn open(
 /// another context than asked for, is asked to go and replaced if it has
 /// no sessions; with sessions, it is an error, since two servers would not
 /// fit in memory.
-pub fn connect(options: &Options, on_status: &mut impl FnMut(Status)) -> Result<Connection> {
+fn connect(options: &Options, on_status: &mut impl FnMut(Status)) -> Result<Connection> {
     let path = server::socket_path();
     let mut started: Option<Instant> = None;
     loop {
