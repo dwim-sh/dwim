@@ -108,7 +108,6 @@ struct Kernels {
     expert_matmul_q8_0: vk::Pipeline,
     mix: vk::Pipeline,
     gate: vk::Pipeline,
-    gated_update: vk::Pipeline,
     short_conv: vk::Pipeline,
     short_conv_state: vk::Pipeline,
     clip: vk::Pipeline,
@@ -154,7 +153,7 @@ impl Kernels {
         .contains(&pipeline)
     }
 
-    fn all(&self) -> [vk::Pipeline; 28] {
+    fn all(&self) -> [vk::Pipeline; 27] {
         [
             self.matmul_bf16,
             self.matmul_q4_0,
@@ -174,7 +173,6 @@ impl Kernels {
             self.expert_matmul_q8_0,
             self.mix,
             self.gate,
-            self.gated_update,
             self.short_conv,
             self.short_conv_state,
             self.clip,
@@ -442,7 +440,6 @@ impl Vulkan {
                 expert_matmul_q8_0: spv!("expert_matmul_q8_0"),
                 mix: spv!("mix"),
                 gate: spv!("gate"),
-                gated_update: spv!("gated_update"),
                 short_conv: spv!("short_conv"),
                 short_conv_state: spv!("short_conv_state"),
                 clip: spv!("clip"),
@@ -1569,18 +1566,6 @@ impl Device for Vulkan {
         ];
         let groups = self.groups(out.len / dim, 1);
         self.dispatch(self.kernels.mix, &buffers, &params, groups);
-    }
-
-    fn gated_update(&self, x: &mut Buffer, forget: &Buffer, gain: &Buffer, message: &Buffer) {
-        assert!(forget.len == x.len && gain.len == x.len && message.len == x.len);
-        let params = LenParams { len: x.len as u32 };
-        let groups = self.groups(x.len, 256);
-        self.dispatch(
-            self.kernels.gated_update,
-            &[x.buf, forget.buf, gain.buf, message.buf],
-            &params,
-            groups,
-        );
     }
 
     fn gate(

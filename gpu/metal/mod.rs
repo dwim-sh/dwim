@@ -256,7 +256,6 @@ struct Kernels {
     expert_situ_pack: Object<dyn MTLComputePipelineState>,
     expert_scatter: Object<dyn MTLComputePipelineState>,
     mix: Object<dyn MTLComputePipelineState>,
-    gated_update: Object<dyn MTLComputePipelineState>,
     /// The projections down of up to four gates in one grid: batched eight
     /// tokens per threadgroup, and a threadgroup per rank row for small batches.
     gate_down: [Object<dyn MTLComputePipelineState>; 2],
@@ -632,7 +631,6 @@ impl Metal {
             expert_situ_pack: msl!("expert_situ_pack", THREADS),
             expert_scatter: msl!("expert_scatter", THREADS),
             mix: msl!("mix", THREADS),
-            gated_update: msl!("gated_update", THREADS),
             gate_down: [
                 msl!("gate_down", THREADS, "FEW" = 0),
                 msl!("gate_down", THREADS, "FEW" = 1),
@@ -2386,19 +2384,6 @@ impl Device for Metal {
             state(5),
         ];
         self.dispatch(&self.kernels.mix, &buffers, &params, out.len / dim, THREADS);
-    }
-
-    fn gated_update(&self, x: &mut Buffer, forget: &Buffer, gain: &Buffer, message: &Buffer) {
-        assert!(forget.len == x.len && gain.len == x.len && message.len == x.len);
-        x.touch();
-        let params = LenParams { len: x.len as u32 };
-        self.dispatch(
-            &self.kernels.gated_update,
-            &[&x.buf, &forget.buf, &gain.buf, &message.buf],
-            &params,
-            x.len.div_ceil(THREADS),
-            THREADS,
-        );
     }
 
     fn gate(

@@ -1988,30 +1988,12 @@ pub fn attention_blocks_matches_cpu<D: Device>(gpu: &D) {
     }
 }
 
-/// The operations a thread an element takes: the gate on a message, the
-/// clip, the scaling of rows, the SiTU activation, and the experts' sum.
+/// The operations a thread an element takes: the clip, the scaling of
+/// rows, the SiTU activation, and the experts' sum.
 pub fn rows_and_gates_match_cpu<D: Device>(gpu: &D) {
     let mut rng = Rng(64);
     let mut wide =
         |n: usize, size: f32| -> Vec<f32> { rng.floats(n).iter().map(|x| x * size).collect() };
-
-    let len = 3 * 2304;
-    let (x, forget, gain, message) = (
-        wide(len, 2.0),
-        wide(len, 3.0),
-        wide(len, 3.0),
-        wide(len, 2.0),
-    );
-    let mut want = x.clone();
-    Cpu.gated_update(&mut want, &forget, &gain, &message);
-    let mut got = buffer(gpu, &x);
-    gpu.gated_update(
-        &mut got,
-        &buffer(gpu, &forget),
-        &buffer(gpu, &gain),
-        &buffer(gpu, &message),
-    );
-    close(&gpu.read(&got), &want, 1e-5);
 
     // Heads longer than the threshold and shorter, of the queries' width
     // and of the bias's.
