@@ -1,31 +1,40 @@
 # Contributing
 
-This guide gives a high-level overview of how `dwim` is structured and how
-changes are verified, evaluated, and shipped. For exact commands, flags,
-directory layout, coding style, test rules, and commit/PR formats, see
-[`AGENTS.md`](AGENTS.md).
+How `dwim` is built, run, verified, and shipped. The rules for code,
+tests, commits, and pull requests are in [`AGENTS.md`](AGENTS.md), which
+`dwim` and other agents read too; the benchmarks are in
+[`EVALS.md`](EVALS.md).
 
-## Getting started
+## Building and running
 
-Building `dwim` needs nothing beyond Rust: `cargo build` builds a debug
-binary (with the model and GPU backends optimized), and `make install`
-installs a release build and the manual page.
-
-Running the local model on a GPU uses Metal on macOS, and CUDA or Vulkan
-elsewhere, with CPU as a slow fallback. The weights download on first use
-into your Hugging Face cache (and reuse files fetched by `hf download`);
-`dwim --download` fetches them ahead of time.
-
-With no arguments, `dwim` opens the interactive shell. With a prompt, it
-answers and exits — the reply goes to standard output and everything else
-(progress, thinking, commands) to standard error, so the reply can be
-piped cleanly. Behind the scenes, sessions talk to a shared background
-server (`dwim --serve`) that holds the weights, gives each session its own
-caches, exits after ten minutes idle, and replaces itself after a rebuild
-when no session is attached.
-
-See [`AGENTS.md`](AGENTS.md#building-and-running) for GPU requirements,
-install options, environment variables, and log locations.
+- **Build**: `cargo build` needs only Rust (debug build, with the model
+  and devices optimized). Vulkan WGSL kernels compile to SPIR-V via
+  `naga` in `build.rs`; CUDA (NVRTC) and Metal compile from source when
+  the device opens. Use `cargo build --release` for long model runs.
+- **Install**: `make install` installs a release build and `man/dwim.1`
+  into `~/.local`; `make install PREFIX=/usr/local` installs system-wide
+  (may need `sudo`); `make uninstall` removes what `make install` put
+  there.
+- **GPUs**: Metal on macOS; elsewhere an NVIDIA driver with the CUDA
+  toolkit's NVRTC library (tried first), or Vulkan 1.1 with
+  `VK_KHR_push_descriptor`. `--device cuda` or `--device vulkan` insists
+  on one; `--device cpu` runs anywhere, slowly.
+- **Weights**: `inkling2-mini` is a 17.6 GB Q4_K_XL GGUF, downloaded on
+  first use into `~/.cache/huggingface/hub` in the `huggingface_hub`
+  layout (reuses files fetched by `hf download`, resumes interrupted
+  downloads). `dwim --download` fetches the model ahead of time and
+  prints its path. Honors `HF_HOME`, `HF_HUB_CACHE`, `HF_HUB_OFFLINE`,
+  and `HF_ENDPOINT`.
+- **Running**: `dwim` opens the interactive shell; `dwim "…"` answers
+  one prompt and exits (reply on stdout, everything else on stderr, so
+  `dwim "…" 2>/dev/null` gives the reply alone); e.g.
+  `dwim --device cpu --context 4096 "what files are here?"`.
+- **Server**: `dwim --serve` loads the model. A session starts one when
+  none is listening; it exits after 10 minutes without a session, shares
+  weights across sessions with per-session KV caches and recurrent states
+  for `--sessions` (default 2), and is replaced after a rebuild if idle.
+  Logs go to `~/.local/state/dwim/server.log`
+  (`~/Library/Application Support/dwim/` on macOS).
 
 ## Architecture
 
@@ -44,75 +53,97 @@ import one above it or beside it, and `model` imports nothing but `sys`.
 Tests are the exception: the harness tests run the agent loop against a
 scripted model from `inference`.
 
-See [`AGENTS.md`](AGENTS.md#layout-and-layering) for the directory layout.
+See [`AGENTS.md`](AGENTS.md#source-organization) for what each directory holds.
 
 ## Verifying a change
 
-Run `make check` before opening a pull request. It runs formatting,
-Clippy, the test suite (using [cargo-nextest](https://nexte.st/docs/installation/),
-though plain `cargo test` also works), the Lean specifications in `specs/`
-(needs `lake`), and differential tests that check compaction and `read`
-against their Lean specs. CI uses the Rust toolchain pinned in
-`rust-toolchain.toml`.
+Run `make check` before opening a pull request. It runs `fmt`, `clippy`,
+`test`, `difftest-compaction`, and `difftest-read` (with `specs`) in
+parallel. CI runs tests, Clippy, and `cargo fmt --check` with the
+toolchain pinned in `rust-toolchain.toml`.
 
-When changing inference, GPU kernels, or providers, also run the
-real-model tests, GPU-vs-CPU differential test, or live-endpoint tests
-as appropriate.
+- **Test**: `make test` runs tests in parallel via
+  [cargo-nextest](https://nexte.st/docs/installation/), then doc tests
+  with Cargo (GPU kernels are checked against the CPU reference);
+  `cargo test` works without nextest. `cargo test gpu::` skips absent
+  backends, so it passes on a CPU-only machine without checking them.
+- **Lint**: `cargo clippy --all-targets -- -D warnings`
+- **Format**: `cargo fmt --check`
+- **Specs**: `make specs` checks the Lean specs in `specs/` (examples
+  and proofs; needs `lake`). `make site` renders them as a web site and
+  prints its path.
+- **Difftests against specs**: `make difftest-compaction` checks
+  compaction against its Lean spec on 10,000 generated conversations
+  (tail start, briefing's user messages, transcript path, budgets);
+  `make difftest-read` checks `read` against its own on 10,000 generated
+  files (page lines, numbering/formatting, file total, cut lines, next
+  page start). Search new cases with a random seed:
+  - `cargo run --release --bin difftest compaction --random --cases 1000000`
+  - `cargo run --release --bin difftest read --random --cases 100000`
+
+  A disagreement shrinks to a minimal case and prints its seed and rerun
+  command.
+- **Jobs**: `make check` uses the CPU count unless `make -jN` or
+  `CHECK_JOBS=N` overrides it; `NEXTEST_TEST_THREADS=N` sets nextest
+  concurrency.
+- **Line coverage**: `make coverage-test`, `make coverage-compaction`,
+  and `make coverage-read` build with `-Cinstrument-coverage` and write
+  reports to `.coverage/<subject>/` (needs
+  `rustup component add llvm-tools-preview`).
+- **Real model** (weights in cache), after a change to inference or GPU
+  kernels:
+  - `cargo test real_model -- --ignored --nocapture` completes a prompt
+    and reports speed with and without the drafter.
+  - `cargo run --bin difftest model` checks GPU against CPU on chunked
+    prompts, token-by-token continuations, and mark/rewind detours. The
+    CPU reference is cached in `target/difftest/` and recomputed only
+    when CPU or model code changes. `--repeat <n>` reruns the GPU side
+    for intermittent bugs.
+- **Live endpoints** (streamed answers, tool calls/results, reasoning),
+  after a change to providers:
+  - Single server:
+    `DWIM_TEST_ENDPOINT=http://localhost:8000/v1 cargo test real_endpoint_ -- --ignored --nocapture --test-threads=1`
+  - Switching between two servers while keeping the conversation:
+    `DWIM_TEST_ENDPOINT=http://localhost:8000/v1 DWIM_TEST_SECOND_ENDPOINT=http://localhost:8080/v1 cargo test real_endpoints_switch -- --ignored --nocapture`
 
 Always run `dwim` itself before calling a change done. The model is easy
 to break in ways automated tests do not catch — such as replies that end
 with nothing to show — so ask it something in the shell and try a one-off
 prompt too.
 
-See [`AGENTS.md`](AGENTS.md#verifying) for every verification command,
-coverage, random difftest search, and live-endpoint test flags, and
-[`AGENTS.md`](AGENTS.md#tests) for what tests should and should not check.
-
 ## Commits and pull requests
 
 The person who commits a change has read it and stands behind it, and the
-commit message is theirs. Commit messages say what changed and why in the
-imperative, and commits whose change `dwim` made end with
-`Generated-by: dwim`.
-
-Every pull request needs a standalone description written for a reader who
-has not seen the diff: **Background**, **Problem**, **Solution**, and
-**Results** with numbers where possible.
-
-See [`AGENTS.md`](AGENTS.md#coding-style) and
-[`AGENTS.md`](AGENTS.md#commits-and-pull-requests) for the full style,
-commit, and PR rules.
+commit message is theirs. The subject, body, and pull request description
+rules are in [`AGENTS.md`](AGENTS.md#commits-and-pull-requests), the
+coding style in [`AGENTS.md`](AGENTS.md#important-development-notes), and what a test
+should and should not check in [`AGENTS.md`](AGENTS.md#writing-tests).
 
 ## Benchmarks
 
-`dwim` is evaluated on two benchmarks, with full-dataset reports committed
-under `evals/results/` alongside the changes they measure:
+`dwim` is evaluated on [SWE-bench](https://www.swebench.com) and
+[Terminal-Bench](https://www.tbench.ai), with full-dataset reports
+committed under `evals/results/` alongside the changes they measure.
+[`EVALS.md`](EVALS.md) has how to run them. Run both in a virtual
+machine, not on a machine you care about.
 
-- **[SWE-bench](https://www.swebench.com)** (`evals/swebench/run.py`):
-  gives `dwim` real GitHub issues, runs its shell commands in each
-  instance's Docker image, and scores the resulting patch with the
-  official harness.
-- **[Terminal-Bench](https://www.tbench.ai)** (`evals/terminalbench/run.py`):
-  runs `dwim` inside task containers with
-  [Harbor](https://harborframework.com) and checks the resulting container
-  state.
+## Releasing
 
-> [!WARNING]
-> Run both benchmarks in a virtual machine, not on a machine you care
-> about. In SWE-bench, the agent's shell commands run in a container, but
-> the model runs on the host and its `read` and `edit` tools work on the
-> checkout as you on an untrusted issue. In Terminal-Bench, task
-> containers have network access and some build from Dockerfiles that
-> fetch packages.
+Version lives in `Cargo.toml`:
 
-See [`AGENTS.md`](AGENTS.md#evaluations) for datasets, prerequisites,
-resuming runs, comparing against `opencode`, and all runner flags.
+```
+scripts/release 0.2.0
+git push --atomic origin main v0.2.0
+```
 
-## Releasing and maintenance
+`scripts/release` updates `Cargo.toml`, `Cargo.lock`, and `man/dwim.1`,
+commits `dwim v<version>`, and tags `v<version>` without pushing.
+Pushing the tag runs `.github/workflows/release.yml`, which checks the
+tag against `Cargo.toml`, builds Apple Silicon macOS and x86-64/ARM64
+Linux binaries, and publishes the GitHub release used by
+`https://dwim.sh/install.sh`.
 
-Releases are cut from the version in `Cargo.toml` with `scripts/release`
-and published by GitHub Actions when the tag is pushed; see
-[`AGENTS.md`](AGENTS.md#releasing) for the exact steps.
+## Maintenance
 
 Two agent skills help keep the codebase easy for both people and agents
 to work in:
