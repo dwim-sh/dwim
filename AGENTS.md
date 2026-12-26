@@ -27,6 +27,11 @@ Installing, GPU drivers, the weights, and the server are in
 - **One test**: `cargo test <name>`
 - **Lint**: `cargo clippy --all-targets -- -D warnings`
 - **Format**: `cargo fmt --check`
+- **`desktop/`**: `cargo clippy -p dwim-desktop --all-targets -- -D warnings`
+  and `cargo test -p dwim-desktop`; on a Mac, `make mac` builds
+  `target/Dwim.app` and `make mac-test` tests it. `Dwim --measure DIR`,
+  the program in the app, moves over a project's map and prints how long
+  its frames took: they have 8 ms.
 - **Code against its Lean spec**: `make difftest-compaction`,
   `make difftest-read`
 
@@ -96,6 +101,12 @@ are the binaries.
   `vulkan` (WGSL kernels, compiled by `build.rs`) and `metal`
 - `sys/` - what is asked of the operating system: `darwin/`, `linux/`,
   and `unix/` for what both do the same way
+- `desktop/` - the desktop apps. `core/` is a package of its own, all but
+  the drawing: `project` (parts, files, links and changes, from the files
+  and git; a file in `languages/` for each language links are read from),
+  `themes`, and `bridge`, the messages to the apps. `mac/` is the Mac's
+  app in Swift: `Map` draws, with a file in `Layers/` for each thing drawn
+  on it, `Client` talks to the core, `App` is the windows
 - `specs/` - Lean specs, a file for each Rust file they specify
 - `evals/` - the benchmark runners
 - `third_party/` - references to read, not built

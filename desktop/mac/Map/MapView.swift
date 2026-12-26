@@ -1,0 +1,388 @@
+import AppKit
+import Client
+import Theme
+
+/// The map of a project, which is moved with two fingers or a drag, and
+/// zoomed by pinching, or by a double click on a part.
+@MainActor
+public final class MapView: NSView {
+    private let layers: [MapLayer]
+    private let labels = Labels()
+    private var project: Project?
+    private var theme = Theme.system
+    private var link: CADisplayLink?
+    private var dirty = false
+    private var journey: (from: Camera, to: Camera, start: CFTimeInterval, length: CFTimeInterval)?
+    /// Whether the map still shows all of the project, and goes on doing so
+    /// when the window changes size.
+    private var fitted = true
+    private var pointed: Place?
+    private var dragged = false
+
+    public private(set) var camera = Camera(center: .zero, scale: 1)
+    public private(set) var selected: Place? {
+        didSet { if selected != oldValue { onSelect?(selected) } }
+    }
+    /// Told when something else is selected.
+    public var onSelect: ((Place?) -> Void)?
+    /// Told how long each frame took to prepare, in seconds.
+    public var onFrame: ((CFTimeInterval) -> Void)?
+
+    /// A map with `layers` drawn on it, the first at the bottom.
+    public init(layers: [MapLayer]) {
+        self.layers = layers
+        super.init(frame: .zero)
+        let root = CALayer()
+        root.isGeometryFlipped = true
+        root.masksToBounds = true
+        layer = root
+        wantsLayer = true
+        layers.forEach { root.addSublayer($0.world) }
+        layers.forEach { root.addSublayer($0.screen) }
+        setAccessibilityRole(.group)
+        setAccessibilityLabel("Map")
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("a map is made in code")
+    }
+
+    public override var isFlipped: Bool { true }
+    public override var acceptsFirstResponder: Bool { true }
+
+    /// Shows `project`. The same project stays where it was looked at.
+    public func show(_ project: Project) {
+        let again = self.project?.name == project.name
+        self.project = project
+        pointed = nil
+        if !again { fitted = true }
+        selected = nil
+        without { layers.forEach { $0.show(project) } }
+        paint()
+        attend()
+        if fitted { camera = whole }
+        describe()
+        draw()
+    }
+
+    public func use(_ theme: Theme) {
+        self.theme = theme
+        paint()
+    }
+
+    // MARK: Moving
+
+    /// The camera that shows all of the project.
+    private var whole: Camera {
+        guard let project, !project.parts.isEmpty else { return Camera(center: .zero, scale: 1) }
+        return camera(showing: Geometry.bounds(of: project), margin: 36, most: 2)
+    }
+
+    /// The camera that shows `rect` in the middle of what the toolbar
+    /// leaves, no larger than `most`.
+    public func camera(showing rect: CGRect, margin: CGFloat, most: CGFloat = 40) -> Camera {
+        let top = safeAreaInsets.top
+        let size = CGSize(width: bounds.width, height: bounds.height - top)
+        var camera = Camera(showing: rect, in: size, margin: margin)
+        camera.scale = min(camera.scale, most)
+        camera.center.y -= top / 2 / camera.scale
+        return camera
+    }
+
+    private var scales: ClosedRange<CGFloat> { whole.scale * 0.5...max(whole.scale * 0.5, 40) }
+
+    /// Shows all of the project.
+    @objc public func showAll(_ sender: Any?) {
+        go(to: whole)
+        fitted = true
+    }
+
+    @objc public func zoomIn(_ sender: Any?) { zoom(by: 1.6) }
+    @objc public func zoomOut(_ sender: Any?) { zoom(by: 1 / 1.6) }
+
+    /// Goes to `place`, so that it fills most of the view.
+    public func go(to place: Place) {
+        guard let project else { return }
+        let part = project.parts[place.part]
+        let frame =
+            place.file.map { Geometry.frame(of: part.files[$0], in: part) } ?? part.frame.rect
+        go(to: camera(showing: frame, margin: place.file == nil ? 44 : 120))
+    }
+
+    /// Goes to `end`, smoothly unless the user has asked for less motion.
+    public func go(to end: Camera) {
+        fitted = false
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, window != nil else {
+            set(end)
+            return
+        }
+        journey = (camera, end, CACurrentMediaTime(), 0.38)
+        run()
+    }
+
+    /// Looks through `camera` from the next frame on.
+    public func set(_ camera: Camera) {
+        journey = nil
+        fitted = false
+        self.camera = camera
+        run()
+    }
+
+    private func zoom(by factor: CGFloat) {
+        let from = journey?.to ?? camera
+        let scale = clamp(from.scale * factor)
+        go(to: Camera(center: from.center, scale: scale))
+    }
+
+    private func clamp(_ scale: CGFloat) -> CGFloat {
+        min(max(scale, scales.lowerBound), scales.upperBound)
+    }
+
+    // MARK: Drawing
+
+    /// Has a frame drawn at the display's next one. The link sleeps when
+    /// nothing moves, so a map that is only looked at costs nothing.
+    private func run() {
+        dirty = true
+        if link == nil, window != nil {
+            link = displayLink(target: self, selector: #selector(frame(_:)))
+            link?.add(to: .main, forMode: .common)
+        }
+        link?.isPaused = false
+    }
+
+    @objc private func frame(_ link: CADisplayLink) {
+        if let journey {
+            let part = min(max((CACurrentMediaTime() - journey.start) / journey.length, 0), 1)
+            // Slows down as it arrives.
+            camera = journey.from.toward(journey.to, 1 - pow(1 - part, 3))
+            if part == 1 { self.journey = nil }
+            dirty = true
+        }
+        guard dirty else {
+            link.isPaused = true
+            return
+        }
+        draw()
+    }
+
+    /// Draws a frame.
+    public func draw() {
+        dirty = false
+        let start = CACurrentMediaTime()
+        labels.begin()
+        labels.pixels = window?.backingScaleFactor ?? 2
+        let view = Viewport(
+            camera: camera, size: bounds.size, top: safeAreaInsets.top, labels: labels)
+        let transform = camera.transform(in: bounds.size)
+        without {
+            for layer in layers {
+                layer.world.setAffineTransform(transform)
+                layer.move(view)
+            }
+        }
+        if onFrame != nil {
+            // What is sent to the display is part of the time a frame takes.
+            CATransaction.flush()
+            onFrame?(CACurrentMediaTime() - start)
+        }
+        if labels.waiting { run() }
+    }
+
+    private func paint() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            without {
+                layer?.backgroundColor = theme.color(.background).cgColor
+                layers.forEach { $0.paint { self.theme.color($0).cgColor } }
+            }
+        }
+        run()
+    }
+
+    /// Core Animation fades every change unless it is told not to.
+    private func without(_ change: () -> Void) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        change()
+        CATransaction.commit()
+    }
+
+    public override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        paint()
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        link?.invalidate()
+        link = nil
+        if window != nil { run() }
+    }
+
+    public override func layout() {
+        super.layout()
+        if fitted, journey == nil { camera = whole }
+        draw()
+        describe()
+    }
+
+    // MARK: Hands
+
+    public override func scrollWheel(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        let fingers = event.hasPreciseScrollingDeltas
+        if event.modifierFlags.contains(.command) || !fingers {
+            let factor = exp(event.scrollingDeltaY * (fingers ? 0.01 : 0.12))
+            set(camera.zoomed(to: clamp(camera.scale * factor), at: point, in: bounds.size))
+        } else {
+            pan(event.scrollingDeltaX, event.scrollingDeltaY)
+        }
+        look(at: point)
+    }
+
+    public override func magnify(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        let scale = clamp(camera.scale * (1 + event.magnification))
+        set(camera.zoomed(to: scale, at: point, in: bounds.size))
+    }
+
+    public override func smartMagnify(with event: NSEvent) {
+        enter(at: convert(event.locationInWindow, from: nil))
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        dragged = false
+    }
+
+    public override func mouseDragged(with event: NSEvent) {
+        dragged = true
+        pan(event.deltaX, event.deltaY)
+    }
+
+    public override func mouseUp(with event: NSEvent) {
+        guard !dragged else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        if event.clickCount == 2 {
+            enter(at: point)
+        } else {
+            selected = place(at: point)
+            attend()
+        }
+    }
+
+    public override func mouseMoved(with event: NSEvent) {
+        look(at: convert(event.locationInWindow, from: nil))
+    }
+
+    public override func mouseExited(with event: NSEvent) {
+        pointed = nil
+        attend()
+    }
+
+    public override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(
+            NSTrackingArea(
+                rect: .zero,
+                options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                owner: self))
+    }
+
+    public override func keyDown(with event: NSEvent) {
+        let step: CGFloat = 80
+        switch event.specialKey {
+        case .leftArrow?: pan(step, 0)
+        case .rightArrow?: pan(-step, 0)
+        case .upArrow?: pan(0, step)
+        case .downArrow?: pan(0, -step)
+        case .carriageReturn?: if let selected { go(to: selected) }
+        default: super.keyDown(with: event)
+        }
+    }
+
+    /// Escape goes back out: from a file to its part, and then to all.
+    public override func cancelOperation(_ sender: Any?) {
+        if let place = selected, place.file != nil {
+            selected = Place(part: place.part)
+            go(to: Place(part: place.part))
+        } else {
+            selected = nil
+            showAll(sender)
+        }
+        attend()
+    }
+
+    private func pan(_ x: CGFloat, _ y: CGFloat) {
+        var next = camera
+        next.center.x -= x / camera.scale
+        next.center.y -= y / camera.scale
+        // Some of the project always stays in reach.
+        if let project {
+            let all = Geometry.bounds(of: project)
+            next.center.x = min(max(next.center.x, all.minX), all.maxX)
+            next.center.y = min(max(next.center.y, all.minY), all.maxY)
+        }
+        set(next)
+    }
+
+    /// Goes to the part at `point`, or to the file if the part is what is
+    /// looked at already.
+    private func enter(at point: CGPoint) {
+        guard let project, let place = place(at: point) else {
+            showAll(nil)
+            return
+        }
+        let part = camera.screen(project.parts[place.part].frame.rect, in: bounds.size)
+        let near = part.width > bounds.width * 0.6 || part.height > bounds.height * 0.6
+        selected = near ? place : Place(part: place.part)
+        attend()
+        if let selected { go(to: selected) }
+    }
+
+    /// What is at `point` in the view: a part while its files are too small
+    /// to tell apart.
+    private func place(at point: CGPoint) -> Place? {
+        guard let project,
+            let place = Geometry.place(at: camera.world(point, in: bounds.size), in: project)
+        else { return nil }
+        let width = project.parts[place.part].frame.rect.width * camera.scale
+        return Viewport.files(inWidth: width) == 1 ? place : Place(part: place.part)
+    }
+
+    private func look(at point: CGPoint) {
+        let place = place(at: point)
+        guard place != pointed else { return }
+        pointed = place
+        attend()
+    }
+
+    private func attend() {
+        layers.forEach { $0.attend(to: pointed, selected: selected) }
+        run()
+    }
+
+    // MARK: Said aloud
+
+    /// Tells VoiceOver of the parts.
+    private func describe() {
+        guard let project else { return }
+        setAccessibilityChildren(
+            project.parts.map { part in
+                let element = NSAccessibilityElement()
+                element.setAccessibilityParent(self)
+                element.setAccessibilityRole(.group)
+                let changed = part.files.filter { $0.change != nil }.count
+                element.setAccessibilityLabel(
+                    "\(part.name), \(part.files.count) files, \(changed) changed")
+                let place = camera.screen(part.frame.rect, in: bounds.size)
+                element.setAccessibilityFrameInParentSpace(
+                    CGRect(
+                        x: place.minX, y: bounds.height - place.maxY, width: place.width,
+                        height: place.height))
+                return element
+            })
+    }
+}

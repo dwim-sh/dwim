@@ -136,3 +136,24 @@ clean:
 	$(Q)cargo clean
 
 .PHONY: help all install uninstall test check fmt clippy specs site clean FORCE
+
+# The desktop app for the Mac, with the core in it. It needs only the
+# command line tools, not Xcode.
+MAC_APP := target/Dwim.app
+.PHONY: mac mac-test
+mac:
+	cargo build --release --locked -p dwim-desktop
+	swift build -c release --package-path desktop/mac
+	rm -rf $(MAC_APP)
+	mkdir -p $(MAC_APP)/Contents/MacOS
+	cp desktop/mac/Info.plist $(MAC_APP)/Contents/
+	cp desktop/mac/.build/release/Dwim target/release/dwim-desktop $(MAC_APP)/Contents/MacOS/
+	codesign --force --deep --sign - $(MAC_APP)
+
+# Without Xcode, Swift has to be told where its testing library is.
+TOOLS := $(shell xcode-select -p 2>/dev/null)/Library/Developer
+mac-test:
+	swift test --package-path desktop/mac -Xswiftc -F$(TOOLS)/Frameworks \
+		-Xlinker -F$(TOOLS)/Frameworks \
+		-Xlinker -rpath -Xlinker $(TOOLS)/Frameworks \
+		-Xlinker -rpath -Xlinker $(TOOLS)/usr/lib

@@ -3,6 +3,10 @@ name = "dwim"
 version = "0.6.3"
 edition = "2024"
 
+# The core of the desktop apps is a package of its own, on top of this one.
+[workspace]
+members = ["desktop/core"]
+
 [lib]
 path = "lib.rs"
 

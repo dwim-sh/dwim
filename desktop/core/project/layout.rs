@@ -1,0 +1,173 @@
+//! Where things are on the map: the parts, near the ones they use and
+//! apart from each other, and in each part its files, by size.
+
+use std::cmp::Reverse;
+
+use crate::project::{File, Link, Part};
+
+/// Least room between two parts.
+const GAP: f64 = 44.0;
+
+/// How finely places for a part are tried.
+const STEP: f64 = 22.0;
+
+/// Places the `parts` and the files in them.
+pub fn lay_out(parts: &mut [Part], links: &[Link]) {
+    for part in parts.iter_mut() {
+        let width = (96.0 + 1.75 * (part.lines as f64).sqrt()).max(150.0);
+        part.frame = [0.0, 0.0, width, width * 0.74];
+        part.files.sort_by_key(|file| Reverse(file.lines));
+        tile(&mut part.files, [0.0, 0.0, 1.0, 1.0]);
+    }
+    place(parts, links);
+}
+
+/// Gives each part a place, the largest first: of the places clear of the
+/// parts before it, the one closest to the parts it is linked to and to
+/// the middle.
+fn place(parts: &mut [Part], links: &[Link]) {
+    let mut order: Vec<usize> = (0..parts.len()).collect();
+    order.sort_by_key(|&at| Reverse(parts[at].lines));
+    let linked = |a: &str, b: &str| {
+        links
+            .iter()
+            .any(|link| (link.from == a && link.to == b) || (link.from == b && link.to == a))
+    };
+    let mut placed: Vec<(usize, [f64; 4])> = Vec::new();
+    for at in order {
+        let [_, _, w, h] = parts[at].frame;
+        let friends: Vec<(f64, f64)> = placed
+            .iter()
+            .filter(|(other, _)| linked(&parts[at].id, &parts[*other].id))
+            .map(|(_, frame)| middle(frame))
+            .collect();
+        let reach: f64 = placed
+            .iter()
+            .map(|(_, f)| f[0].abs().max((f[0] + f[2]).abs()).max((f[1] + f[3]).abs()))
+            .fold(0.0, f64::max)
+            + w
+            + GAP * 2.0;
+        let steps = (reach / STEP) as i32;
+        let mut best: Option<(f64, [f64; 4])> = None;
+        for row in -steps..=steps {
+            for column in -steps..=steps {
+                let (x, y) = (column as f64 * STEP, row as f64 * STEP);
+                let frame = [x - w / 2.0, y - h / 2.0, w, h];
+                // A window is wider than it is tall, and so is the map.
+                let away = |(u, v): (f64, f64)| (x - u).hypot((y - v) * 1.4);
+                let cost = away((0.0, 0.0)) + friends.iter().map(|f| away(*f)).sum::<f64>() * 0.4;
+                if best.is_none_or(|(least, _)| cost < least)
+                    && placed.iter().all(|(_, other)| clear(&frame, other))
+                {
+                    best = Some((cost, frame));
+                }
+            }
+        }
+        if let Some((_, frame)) = best {
+            placed.push((at, frame));
+        }
+    }
+    for (at, frame) in placed {
+        parts[at].frame = frame;
+    }
+}
+
+fn middle(frame: &[f64; 4]) -> (f64, f64) {
+    (frame[0] + frame[2] / 2.0, frame[1] + frame[3] / 2.0)
+}
+
+fn clear(a: &[f64; 4], b: &[f64; 4]) -> bool {
+    a[0] + a[2] + GAP <= b[0]
+        || b[0] + b[2] + GAP <= a[0]
+        || a[1] + a[3] + GAP <= b[1]
+        || b[1] + b[3] + GAP <= a[1]
+}
+
+/// Divides `frame` among `files`, largest first, each with room by its
+/// lines, though never so little that it cannot be seen, nor so much, as
+/// a generated file of thousands of lines would have, that the others
+/// cannot.
+fn tile(files: &mut [File], frame: [f64; 4]) {
+    let room = |file: &File| {
+        let lines = (file.lines as f64).min(2500.0);
+        (lines.sqrt() * 9.0).max(lines * 0.55).max(40.0)
+    };
+    match files {
+        [] => {}
+        [file] => file.frame = frame,
+        _ => {
+            let total: f64 = files.iter().map(room).sum();
+            let (mut taken, mut count) = (0.0, 0);
+            while count < files.len() - 1
+                && (count == 0 || taken + room(&files[count]) / 2.0 < total / 2.0)
+            {
+                taken += room(&files[count]);
+                count += 1;
+            }
+            let share = taken / total;
+            let [x, y, w, h] = frame;
+            let (first, second) = files.split_at_mut(count);
+            // Parts are wider than tall, so equal sides here are not.
+            if w * 1.35 > h {
+                tile(first, [x, y, w * share, h]);
+                tile(second, [x + w * share, y, w * (1.0 - share), h]);
+            } else {
+                tile(first, [x, y, w, h * share]);
+                tile(second, [x, y + h * share, w, h * (1.0 - share)]);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn part(id: &str, lines: &[usize]) -> Part {
+        Part {
+            id: id.to_string(),
+            name: id.to_string(),
+            lines: lines.iter().sum(),
+            frame: [0.0; 4],
+            files: lines
+                .iter()
+                .map(|&lines| File {
+                    id: String::new(),
+                    name: String::new(),
+                    lines,
+                    about: None,
+                    change: None,
+                    frame: [0.0; 4],
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn parts_are_apart() {
+        let mut parts: Vec<Part> = (0..20)
+            .map(|i| part(&format!("p{i}"), &[100 * (i + 1), 50]))
+            .collect();
+        let links = [Link {
+            from: "p0".to_string(),
+            to: "p19".to_string(),
+            new: false,
+        }];
+        lay_out(&mut parts, &links);
+        for (i, a) in parts.iter().enumerate() {
+            for b in &parts[..i] {
+                assert!(clear(&a.frame, &b.frame), "{} on {}", a.id, b.id);
+            }
+        }
+    }
+
+    #[test]
+    fn files_fill_their_part_and_do_not_overlap() {
+        let mut one = [part("a", &[900, 400, 80, 3, 0, 0, 12])];
+        lay_out(&mut one, &[]);
+        let frames: Vec<[f64; 4]> = one[0].files.iter().map(|file| file.frame).collect();
+        let area: f64 = frames.iter().map(|f| f[2] * f[3]).sum();
+        assert!((area - 1.0).abs() < 1e-9, "{area}");
+        assert!(frames.iter().all(|f| f[2] > 0.0 && f[3] > 0.0));
+    }
+}

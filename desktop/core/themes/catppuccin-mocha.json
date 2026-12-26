@@ -1,0 +1,3 @@
+{"name": "Catppuccin Mocha", "dark": true, "colors": {
+  "background": "#11111b", "part": "#1e1e2e", "file": "#313244", "text": "#cdd6f4", "quiet": "#a6adc8",
+  "link": "#7f849c", "new_link": "#cba6f7", "selected": "#89b4fa", "changed": "#35507f", "added": "#a6e3a1", "removed": "#f38ba8"}}
