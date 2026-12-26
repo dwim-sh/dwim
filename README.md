@@ -80,6 +80,8 @@ dwim "Explain this codebase to me in one sentence." > summary.txt
 - **Your pick of models.** `/model` moves a session between two
   families, each with a model for your machine and a larger one for the
   cloud: Inkling 2 Mini and Small, and Qwen4-35B-A3B and Qwen4 Max.
+- **Project skills.** Skills under `.agents/skills/` are listed to the
+  agent, loaded when a task matches, and invoked by hand with `/name`.
 - **Doesn't ask before running commands.** Run it in a sandbox, such as a
   container or a virtual machine.
 
@@ -108,6 +110,7 @@ dwim "Explain this codebase to me in one sentence." > summary.txt
 | `/compact` | Compact the conversation now |
 | `/details` | Expand the work (`/steps` is an alias) |
 | `/auto on` | Go on by itself until it is done |
+| `/skills` | List the project's skills |
 | `/help` | List the commands and keys |
 
 **Flags**

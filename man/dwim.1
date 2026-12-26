@@ -21,6 +21,12 @@ is given,
 answers it without the shell and exits: the reply goes to standard output and
 nothing else does, while progress, the model's thinking, the commands it runs,
 and their output go to standard error.
+A prompt starting with
+.B /
+and a skill's name invokes the skill, as
+.BI /skill " arguments"
+does in the shell; any other prompt, including one starting with a path,
+is sent as it is.
 As no one is there to answer the model, it runs in auto mode: a reply
 with no command that does not end with
 .B DONE
@@ -500,6 +506,19 @@ leaves it running, to exit by itself once it has gone ten minutes
 without a session. The shell asks which the first time it is quit with
 the server running, and quits on the answer.
 .TP
+.B /skills
+List the project's skills under
+.IR .agents/skills/ ,
+and any
+.B SKILL.md
+files skipped, with why.
+.TP
+.BI /skill " arguments"
+Send the skill's instructions, as its
+.B skill
+tool would load them, followed by the arguments, as the message;
+a skill named like a command yields to the command.
+.TP
 .B /help
 List the commands and the keys.
 .TP
@@ -590,6 +609,21 @@ on a line with text clears it.
 If present in the working directory, its contents are given to the agent as
 project instructions.
 .TP
+.I .agents/skills/
+Project skills, each a subdirectory holding a
+.B SKILL.md
+whose frontmatter between
+.B \-\-\-
+lines gives a
+.B description
+and, optionally, a
+.B name
+(the directory's name otherwise), followed by instructions for one
+kind of task. The agent is told each skill's name and description in its
+system prompt and loads the instructions with its
+.B skill
+tool when a task matches or the user names the skill.
+.TP
 .I ~/.cache/huggingface/hub/models\-\-unsloth\-\-Inkling\-2\-Mini\-GGUF/
 The model, downloaded on first use from its repository on Hugging Face at a
 pinned revision, and kept in the Hugging Face cache as the
@@ -651,9 +685,10 @@ they are in
 The model's state after the system prompt, saved when a prompt is first
 read and taken up by later runs with the same model and prompt in place of
 reading it again. The prompt changes only with the project's
-.BR AGENTS.md ,
-since where the agent is, the files there, the branch and the date go with
-the first message instead, and the newest four states are kept. On macOS the
+.B AGENTS.md
+and its skills, since where the agent is, the files there, the branch and
+the date go with the first message instead, and the newest four states
+are kept. On macOS the
 directory is
 .I ~/Library/Caches/dwim/states/
 instead.
