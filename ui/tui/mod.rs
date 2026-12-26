@@ -255,7 +255,7 @@ impl KeyEntry {
     /// host is made.
     fn hint(&self) -> String {
         if self.address {
-            return "Where it answers the chat completions API, as http://localhost:8080"
+            return "The address of your llama.cpp or vLLM server, as http://localhost:8080"
                 .to_string();
         }
         match self.provider.auth() {
