@@ -1,7 +1,9 @@
 //! Answering one prompt and exiting, without the shell.
 //!
 //! The model's reply goes to standard output and nothing else does, so that
-//! a script can read the reply on its own. Getting ready, what the model is
+//! a script can read the reply on its own. A prompt starting with `/` and
+//! a skill's name invokes it with any following arguments; other prompts,
+//! including paths, are sent as they are. Getting ready, what the model is
 //! thinking, the commands it runs, and what they printed all go to standard
 //! error.
 //!
@@ -16,6 +18,7 @@
 
 use std::{
     borrow::Cow,
+    env,
     error::Error,
     io::{self, IsTerminal, Write},
     ops::ControlFlow,
@@ -25,6 +28,7 @@ use std::{
 
 use dwim::{
     harness::{Event, Transcript},
+    skills::{self, Skill},
     ui::report::{Report, Reporter, State},
 };
 
@@ -76,6 +80,8 @@ fn answer(
 ) -> Result<(), Box<dyn Error>> {
     let started = Instant::now();
     let mut settings = settings.clone();
+    settings.skills = skills::find(&env::current_dir()?).skills;
+    let message = message(prompt, &settings.skills)?;
     if let Some(note) = session::follow_server(&mut settings) {
         eprintln!("{note}");
     }
@@ -89,7 +95,7 @@ fn answer(
     // No one is here to answer the model, so it goes on by itself.
     loaded.harness.set_auto(true);
     let mut printer = Printer::new();
-    loaded.harness.send(prompt, |event| {
+    loaded.harness.send(&message, |event| {
         printer.print(event);
         ControlFlow::Continue(())
     })?;
@@ -101,6 +107,19 @@ fn answer(
         }
     }
     Ok(())
+}
+
+/// Expands `/name [arguments]` when `name` matches one of `skills`, or
+/// returns `prompt` unchanged.
+fn message(prompt: &str, skills: &[Skill]) -> Result<String, String> {
+    let Some(rest) = prompt.strip_prefix('/') else {
+        return Ok(prompt.to_string());
+    };
+    let (name, arguments) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    if !skills.iter().any(|skill| skill.name == name) {
+        return Ok(prompt.to_string());
+    }
+    skills::invoke(skills, name, arguments.trim())
 }
 
 /// Prints a turn as it happens: the reply to standard output, and the
@@ -217,7 +236,37 @@ fn shown(text: &str, terminal: bool) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
+
+    #[test]
+    fn sends_a_skill_or_the_prompt_as_it_is() {
+        let dir = std::env::temp_dir().join(format!("dwim-once-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: greet\ndescription: Greets.\n---\nSay hello.\n",
+        )
+        .unwrap();
+        let skills = [Skill {
+            name: "greet".into(),
+            description: "Greets.".into(),
+            dir: dir.clone(),
+        }];
+        let sent = message("/greet Pekka", &skills).unwrap();
+        assert!(sent.starts_with("<skill name=\"greet\""));
+        assert!(sent.ends_with("\n\nPekka"));
+        for prompt in [
+            "fix the build",
+            "/etc/nginx/nginx.conf has a syntax error, fix it",
+            "/gret Pekka",
+        ] {
+            assert_eq!(message(prompt, &skills).unwrap(), prompt);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_terminal_is_not_given_escape_sequences() {

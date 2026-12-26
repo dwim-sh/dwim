@@ -15,6 +15,7 @@ use crate::{
     inference::{self, Loaded, Progress},
     model::{Device, Effort, Model, Tally},
     providers::{self, Auth, Conversation, Kind, Params, dwim as server, endpoint, keys},
+    skills::Skill,
     sys::memory,
     tools::Toolset,
     ui::config::{self, Config},
@@ -57,6 +58,8 @@ pub struct Settings {
     pub time_limit: Option<Duration>,
     /// What the user's own server said it serves when last asked.
     pub served: Option<endpoint::Served>,
+    /// The project's skills, loaded from `.agents/skills/`.
+    pub skills: Vec<Skill>,
 }
 
 impl Settings {
@@ -292,6 +295,7 @@ pub fn harness(
     harness.set_thinking_budget(settings.thinking_budget);
     harness.set_model(settings.model);
     harness.set_toolset(settings.tools);
+    harness.set_skills(settings.skills.clone());
     if let Some(limit) = settings.time_limit {
         harness.set_time_limit(limit);
     }
@@ -451,6 +455,7 @@ pub fn open(
         settings.model,
         kind.is_local().then_some(effort),
         settings.tools,
+        &settings.skills,
     );
     if !kind.is_local() {
         let params = Params {
@@ -707,6 +712,7 @@ mod tests {
             tools: Toolset::Separate,
             time_limit: None,
             served: None,
+            skills: Vec::new(),
         }
     }
 }

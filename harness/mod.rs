@@ -59,6 +59,7 @@ use crate::{
         steering::Feature,
     },
     model::{Chunk, Effort, Model, Session, Turn},
+    skills::Skill,
     tools::{ToolCall, Tools, Toolset, bash, plan::Plan, python, read},
 };
 
@@ -66,6 +67,12 @@ pub use crate::harness::{steering::Steering, transcript::Transcript};
 
 /// Most of a project's `AGENTS.md` that goes into the system prompt.
 const MAX_INSTRUCTIONS: usize = 32 << 10;
+
+/// Most bytes of a skill's description in the system prompt.
+const MAX_DESCRIPTION: usize = 1024;
+
+/// Most bytes of the skills listing in the system prompt.
+const MAX_SKILLS: usize = 8 << 10;
 
 /// Most of the files in the working directory the system prompt lists.
 const MAX_FILES: usize = 50;
@@ -382,21 +389,33 @@ Reminder:
 - If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls
 </IMPORTANT>"#;
 
-/// The system prompt for an agent on `model` working in `dir`: the
-/// template's line for `effort`, if the prompt is to carry one and the
-/// effort has one, the tools, then how to behave as the model is told
-/// it, and the project's own instructions
-/// from its `AGENTS.md` if it has one. Where the agent is goes in [`environment`]
-/// instead, so that the prompt is the same from one run to the next.
-pub fn system_prompt(dir: &Path, model: Model, effort: Option<Effort>, set: Toolset) -> String {
+/// The system prompt for an agent on `model` working in `dir` with
+/// `skills` to load: the template's line for `effort`, if the prompt is
+/// to carry one and the effort has one, the tools, then how to behave as
+/// the model is told it, the skills if there are any, and the project's
+/// own instructions from its `AGENTS.md` if it has one. Where the agent
+/// is goes in [`environment`] instead, so that the prompt is the same
+/// from one run to the next.
+pub fn system_prompt(
+    dir: &Path,
+    model: Model,
+    effort: Option<Effort>,
+    set: Toolset,
+    skills: &[Skill],
+) -> String {
     let mut prompt = String::new();
     if let Some(line) = effort.and_then(|effort| model.effort_line(effort)) {
         prompt.push_str(line);
         prompt.push_str("\n\n");
     }
-    prompt.push_str(&tools(set));
+    prompt.push_str(&tools(set, !skills.is_empty()));
     prompt.push_str("\n\n");
     prompt.push_str(&instructions(model, set));
+    let section = skills_section(skills);
+    if !section.is_empty() {
+        prompt.push_str("\n\n");
+        prompt.push_str(&section);
+    }
     if let Ok(instructions) = fs::read_to_string(dir.join("AGENTS.md")) {
         let instructions = truncate(instructions.trim(), MAX_INSTRUCTIONS);
         prompt.push_str("\n\n# Project instructions\n\nFrom AGENTS.md:\n\n");
@@ -405,12 +424,44 @@ pub fn system_prompt(dir: &Path, model: Model, effort: Option<Effort>, set: Tool
     prompt
 }
 
+/// The `# Skills` section of the system prompt, empty when `skills` is
+/// empty. Descriptions are capped at [`MAX_DESCRIPTION`] bytes and the
+/// listing at [`MAX_SKILLS`] bytes, with any remaining skills counted on
+/// one last line.
+pub fn skills_section(skills: &[Skill]) -> String {
+    if skills.is_empty() {
+        return String::new();
+    }
+    let mut listing = String::new();
+    let mut listed = 0;
+    for skill in skills {
+        let line = format!(
+            "- {}: {}\n",
+            skill.name,
+            truncate(&skill.description, MAX_DESCRIPTION)
+        );
+        if listing.len() + line.len() > MAX_SKILLS {
+            break;
+        }
+        listing.push_str(&line);
+        listed += 1;
+    }
+    if listed < skills.len() {
+        let omitted = skills.len() - listed;
+        let word = if omitted == 1 { "skill" } else { "skills" };
+        listing.push_str(&format!("- and {omitted} more {word}, not listed\n"));
+    }
+    format!(
+        "# Skills\n\nA skill is a set of instructions for one kind of task, in a SKILL.md file under .agents/skills/. The skills here:\n\n{listing}\nWhen a task matches a skill's description, or the user names one, call the skill tool with its name before starting, and follow the instructions it returns. Paths in them are relative to the skill's directory. Don't load a skill the task doesn't match."
+    )
+}
+
 /// The tools, declared as the model's chat template puts them: the start of
 /// the system prompt, before what the user's system prompt says.
-fn tools(set: Toolset) -> String {
+fn tools(set: Toolset, skill: bool) -> String {
     format!(
         "# Tools\n\nYou have access to the following functions:\n\n<tools>\n{}\n</tools>\n\n{CALLING}",
-        crate::tools::signatures(set)
+        crate::tools::signatures(set, skill)
     )
 }
 
@@ -768,6 +819,12 @@ impl<S: Session> Harness<S> {
     /// was opened with must declare the same set.
     pub fn set_toolset(&mut self, set: Toolset) {
         self.tools.set_toolset(set);
+    }
+
+    /// Gives the `skill` tool `skills` to load: those the system prompt
+    /// lists.
+    pub fn set_skills(&mut self, skills: Vec<Skill>) {
+        self.tools.set_skills(skills);
     }
 
     /// Sets how many tool calls in a row without one that changed a file
@@ -3144,19 +3201,21 @@ mod tests {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let inkling = Model::InklingMini;
         assert!(
-            system_prompt(dir, inkling, Some(Effort::Medium), Toolset::Separate)
+            system_prompt(dir, inkling, Some(Effort::Medium), Toolset::Separate, &[])
                 .starts_with("# Tools\n")
         );
         // A host writes the line itself, so its prompt is given none.
         for model in [inkling, Model::Qwen35b] {
-            assert!(system_prompt(dir, model, None, Toolset::Separate).starts_with("# Tools\n"));
+            assert!(
+                system_prompt(dir, model, None, Toolset::Separate, &[]).starts_with("# Tools\n")
+            );
         }
         for (effort, word) in [
             (Effort::Xhigh, "xhigh"),
             (Effort::High, "high"),
             (Effort::Low, "low"),
         ] {
-            let prompt = system_prompt(dir, inkling, Some(effort), Toolset::Separate);
+            let prompt = system_prompt(dir, inkling, Some(effort), Toolset::Separate, &[]);
             let line = format!("Reasoning effort is set to {word}.");
             assert!(prompt.starts_with(&line), "{prompt}");
             assert!(prompt.contains(".\n\n# Tools\n"));
@@ -3171,7 +3230,7 @@ mod tests {
             (Effort::Medium, "high"),
             (Effort::Low, "low"),
         ] {
-            let prompt = system_prompt(dir, Model::Qwen35b, Some(effort), Toolset::Separate);
+            let prompt = system_prompt(dir, Model::Qwen35b, Some(effort), Toolset::Separate, &[]);
             let line = format!("Reasoning effort is set to {word}.\n\n# Tools\n");
             assert!(prompt.starts_with(&line), "{prompt}");
         }
@@ -3180,7 +3239,7 @@ mod tests {
     #[test]
     fn describes_the_project() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let prompt = system_prompt(dir, Model::Qwen35b, None, Toolset::Separate);
+        let prompt = system_prompt(dir, Model::Qwen35b, None, Toolset::Separate, &[]);
         assert!(prompt.starts_with("# Tools\n"));
         assert!(
             prompt.contains("<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"bash\"")
@@ -3215,5 +3274,42 @@ mod tests {
         assert!(!files.contains(".git"));
         assert!(environment.contains("\nGit repository: yes"));
         assert!(environment.contains("\nDate: "));
+    }
+
+    #[test]
+    fn lists_the_skills_in_system_prompt() {
+        let dir = scratch();
+        let empty = system_prompt(&dir, Model::InklingMini, None, Toolset::Separate, &[]);
+        assert!(!empty.contains("# Skills"));
+        assert!(!empty.contains("\"name\": \"skill\""));
+
+        let skill = Skill {
+            name: "make-pull".to_string(),
+            description: "a".repeat(2000),
+            dir: dir.join(".agents/skills/make-pull"),
+        };
+        for set in [Toolset::Separate, Toolset::Python] {
+            let prompt = system_prompt(
+                &dir,
+                Model::InklingMini,
+                None,
+                set,
+                std::slice::from_ref(&skill),
+            );
+            assert!(prompt.contains("# Skills"));
+            assert!(prompt.contains(&format!("- make-pull: {}…", "a".repeat(MAX_DESCRIPTION))));
+            assert!(prompt.contains("\"name\": \"skill\""));
+        }
+
+        let many: Vec<_> = (0..500)
+            .map(|i| Skill {
+                name: format!("skill-{i}"),
+                description: "a".repeat(100),
+                dir: PathBuf::from(format!(".agents/skills/skill-{i}")),
+            })
+            .collect();
+        let section = skills_section(&many);
+        assert!(section.len() < MAX_SKILLS + 1024);
+        assert!(section.contains("more skills, not listed"));
     }
 }

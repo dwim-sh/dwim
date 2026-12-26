@@ -1,6 +1,9 @@
 //! The slash commands: what the user can ask of the shell itself.
 
-use crate::ui::{session::budget, worker::ServerAction};
+use crate::{
+    skills::Skill,
+    ui::{session::budget, worker::ServerAction},
+};
 
 /// A slash command, as the user types it after the slash.
 pub enum Command {
@@ -23,12 +26,17 @@ pub enum Command {
     /// say whether it is to be.
     ServerOnExit,
     SetServerOnExit(bool),
+    /// List the project's skills.
+    Skills,
+    /// Invoke a skill by name, with the arguments that follow it.
+    Skill(String, String),
     Help,
 }
 
 impl Command {
-    /// The command `text` names, or what is wrong with it.
-    pub fn parse(text: &str) -> Result<Self, String> {
+    /// The command `text` names, with `skills` to name a skill, or what is
+    /// wrong with it.
+    pub fn parse(text: &str, skills: &[Skill]) -> Result<Self, String> {
         let (name, argument) = text
             .trim()
             .split_once(char::is_whitespace)
@@ -66,13 +74,23 @@ impl Command {
             ("server", Some(_)) => {
                 Err("/server takes stop, start, restart, or on-exit stop or keep".to_string())
             }
+            ("skills", None) => Ok(Command::Skills),
+            ("skills", Some(_)) => Err("/skills takes nothing".to_string()),
+            (name, arguments)
+                if !is_command(name) && skills.iter().any(|skill| skill.name == name) =>
+            {
+                Ok(Command::Skill(
+                    name.to_string(),
+                    arguments.unwrap_or_default().to_string(),
+                ))
+            }
             _ => Err(format!("Unknown command /{text} · /help lists them")),
         }
     }
 }
 
 /// The slash commands, each with the line `/help` says of it.
-pub const COMMANDS: [(&str, &str); 13] = [
+pub const COMMANDS: [(&str, &str); 15] = [
     ("/model", "pick the model, and where it runs"),
     ("/provider", "enable or disable the providers of the model"),
     ("/login", "sign in to a provider, or sign out of it"),
@@ -97,48 +115,95 @@ pub const COMMANDS: [(&str, &str); 13] = [
         "/server on-exit stop|keep",
         "stop the dwim server when the shell exits, or keep it",
     ),
+    ("/skills", "the project's skills, and any files skipped"),
+    (
+        "/<skill> [arguments]",
+        "send a skill's instructions, with the arguments after them",
+    ),
     ("/help", "this list"),
 ];
 
+/// Whether `name` is a built-in command, which a skill of its name yields
+/// to, given arguments or not.
+fn is_command(name: &str) -> bool {
+    name == "steps"
+        || COMMANDS
+            .iter()
+            .filter(|(usage, _)| !usage.starts_with("/<"))
+            .any(|(usage, _)| usage[1..].split(' ').next() == Some(name))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     #[test]
     fn parses_the_commands() {
-        assert!(matches!(Command::parse("compact"), Ok(Command::Compact)));
-        assert!(matches!(Command::parse("help "), Ok(Command::Help)));
+        let skill = |name: &str| Skill {
+            name: name.into(),
+            description: "Desc.".into(),
+            dir: PathBuf::from(format!(".agents/skills/{name}")),
+        };
+        let demo = skill("demo");
         assert!(matches!(
-            Command::parse("thinking-budget"),
+            Command::parse("compact", &[]),
+            Ok(Command::Compact)
+        ));
+        assert!(matches!(Command::parse("help ", &[]), Ok(Command::Help)));
+        assert!(matches!(
+            Command::parse("thinking-budget", &[]),
             Ok(Command::ThinkingBudget)
         ));
         assert!(matches!(
-            Command::parse("thinking-budget 100"),
+            Command::parse("thinking-budget 100", &[]),
             Ok(Command::SetThinkingBudget(Some(100)))
         ));
         assert!(matches!(
-            Command::parse("thinking-budget 0"),
+            Command::parse("thinking-budget 0", &[]),
             Ok(Command::SetThinkingBudget(None))
         ));
-        assert!(Command::parse("thinking-budget lots").is_err());
+        assert!(Command::parse("thinking-budget lots", &[]).is_err());
         assert!(matches!(
-            Command::parse("auto on"),
+            Command::parse("auto on", &[]),
             Ok(Command::SetAuto(true))
         ));
-        assert!(matches!(Command::parse("auto"), Ok(Command::Auto)));
-        assert!(Command::parse("auto maybe").is_err());
+        assert!(matches!(Command::parse("auto", &[]), Ok(Command::Auto)));
+        assert!(Command::parse("auto maybe", &[]).is_err());
         assert!(matches!(
-            Command::parse("server on-exit stop"),
+            Command::parse("server on-exit stop", &[]),
             Ok(Command::SetServerOnExit(true))
         ));
         assert!(matches!(
-            Command::parse("server on-exit"),
+            Command::parse("server on-exit", &[]),
             Ok(Command::ServerOnExit)
         ));
-        assert!(Command::parse("server on-exit maybe").is_err());
-        assert!(Command::parse("model now").is_err());
+        assert!(Command::parse("server on-exit maybe", &[]).is_err());
+        assert!(Command::parse("model now", &[]).is_err());
         assert!(
-            Command::parse("nothing").is_err_and(|e| e.starts_with("Unknown command /nothing"))
+            Command::parse("nothing", &[])
+                .is_err_and(|e| e.starts_with("Unknown command /nothing"))
+        );
+        assert!(matches!(Command::parse("skills", &[]), Ok(Command::Skills)));
+        assert!(Command::parse("skills x", &[]).is_err());
+        assert!(matches!(
+            Command::parse("demo fix it", std::slice::from_ref(&demo)),
+            Ok(Command::Skill(name, args)) if name == "demo" && args == "fix it"
+        ));
+        assert!(Command::parse("demo", &[]).is_err());
+        // Built-in commands (including /steps) keep precedence with or without arguments.
+        assert!(matches!(
+            Command::parse("help", &[skill("help")]),
+            Ok(Command::Help)
+        ));
+        assert!(
+            Command::parse("help me", &[skill("help")])
+                .is_err_and(|e| e.starts_with("Unknown command"))
+        );
+        assert!(
+            Command::parse("steps more", &[skill("steps")])
+                .is_err_and(|e| e.starts_with("Unknown command"))
         );
     }
 }
