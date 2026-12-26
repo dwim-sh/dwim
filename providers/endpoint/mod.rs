@@ -380,6 +380,7 @@ mod tests {
                 model,
                 None,
                 crate::tools::Toolset::Separate,
+                &[],
             ),
             turns: vec![Turn::User(message.to_string())],
         }
@@ -419,6 +420,7 @@ mod tests {
             model,
             None,
             crate::tools::Toolset::Separate,
+            &[],
         );
         let mut session = Conversation::new(provider);
         session.start(&system, |_, _| {}).unwrap();
