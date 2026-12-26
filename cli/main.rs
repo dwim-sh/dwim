@@ -30,6 +30,17 @@ fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
         Command::Bench => bench::run(&settings),
         Command::Serve => serve::run(&settings),
         Command::Shell => tui::run(settings, opts.thinking, opts.transcript.as_deref()),
+        Command::Gtk(prompt) => {
+            #[cfg(feature = "gtk")]
+            {
+                dwim::ui::gtk::run(settings, opts.thinking, opts.transcript.as_deref(), &prompt)
+            }
+            #[cfg(not(feature = "gtk"))]
+            {
+                let _ = prompt;
+                Err("dwim was built without GTK: rebuild it with cargo build --features gtk".into())
+            }
+        }
         Command::Once(prompt) => {
             once::run(&settings, &prompt, opts.stats, opts.transcript.as_deref())
         }

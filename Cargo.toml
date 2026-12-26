@@ -17,6 +17,9 @@ path = "testing/difftest/main.rs"
 [build-dependencies]
 naga = { version = "30.0.1", features = ["wgsl-in", "spv-out"] }
 
+[features]
+gtk = ["dep:gtk4"]
+
 [dependencies]
 argh = "0.1.19"
 ash = "0.38.0"
@@ -24,6 +27,7 @@ base64 = "0.23.1"
 crossterm = "0.29.0"
 dirs = "7.0.0"
 fancy-regex = "0.19.1"
+gtk4 = { version = "0.10.3", optional = true }
 libc = "0.2.189"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 rayon = "1.12.0"
