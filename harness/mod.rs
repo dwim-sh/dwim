@@ -410,7 +410,7 @@ pub fn system_prompt(dir: &Path, model: Model, effort: Option<Effort>, set: Tool
 fn tools(set: Toolset) -> String {
     format!(
         "# Tools\n\nYou have access to the following functions:\n\n<tools>\n{}\n</tools>\n\n{CALLING}",
-        crate::tools::signatures(set)
+        crate::tools::signatures(set, false)
     )
 }
 

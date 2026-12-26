@@ -3,8 +3,9 @@
 //! which gives it a file a page at a time, `edit`, which replaces a
 //! string in a file with another, `write`, which writes a file whole,
 //! `grep`, which searches files for a pattern, `glob`, which lists the
-//! files whose paths match one, and `plan` and `done`, which lay out the
-//! plan of the work and finish a step of it. With [`Toolset::Python`] the
+//! files whose paths match one, `plan` and `done`, which lay out the
+//! plan of the work and finish a step of it, and `skill`, which loads a
+//! project skill's instructions by name. With [`Toolset::Python`] the
 //! model has `python` in place of the first seven: its code runs in a
 //! Python process kept for the session, with helpers for the same work.
 //! Each is a [`Tool`]: the signature the
@@ -22,6 +23,7 @@ mod job;
 pub mod plan;
 pub mod python;
 pub mod read;
+mod skill;
 mod write;
 
 use std::{
@@ -31,8 +33,12 @@ use std::{
 
 use serde_json::Value;
 
+use crate::{
+    skills::Skill,
+    tools::{bash::Bash, plan::Plan, python::Python},
+};
+
 pub use crate::tools::call::ToolCall;
-use crate::tools::{bash::Bash, plan::Plan, python::Python};
 
 /// A tool: what the model is told of it, and what it does.
 pub struct Tool {
@@ -49,7 +55,7 @@ pub struct Tool {
 }
 
 /// The tools, in the order the system prompt lists them.
-static TOOLS: [Tool; 9] = [
+static TOOLS: [Tool; 10] = [
     bash::TOOL,
     job::TOOL,
     read::TOOL,
@@ -59,11 +65,12 @@ static TOOLS: [Tool; 9] = [
     glob::TOOL,
     plan::TOOL,
     done::TOOL,
+    skill::TOOL,
 ];
 
 /// The tools with [`Toolset::Python`], in the order the system prompt
 /// lists them.
-static PYTHON_TOOLS: [Tool; 3] = [python::TOOL, plan::TOOL, done::TOOL];
+static PYTHON_TOOLS: [Tool; 4] = [python::TOOL, plan::TOOL, done::TOOL, skill::TOOL];
 
 /// Which tools the model is given.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -109,10 +116,11 @@ fn tool(name: &str) -> Option<&'static Tool> {
 }
 
 /// The signatures of the tools of `set`, one per line, as the system
-/// prompt lists them.
-pub fn signatures(set: Toolset) -> String {
+/// prompt lists them. `skill` is omitted when `skill` is false.
+pub fn signatures(set: Toolset, skill: bool) -> String {
     set.tools()
         .iter()
+        .filter(|tool| skill || tool.name != skill::NAME)
         .map(|tool| (tool.signature)().json(tool.name))
         .collect::<Vec<_>>()
         .join("\n")
@@ -241,6 +249,8 @@ pub struct Tools {
     python: Option<Python>,
     /// The plan of the work, as the model has laid it out.
     plan: Plan,
+    /// The skills the `skill` tool can load.
+    skills: Vec<Skill>,
 }
 
 impl Tools {
@@ -253,7 +263,13 @@ impl Tools {
             bash: Bash::default(),
             python: None,
             plan: Plan::default(),
+            skills: Vec::new(),
         }
+    }
+
+    /// Gives `skill` the skills it loads.
+    pub fn set_skills(&mut self, skills: Vec<Skill>) {
+        self.skills = skills;
     }
 
     /// The plan of the work, as it stands.
@@ -301,7 +317,9 @@ impl Tools {
     /// The same, telling `on_progress` what a command prints during
     /// `bash` and `job` calls, and killing it when `on_progress` breaks.
     pub fn run_with(&mut self, call: &ToolCall, on_progress: Option<bash::OnProgress>) -> String {
-        let Some(tool) = self.set.tools().iter().find(|tool| tool.name == call.name) else {
+        let Some(tool) = self.set.tools().iter().find(|tool| {
+            tool.name == call.name && (!self.skills.is_empty() || tool.name != skill::NAME)
+        }) else {
             return shown(Err(format!("unknown tool '{}'", call.name)));
         };
         if empty(&call.arguments) {
@@ -577,13 +595,19 @@ mod tests {
     #[test]
     fn lists_the_tools() {
         for set in [Toolset::Separate, Toolset::Python] {
-            let signatures = signatures(set);
-            assert_eq!(signatures.lines().count(), set.tools().len());
-            for (line, tool) in signatures.lines().zip(set.tools()) {
+            let all = signatures(set, true);
+            assert_eq!(all.lines().count(), set.tools().len());
+            for (line, tool) in all.lines().zip(set.tools()) {
                 let signature: Value = serde_json::from_str(line).unwrap();
                 assert_eq!(signature["type"], "function");
                 assert_eq!(signature["function"]["name"], tool.name);
                 assert!(signature["function"]["parameters"]["required"].is_array());
+            }
+            let without = signatures(set, false);
+            assert_eq!(without.lines().count(), set.tools().len() - 1);
+            for line in without.lines() {
+                let signature: Value = serde_json::from_str(line).unwrap();
+                assert_ne!(signature["function"]["name"], skill::NAME);
             }
         }
         // As Python's json.dumps writes it, which the template's tojson
