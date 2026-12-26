@@ -121,7 +121,7 @@ credentials, and with the network limited if the work allows. Keep the
 project committed. `--shell` runs the model's commands through a
 program of yours, such as one that enters a container, but `read`,
 `edit` and `write` still work on the host as you: that is the case
-`CONTRIBUTING.md` warns of for SWE-bench.
+`EVALS.md` warns of for SWE-bench.
 
 ### 2. The conversation leaves the machine
 
