@@ -23,7 +23,7 @@ fn main() {
 fn run(opts: Opts) -> Result<(), Box<dyn Error>> {
     let command = opts.command();
     let config = Config::load()?;
-    let settings = opts.settings(&command, &config);
+    let settings = opts.settings(&command, &config)?;
     match command {
         Command::Version => version::run(),
         Command::Download => download::run(&settings),

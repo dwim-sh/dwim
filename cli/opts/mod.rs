@@ -1,6 +1,6 @@
 mod help;
 
-use std::{env, path::PathBuf, time::Duration};
+use std::{env, io, path::PathBuf, time::Duration};
 
 use argh::{EarlyExit, FromArgs};
 use dwim::{
@@ -12,7 +12,7 @@ use dwim::{
 
 use crate::{
     config::Config,
-    session::{self, Settings},
+    session::{self, Engine, Places, Settings},
 };
 
 /// A coding agent at the command line
@@ -166,7 +166,7 @@ impl Opts {
     /// `/model` last picked, where it picked it, if they name neither a
     /// model nor a provider. A command that runs the model only on this
     /// machine takes a kept pick only when it was picked there.
-    pub fn settings(&self, command: &Command, config: &Config) -> Settings {
+    pub fn settings(&self, command: &Command, config: &Config) -> io::Result<Settings> {
         let kept = match (self.model, self.provider) {
             (None, None) => {
                 session::kept(config).filter(|&(kind, _)| command.is_session() || kind.is_local())
@@ -177,7 +177,12 @@ impl Opts {
             .model
             .or(kept.map(|(_, model)| model))
             .unwrap_or_default();
-        Settings {
+        Ok(Settings {
+            dir: env::current_dir()?,
+            engine: Engine::Server {
+                program: env::current_exe()?,
+            },
+            places: Places::default(),
             model,
             model_given: self.model.is_some(),
             provider: self.provider.or(kept.map(|(provider, _)| provider)),
@@ -196,7 +201,9 @@ impl Opts {
             tools: self.tools,
             time_limit: self.time_limit.map(Duration::from_secs),
             served: None,
-        }
+            custom: Vec::new(),
+            instructions: None,
+        })
     }
 
     /// What the options ask dwim to do. A switch that does something
@@ -341,7 +348,7 @@ mod tests {
 
     fn settings(args: &[&str], config: &Config) -> Settings {
         let opts = Opts::from_args(&["dwim"], args).unwrap();
-        opts.settings(&opts.command(), config)
+        opts.settings(&opts.command(), config).unwrap()
     }
 
     #[test]

@@ -146,7 +146,7 @@ impl Conversation {
             Event::Text(text) => self.stream(Segment::Text, &text),
             Event::Thought(text) => self.stream(Segment::Thought, &text),
             Event::Note(text) => self.stream(Segment::Note, &text),
-            Event::Call { name, detail } => {
+            Event::Call { name, detail, .. } => {
                 self.active.borrow_mut().take();
                 let mut activity = self.activity.borrow_mut();
                 let group = activity.get_or_insert_with(|| {
@@ -368,6 +368,7 @@ mod tests {
         conversation.event(Event::Text("I’ll check it.".into()));
         let first = conversation.active.borrow().as_ref().unwrap().1.clone();
         conversation.event(Event::Call {
+            arguments: Default::default(),
             name: "read".into(),
             detail: "café.rs".into(),
         });
@@ -415,6 +416,7 @@ mod tests {
         let conversation = Conversation::new(false);
         conversation.user("Read two files");
         conversation.event(Event::Call {
+            arguments: Default::default(),
             name: "read".into(),
             detail: "one.rs".into(),
         });
@@ -428,6 +430,7 @@ mod tests {
             .rows
             .clone();
         conversation.event(Event::Call {
+            arguments: Default::default(),
             name: "read".into(),
             detail: "two.rs".into(),
         });

@@ -5,6 +5,7 @@ pub mod config;
 pub mod gtk;
 pub mod report;
 pub mod session;
+#[cfg(feature = "cli")]
 pub mod tui;
 pub mod units;
 pub mod worker;

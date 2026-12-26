@@ -6,7 +6,6 @@ mod conversation;
 
 use std::{
     cell::{Cell, RefCell},
-    env,
     error::Error,
     path::Path,
     rc::Rc,
@@ -64,7 +63,7 @@ pub fn run(
     if let Some(settings) = gtk4::Settings::default() {
         settings.set_gtk_application_prefer_dark_theme(true);
     }
-    let log = Transcript::open(transcript)?;
+    let log = Transcript::open(transcript, &settings.dir)?;
     let application = Application::builder()
         .application_id("sh.dwim.Dwim")
         // Each process has its own working directory and session.
@@ -145,7 +144,7 @@ impl App {
         let name = Label::new(Some("dwim"));
         name.add_css_class("brand");
         header.pack_start(&name);
-        let cwd = env::current_dir().unwrap_or_default();
+        let cwd = settings.dir.clone();
         let directory = GtkBox::new(Orientation::Horizontal, 8);
         directory.add_css_class("directory");
         directory.append(&Image::from_icon_name("folder-symbolic"));

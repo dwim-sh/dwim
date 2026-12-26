@@ -73,8 +73,12 @@ are the binaries.
 
 - `cli/` - the `dwim` command: options, and a module in `cmd/` for each
   thing it does
+- `agent/` - an agent put together, for every interface and for a program
+  that has the library in it: `Settings`, where the model runs, `Agent`,
+  and `engine`, the model loaded in the program
 - `ui/` - what the interfaces share (config, session settings, the
-  worker thread), and `tui/`, the terminal shell
+  worker thread), and `tui/`, the terminal shell, and `gtk/`, the desktop
+  interface built with `--features gtk`
 - `harness/` - the agent: system prompt (includes this file), tool loop,
   plan, compaction, thinking budget, transcript
 - `providers/` - where a session's model runs: `dwim/` is the local

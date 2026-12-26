@@ -52,7 +52,8 @@ side is `server`, `inference`, and `gpu`. Neither side imports the other:
 a provider reaches the `dwim` server over a Unix socket, so the agent
 builds and runs without the transformer or a GPU. `model` is what both
 sides know of the model (the chat format, the tokenizer, its size), `sys`
-is what is asked of the operating system, and `cli` puts it all together.
+is what is asked of the operating system, and `agent` puts it all
+together, for `ui`, `cli`, and any program that has the library in it.
 
 Every arrow points down, and a new import should too. A module does not
 import one above it or beside it, and `model` imports nothing but `sys`.
