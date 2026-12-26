@@ -40,6 +40,7 @@ use crate::{
         endpoint, keys, openai,
         openrouter::{self, login::Login},
     },
+    skills::{self, Found},
     sys::browser,
     tools::plan::Plan,
     ui::{
@@ -91,8 +92,10 @@ pub fn run(
     let thinking_budget = settings.thinking_budget;
     let served = settings.served.as_ref().and_then(|served| served.model);
     let shell = settings.shell.clone();
-    let worker = Worker::spawn(settings, log, first_run);
     let cwd = env::current_dir().unwrap_or_default();
+    let found = skills::find(&cwd);
+    settings.skills = found.skills.clone();
+    let worker = Worker::spawn(settings, log, first_run);
     // The terminal is titled with the directory's name, which tells one
     // session from another on a row of tabs.
     let place = match cwd.file_name() {
@@ -111,6 +114,7 @@ pub fn run(
         size: None,
         transcript,
         cwd,
+        skills: found,
         input: Input::default(),
         picker: None,
         providers: None,
@@ -441,6 +445,8 @@ struct App {
     /// Where the transcript is kept, if one is.
     transcript: Option<PathBuf>,
     cwd: PathBuf,
+    /// Project skills found under `.agents/skills/` when the shell started.
+    skills: Found,
     input: Input,
     /// The model picker, while it is open in place of the input box.
     picker: Option<Picker>,
@@ -1642,12 +1648,26 @@ impl App {
 
         self.echo(&message);
 
-        let request = match message.strip_prefix('/').map(Command::parse) {
+        let mut skill_label = None;
+        let parsed = message
+            .strip_prefix('/')
+            .map(|text| Command::parse(text, &self.skills.skills));
+        let request = match parsed {
             None => Request::Message(message),
             Some(Ok(Command::Compact)) => Request::Compact,
             Some(Ok(Command::SetThinkingBudget(tokens))) => Request::ThinkingBudget(tokens),
             Some(Ok(Command::SetAuto(auto))) => Request::Auto(auto),
             Some(Ok(Command::Server(action))) => Request::Server(action),
+            Some(Ok(Command::Skill(name, arguments))) => {
+                skill_label = Some(message);
+                match skills::invoke(&self.skills.skills, &name, &arguments) {
+                    Ok(body) => Request::Message(body),
+                    Err(error) => {
+                        self.say(&view::notice(error));
+                        return;
+                    }
+                }
+            }
             Some(Ok(Command::Model)) => {
                 let Some(config) = self.config() else {
                     return;
@@ -1694,6 +1714,9 @@ impl App {
             return;
         }
         self.start(request);
+        if let Some(label) = skill_label {
+            self.message = label;
+        }
     }
 
     /// Prints a message from the user into the conversation.
@@ -2099,6 +2122,34 @@ impl App {
                 Some(path) => format!("Transcript in {}", tilde(path)),
                 None => "No transcript is kept".to_string(),
             }),
+            Command::Skills if self.skills.skills.is_empty() && self.skills.skipped.is_empty() => {
+                view::notice("No skills in .agents/skills")
+            }
+            Command::Skills => {
+                let shown = |path: &Path| {
+                    path.strip_prefix(&self.cwd)
+                        .map(|rel| rel.display().to_string())
+                        .unwrap_or_else(|_| tilde(path))
+                };
+                let skills = self.skills.skills.iter().map(|skill| {
+                    format!(
+                        "{}: {} ({})",
+                        skill.name,
+                        skill.description,
+                        shown(&skill.dir)
+                    )
+                });
+                let skipped = self
+                    .skills
+                    .skipped
+                    .iter()
+                    .map(|(path, reason)| format!("skipped {}: {reason}", shown(path)));
+                view::report(
+                    vec![span("● "), span("Skills").bold()],
+                    skills.chain(skipped),
+                    columns,
+                )
+            }
             Command::Help => view::help(columns),
             Command::Details => {
                 self.toggle_details();
@@ -2118,7 +2169,8 @@ impl App {
             | Command::Compact
             | Command::SetThinkingBudget(_)
             | Command::SetAuto(_)
-            | Command::Server(_) => {
+            | Command::Server(_)
+            | Command::Skill(..) => {
                 return;
             }
         };
