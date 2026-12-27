@@ -167,7 +167,7 @@ impl Printer {
                 eprintln!("{name}({})", shown(&detail, err));
             }
             // The output follows in full once the command ends.
-            Event::Step { .. } | Event::Progress(_) => {}
+            Event::Step { .. } | Event::Stepped { .. } | Event::Progress(_) => {}
             Event::Output(output) => eprintln!("{}", shown(&output, err)),
             Event::Plan(plan) => {
                 // Not for what is known of a step alone: the calls that

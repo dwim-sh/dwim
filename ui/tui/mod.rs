@@ -1988,7 +1988,7 @@ impl App {
             }
             Event::Progress(progress) => self.work.progress(&progress),
             // The code that uses them is shown.
-            Event::Step { .. } => {}
+            Event::Step { .. } | Event::Stepped { .. } => {}
             Event::Output(output) => {
                 if !self.work.active() {
                     self.finish();

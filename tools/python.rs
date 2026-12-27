@@ -265,6 +265,8 @@ impl Python {
                 stopped |= flow.is_break();
                 flow
             });
+            let result = &answer;
+            stopped |= on_running(Running::Stepped { name, result }).is_break();
             if stopped {
                 return Err(INTERRUPTED.to_string());
             }
@@ -434,12 +436,19 @@ mod tests {
         };
         fs::write(dir.join("f.py"), "x = 1\n").unwrap();
         let mut steps = Vec::new();
-        let code = "read('f.py')\nedit('f.py', 'x = 1', 'x = 2')\nsh('true')";
+        let mut done = Vec::new();
+        let code = "read('f.py')\nedit('f.py', 'x = 1', 'x = 2')\nsh('false')";
         tools
             .python_run_with(code, 30, &mut |running| {
-                if let Running::Step { name, arguments } = running {
-                    let path = arguments["path"].as_str().unwrap_or_default();
-                    steps.push((name.to_string(), path.ends_with("/f.py")));
+                match running {
+                    Running::Step { name, arguments } => {
+                        let path = arguments["path"].as_str().unwrap_or_default();
+                        steps.push((name.to_string(), path.ends_with("/f.py")));
+                    }
+                    Running::Stepped { name, result } => {
+                        done.push((name.to_string(), result.clone().unwrap_or_default()));
+                    }
+                    Running::Printed(_) => {}
                 }
                 ControlFlow::Continue(())
             })
@@ -449,6 +458,9 @@ mod tests {
             steps,
             expected.map(|(name, there)| (name.to_string(), there))
         );
+        assert_eq!(done[0].0, "edit");
+        assert_eq!(done[1].0, "bash");
+        assert!(done[1].1.ends_with("[exit code 1]"), "{done:?}");
     }
 
     #[test]
@@ -458,7 +470,7 @@ mod tests {
             let since = Instant::now();
             let stopped = tools.python_run_with(code, 60, &mut |running| match running {
                 Running::Printed(_) => ControlFlow::Break(()),
-                Running::Step { .. } => ControlFlow::Continue(()),
+                _ => ControlFlow::Continue(()),
             });
             assert_eq!(stopped, Err(INTERRUPTED.to_string()));
             assert!(since.elapsed() < Duration::from_secs(10));

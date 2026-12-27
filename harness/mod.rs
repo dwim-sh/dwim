@@ -575,6 +575,12 @@ pub enum Event {
         detail: String,
         arguments: Value,
     },
+    /// The helper is done: the tool that does what it does, and what that
+    /// returned, or why it could not. Only for helpers that are tools too.
+    Stepped {
+        name: String,
+        output: String,
+    },
     /// What the command a call of `bash` runs has printed so far, a few
     /// times a second while it runs. Breaking on it kills the command.
     Progress(bash::Progress),
@@ -1341,6 +1347,12 @@ impl<S: Session> Harness<S> {
                                             }),
                                             arguments: arguments.clone(),
                                         },
+                                        Running::Stepped { name, result } => Event::Stepped {
+                                            name: name.to_string(),
+                                            output: match result {
+                                                Ok(text) | Err(text) => text.clone(),
+                                            },
+                                        },
                                     });
                                     stopped |= flow.is_break();
                                     flow
@@ -1843,7 +1855,10 @@ mod tests {
                 let name = match event {
                     Event::Thought(_) => "thought",
                     Event::Text(_) => "text",
-                    Event::Token | Event::Step { .. } | Event::Progress(_) => {
+                    Event::Token
+                    | Event::Step { .. }
+                    | Event::Stepped { .. }
+                    | Event::Progress(_) => {
                         return ControlFlow::Continue(());
                     }
                     Event::Call { .. } => "call",
@@ -1894,7 +1909,10 @@ mod tests {
                     Event::Text(_) => "text",
                     Event::Call { .. } => "call",
                     Event::Output(_) => "output",
-                    Event::Token | Event::Step { .. } | Event::Progress(_) => {
+                    Event::Token
+                    | Event::Step { .. }
+                    | Event::Stepped { .. }
+                    | Event::Progress(_) => {
                         return ControlFlow::Continue(());
                     }
                     _ => "other",

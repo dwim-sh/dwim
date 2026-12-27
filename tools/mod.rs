@@ -329,6 +329,12 @@ pub enum Running<'a> {
     /// The code of a `python` call uses a helper: the tool that does what
     /// the helper does, and what it is given.
     Step { name: &'a str, arguments: &'a Value },
+    /// The helper is done, and what it returned, or why it could not. Only
+    /// of the ones that are tools as well.
+    Stepped {
+        name: &'a str,
+        result: &'a Result<String, String>,
+    },
 }
 
 /// What is told of a call while it runs, a few times a second at least,
