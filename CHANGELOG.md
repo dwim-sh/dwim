@@ -1,5 +1,20 @@
 # dwim Changelog
 
+## [0.6.4] - 2026-12-27
+
+### Added
+
+- ui: Hand the mouse back to the terminal on right-click (#350)
+
+### Changed
+
+- docs: Move evals to EVALS.md and reference detail to CONTRIBUTING.md (#348)
+- docs: Consolidate AGENTS.md and CONTRIBUTING.md (#347)
+- providers: Rename completions to openai (#345)
+- cli: Move --version into cmd/version.rs (#344)
+- cli: Report what the endpoint serves in once and the shell, not main (#343)
+- cli: Load one config for every command (#342)
+
 ## [0.6.3] - 2026-12-23
 
 ### Added
@@ -535,6 +550,7 @@
 
 - Initial commit
 
+[0.6.4]: https://github.com/dwim-sh/dwim/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/dwim-sh/dwim/compare/v0.6.2...HEAD
 [0.6.2]: https://github.com/dwim-sh/dwim/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/dwim-sh/dwim/compare/v0.6.0...HEAD
