@@ -3,6 +3,7 @@
 
 use std::{
     collections::BTreeMap,
+    fs,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -14,6 +15,8 @@ use crate::project::{Change, Result, languages};
 /// A project in git.
 pub struct Git {
     root: PathBuf,
+    /// The git directory that knows the project, where that is not its own.
+    ledger: Option<PathBuf>,
 }
 
 impl Git {
@@ -21,12 +24,22 @@ impl Git {
     pub fn open(dir: &Path) -> Result<Self> {
         let mut git = Self {
             root: dir.to_path_buf(),
+            ledger: None,
         };
         let root = git
             .run(&["rev-parse", "--show-toplevel"])
             .map_err(|_| format!("{} is not in a git project", dir.display()))?;
         git.root = PathBuf::from(root.trim_end_matches('\n'));
         Ok(git)
+    }
+
+    /// The project with its top at `root`, as the git directory `ledger`
+    /// knows it. The git directory in the project is not looked at.
+    pub fn with_ledger(root: &Path, ledger: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            ledger: Some(ledger.to_path_buf()),
+        }
     }
 
     /// The project's directory.
@@ -94,10 +107,11 @@ impl Git {
             );
         }
         for path in paths(&self.run(&["ls-files", "-z", "--others", "--exclude-standard"])?) {
-            if let Some(text) = files.get(&path) {
-                let added = text.lines().count();
-                changes.insert(path, Change { added, removed: 0 });
-            }
+            let added = match files.get(&path) {
+                Some(text) => text.lines().count(),
+                None => self.lines(&path),
+            };
+            changes.insert(path, Change { added, removed: 0 });
         }
         Ok(changes)
     }
@@ -142,6 +156,20 @@ impl Git {
         Ok(files)
     }
 
+    /// The lines of the file at `path`, or none if it is no text, or more
+    /// than anyone wrote.
+    fn lines(&self, path: &str) -> usize {
+        const MOST: u64 = 1 << 20;
+        let path = self.root.join(path);
+        if !fs::symlink_metadata(&path).is_ok_and(|found| found.is_file() && found.len() < MOST) {
+            return 0;
+        }
+        fs::read(path)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .map_or(0, |text| text.lines().count())
+    }
+
     fn run(&self, args: &[&str]) -> Result<String> {
         let output = self.command(args).output()?;
         if !output.status.success() {
@@ -153,6 +181,11 @@ impl Git {
     /// Git, kept from writing what it learned of the files to its index.
     fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new("git");
+        if let Some(ledger) = &self.ledger {
+            command
+                .env("GIT_DIR", ledger)
+                .env("GIT_WORK_TREE", &self.root);
+        }
         command
             .arg("--no-optional-locks")
             .arg("-C")

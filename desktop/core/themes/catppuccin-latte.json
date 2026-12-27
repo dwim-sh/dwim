@@ -1,3 +1,3 @@
 {"name": "Catppuccin Latte", "dark": false, "colors": {
   "background": "#dce0e8", "part": "#eff1f5", "file": "#dfe3eb", "text": "#4c4f69", "quiet": "#5c5f77",
-  "link": "#7c7f93", "new_link": "#8839ef", "selected": "#1e66f5", "changed": "#bfd2f8", "added": "#2c7a1c", "removed": "#d20f39"}}
+  "link": "#7c7f93", "new_link": "#8839ef", "selected": "#1e66f5", "changed": "#bfd2f8", "added": "#2c7a1c", "removed": "#d20f39", "agent": "#fe640b"}}

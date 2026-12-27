@@ -6,11 +6,6 @@ import Theme
 public struct Core: Sendable {
     let program: URL
 
-    /// What the core said was wrong.
-    public struct Failure: LocalizedError {
-        public let errorDescription: String?
-    }
-
     /// The core that comes with the app.
     public init() {
         program =
@@ -19,63 +14,75 @@ public struct Core: Sendable {
             .appending(path: "dwim-desktop")
     }
 
-    /// The map of the project in `folder`, with what changed since the
-    /// commit `since`.
-    public func map(of folder: URL, since: String = "HEAD") async throws -> Project {
-        try Message.project(in: await ask(["map", folder.path(percentEncoded: false), since]))
-    }
-
     /// The colour themes to choose from, the system's first.
-    public func themes() async throws -> [Theme] {
-        [.system] + (try Message.themes(in: await ask(["themes"])))
-    }
-
-    private func ask(_ arguments: [String]) async throws -> Data {
+    public func themes() async -> [Theme] {
         let program = program
-        return try await Task.detached {
+        let said = await Task.detached {
             let process = Process()
-            let (output, errors) = (Pipe(), Pipe())
+            let output = Pipe()
             process.executableURL = program
-            process.arguments = arguments
+            process.arguments = ["themes"]
             process.standardOutput = output
-            process.standardError = errors
-            try process.run()
-            let said = try output.fileHandleForReading.readToEnd() ?? Data()
-            let wrong = try errors.fileHandleForReading.readToEnd() ?? Data()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else {
-                let text = String(decoding: wrong, as: UTF8.self)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                throw Failure(
-                    errorDescription: text.replacingOccurrences(of: "error: ", with: "", options: .anchored))
-            }
-            return said
+            guard (try? process.run()) != nil else { return Data() }
+            return (try? output.fileHandleForReading.readToEnd()) ?? Data()
         }.value
+        guard case .themes(let themes)? = Message(line: said) else { return [.system] }
+        return [.system] + themes
     }
 }
 
-/// Reads the core's messages.
-public enum Message {
-    private struct Themes: Decodable {
-        struct Theme: Decodable {
-            let name: String
-            let dark: Bool
-            let colors: [String: String]
-        }
-        let themes: [Theme]
-    }
+/// A core that answers for one project for as long as this is held.
+@MainActor
+public final class Connection {
+    private let process = Process()
+    private let input = Pipe()
+    /// What the core says, in order. It ends when the core does.
+    public let messages: AsyncStream<Message>
 
-    public static func project(in message: Data) throws -> Project {
-        try JSONDecoder().decode(Project.self, from: message)
-    }
-
-    public static func themes(in message: Data) throws -> [Theme] {
-        try JSONDecoder().decode(Themes.self, from: message).themes.map { theme in
-            var colors: [Theme.Role: NSColor] = [:]
-            for (name, hex) in theme.colors {
-                if let role = Theme.Role(rawValue: name) { colors[role] = NSColor(hex: hex) }
+    public init(_ core: Core) {
+        let output = Pipe()
+        process.executableURL = core.program
+        process.arguments = ["serve"]
+        process.standardInput = input
+        process.standardOutput = output
+        // Writing to a core that is gone is an error, not the app's end.
+        _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        let started = (try? process.run()) != nil
+        let reading = output.fileHandleForReading
+        messages = AsyncStream { more in
+            guard started else {
+                more.finish()
+                return
             }
-            return Theme(name: theme.name, dark: theme.dark, colors: colors)
+            // Read away from the main thread: a map is a long line.
+            Thread.detachNewThread {
+                var rest = Data()
+                while true {
+                    let piece = reading.availableData
+                    if piece.isEmpty { break }
+                    rest.append(piece)
+                    guard piece.contains(10) else { continue }
+                    var lines = rest.split(separator: 10, omittingEmptySubsequences: false)
+                    rest = Data(lines.removeLast())
+                    for line in lines {
+                        if let message = Message(line: Data(line)) { more.yield(message) }
+                    }
+                }
+                more.finish()
+            }
         }
+    }
+
+    /// Asks the core for something. What comes of it is in the messages.
+    public func send(_ request: Request) {
+        guard var line = try? JSONEncoder().encode(request) else { return }
+        line.append(10)
+        try? input.fileHandleForWriting.write(contentsOf: line)
+    }
+
+    /// Hangs up. The core stops the agent and ends; what the agent did is
+    /// still there the next time.
+    public func close() {
+        try? input.fileHandleForWriting.close()
     }
 }

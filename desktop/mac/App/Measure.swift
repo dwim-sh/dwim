@@ -111,12 +111,7 @@ final class Measure {
             CATransaction.flush()
             // The window as the system shows it is ready a moment later.
             RunLoop.main.run(until: .now + 0.3)
-            guard let frame = map.window?.contentView?.superview,
-                let bitmap = frame.bitmapImageRepForCachingDisplay(in: frame.bounds)
-            else { continue }
-            frame.cacheDisplay(in: frame.bounds, to: bitmap)
-            try? bitmap.representation(using: .png, properties: [:])?
-                .write(to: URL(filePath: folder).appending(path: "\(name).png"))
+            Picture.take(of: map, to: URL(filePath: folder).appending(path: "\(name).png"))
         }
     }
 }

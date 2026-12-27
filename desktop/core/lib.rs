@@ -1,10 +1,14 @@
 //! What the desktop apps share: everything but drawing. An app starts the
 //! `dwim-desktop` program and exchanges messages with it.
 //!
-//! `project` says what a project is made of and what changed in it, and
-//! `bridge` puts that in the messages the apps read. `project` knows
-//! nothing of the messages, nor of who asks. `themes` has the colours.
+//! `project` says what a project is made of and what changed in it. `work`
+//! has the agent do something in a copy of a project. Neither knows of the
+//! other, nor of the messages: `bridge` puts what both say in the messages
+//! the apps read. `themes` has the colours, and `sys` what differs by
+//! operating system.
 
 pub mod bridge;
 pub mod project;
+pub mod sys;
 pub mod themes;
+pub mod work;

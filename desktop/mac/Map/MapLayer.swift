@@ -92,6 +92,19 @@ public enum Geometry {
         project.parts.reduce(CGRect.null) { $0.union($1.frame.rect) }
     }
 
+    /// Finds the file, or the part, with an id in `project`.
+    static func places(_ project: Project) -> (String) -> Place? {
+        { id in
+            for (at, part) in project.parts.enumerated() {
+                if part.id == id { return Place(part: at) }
+                if let file = part.files.firstIndex(where: { $0.id == id }) {
+                    return Place(part: at, file: file)
+                }
+            }
+            return nil
+        }
+    }
+
     /// What is at `point` on the map, if anything.
     public static func place(at point: CGPoint, in project: Project) -> Place? {
         guard let at = project.parts.firstIndex(where: { $0.frame.rect.contains(point) })

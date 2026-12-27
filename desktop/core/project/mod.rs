@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
     fs,
-    path::Path,
+    path::PathBuf,
 };
 
 use serde::Serialize;
@@ -29,6 +29,44 @@ pub struct Map {
     pub links: Vec<Link>,
     /// How many files git has that are gone from the disk.
     pub missing: usize,
+    /// What changed in files that are not on the map: the ones that are
+    /// gone, and the ones that are not code.
+    pub elsewhere: Vec<Elsewhere>,
+}
+
+/// A change in a file that is not on the map.
+#[derive(Serialize)]
+pub struct Elsewhere {
+    /// The file's path in the project.
+    pub id: String,
+    pub change: Change,
+    /// Whether the file is gone.
+    pub gone: bool,
+}
+
+/// Where a project is read from, and since when its changes are told.
+#[derive(Clone)]
+pub struct Source {
+    pub dir: PathBuf,
+    /// A commit, or a tree.
+    pub since: String,
+    /// The git directory that knows the project, if that is not the one it
+    /// has: `dir` is the project's top then.
+    pub ledger: Option<PathBuf>,
+}
+
+impl Source {
+    /// The top of the project.
+    pub fn root(&self) -> Result<PathBuf> {
+        Ok(self.git()?.root().to_path_buf())
+    }
+
+    fn git(&self) -> Result<Git> {
+        match &self.ledger {
+            Some(ledger) => Ok(Git::with_ledger(&self.dir, ledger)),
+            None => Git::open(&self.dir),
+        }
+    }
 }
 
 /// A part of a project: a folder, where it is on the map, and its files.
@@ -78,10 +116,11 @@ pub struct Link {
     pub new: bool,
 }
 
-/// The map of the project in `dir` as its files are now, with what changed
-/// since the commit `since`.
-pub fn map(dir: &Path, since: &str) -> Result<Map> {
-    let git = Git::open(dir)?;
+/// The map of the project at `source` as its files are now. What was on
+/// the map `last` stays in its place.
+pub fn map(source: &Source, last: Option<&Map>) -> Result<Map> {
+    let git = source.git()?;
+    let since = source.since.as_str();
     let mut files = BTreeMap::new();
     let mut missing = 0;
     for path in git.files()? {
@@ -102,7 +141,13 @@ pub fn map(dir: &Path, since: &str) -> Result<Map> {
         .iter()
         .map(|(path, text)| (path.as_str(), lines(text)))
         .collect();
-    let folders = parts::folders(&sizes, &git.manifests()?);
+    let folders = match last {
+        Some(last) => {
+            let had = last.parts.iter().map(|part| part.id.clone()).collect();
+            parts::more_folders(had, &sizes)
+        }
+        None => parts::folders(&sizes, &git.manifests()?),
+    };
     let old: Links = languages::links(&before, &folders);
     let links: Vec<Link> = languages::links(&files, &folders)
         .into_iter()
@@ -144,7 +189,16 @@ pub fn map(dir: &Path, since: &str) -> Result<Map> {
         .into_iter()
         .filter(|link| there.contains(link.from.as_str()) && there.contains(link.to.as_str()))
         .collect();
-    layout::lay_out(&mut parts, &links);
+    layout::lay_out(&mut parts, &links, last.map_or(&[], |last| &last.parts));
+    let elsewhere = changes
+        .into_iter()
+        .filter(|(path, _)| !files.contains_key(path))
+        .map(|(path, change)| Elsewhere {
+            gone: !git.root().join(&path).exists(),
+            id: path,
+            change,
+        })
+        .collect();
     Ok(Map {
         name: git
             .root()
@@ -153,5 +207,6 @@ pub fn map(dir: &Path, since: &str) -> Result<Map> {
         parts,
         links,
         missing,
+        elsewhere,
     })
 }

@@ -4,7 +4,7 @@ import AppKit
 public struct Theme: Sendable, Equatable {
     /// What a colour is for.
     public enum Role: String, CaseIterable, Sendable {
-        case background, part, file, text, quiet, link, selected, changed, added, removed
+        case background, part, file, text, quiet, link, selected, changed, added, removed, agent
         case newLink = "new_link"
     }
 
@@ -37,6 +37,7 @@ public struct Theme: Sendable, Equatable {
         case .link: .tertiaryLabelColor
         case .newLink: .systemPurple
         case .selected: .controlAccentColor
+        case .agent: .systemOrange
         case .changed: .systemBlue.withAlphaComponent(0.36)
         case .added: .systemGreen.blended(light: 0.45)
         case .removed: .systemRed.blended(light: 0.2)

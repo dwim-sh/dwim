@@ -27,10 +27,8 @@ final class Appearance {
             Task { @MainActor in self?.apply() }
         }
         Task {
-            if let themes = try? await core.themes() {
-                self.themes = themes
-                apply()
-            }
+            themes = await core.themes()
+            apply()
         }
     }
 

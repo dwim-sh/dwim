@@ -11,5 +11,8 @@ name = "dwim-desktop"
 path = "main.rs"
 
 [dependencies]
+# Without its command: the agent is what is needed of it.
+dwim = { path = "../..", default-features = false }
+libc = "0.2.189"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"

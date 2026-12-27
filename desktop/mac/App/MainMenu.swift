@@ -43,6 +43,8 @@ enum MainMenu {
         add(
             "View", to: menu,
             [
+                item("Reload", #selector(ProjectWindow.reload(_:)), "r"),
+                .separator(),
                 item("Show All", #selector(MapView.showAll(_:)), "0"),
                 item("Zoom In", #selector(MapView.zoomIn(_:)), "+"),
                 item("Zoom Out", #selector(MapView.zoomOut(_:)), "-"),
@@ -50,6 +52,15 @@ enum MainMenu {
                 item(
                     "Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f",
                     [.command, .control]),
+            ])
+        add(
+            "Work", to: menu,
+            [
+                item("Ask", #selector(ProjectWindow.write(_:)), "k"),
+                item("Stop", #selector(ProjectWindow.stopWork(_:)), "."),
+                .separator(),
+                item("Keep Changes", #selector(ProjectWindow.keepWork(_:)), "s"),
+                item("Discard Changes…", #selector(ProjectWindow.discardWork(_:)), "\u{8}"),
             ])
         NSApp.windowsMenu = add(
             "Window", to: menu,

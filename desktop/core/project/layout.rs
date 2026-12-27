@@ -11,29 +11,77 @@ const GAP: f64 = 44.0;
 /// How finely places for a part are tried.
 const STEP: f64 = 22.0;
 
-/// Places the `parts` and the files in them.
-pub fn lay_out(parts: &mut [Part], links: &[Link]) {
+/// Places the `parts` and the files in them. A part or a file that is in
+/// `last` stays where it was.
+pub fn lay_out(parts: &mut [Part], links: &[Link], last: &[Part]) {
     for part in parts.iter_mut() {
+        if let Some(was) = last.iter().find(|was| was.id == part.id) {
+            part.frame = was.frame;
+            stay(&mut part.files, &was.files);
+            continue;
+        }
         let width = (96.0 + 1.75 * (part.lines as f64).sqrt()).max(150.0);
         part.frame = [0.0, 0.0, width, width * 0.74];
         part.files.sort_by_key(|file| Reverse(file.lines));
         tile(&mut part.files, [0.0, 0.0, 1.0, 1.0]);
     }
-    place(parts, links);
+    let still = |part: &Part| last.iter().any(|was| was.id == part.id);
+    place(parts, links, still);
 }
 
-/// Gives each part a place, the largest first: of the places clear of the
+/// Leaves the `files` that are in `last` where they were. A new one gets a
+/// share of the file that has the most room, so that no other moves.
+fn stay(files: &mut [File], last: &[File]) {
+    let mut placed: Vec<usize> = Vec::new();
+    for (at, file) in files.iter_mut().enumerate() {
+        if let Some(was) = last.iter().find(|was| was.id == file.id) {
+            file.frame = was.frame;
+            placed.push(at);
+        }
+    }
+    if placed.is_empty() {
+        files.sort_by_key(|file| Reverse(file.lines));
+        tile(files, [0.0, 0.0, 1.0, 1.0]);
+        return;
+    }
+    for at in 0..files.len() {
+        if placed.contains(&at) {
+            continue;
+        }
+        let area = |at: usize| files[at].frame[2] * files[at].frame[3];
+        let Some(largest) = placed
+            .iter()
+            .copied()
+            .max_by(|a, b| area(*a).total_cmp(&area(*b)))
+        else {
+            return;
+        };
+        let [x, y, w, h] = files[largest].frame;
+        (files[largest].frame, files[at].frame) = if w * 1.35 > h {
+            let kept = w * 0.65;
+            ([x, y, kept, h], [x + kept, y, w - kept, h])
+        } else {
+            let kept = h * 0.65;
+            ([x, y, w, kept], [x, y + kept, w, h - kept])
+        };
+        placed.push(at);
+    }
+}
+
+/// Gives each part that does not stay `still` a place, the largest first: of the places clear of the
 /// parts before it, the one closest to the parts it is linked to and to
 /// the middle.
-fn place(parts: &mut [Part], links: &[Link]) {
-    let mut order: Vec<usize> = (0..parts.len()).collect();
+fn place(parts: &mut [Part], links: &[Link], still: impl Fn(&Part) -> bool) {
+    let (stay, mut order): (Vec<usize>, Vec<usize>) =
+        (0..parts.len()).partition(|&at| still(&parts[at]));
     order.sort_by_key(|&at| Reverse(parts[at].lines));
     let linked = |a: &str, b: &str| {
         links
             .iter()
             .any(|link| (link.from == a && link.to == b) || (link.from == b && link.to == a))
     };
-    let mut placed: Vec<(usize, [f64; 4])> = Vec::new();
+    let mut placed: Vec<(usize, [f64; 4])> =
+        stay.into_iter().map(|at| (at, parts[at].frame)).collect();
     for at in order {
         let [_, _, w, h] = parts[at].frame;
         let friends: Vec<(f64, f64)> = placed
@@ -153,7 +201,7 @@ mod tests {
             to: "p19".to_string(),
             new: false,
         }];
-        lay_out(&mut parts, &links);
+        lay_out(&mut parts, &links, &[]);
         for (i, a) in parts.iter().enumerate() {
             for b in &parts[..i] {
                 assert!(clear(&a.frame, &b.frame), "{} on {}", a.id, b.id);
@@ -162,9 +210,40 @@ mod tests {
     }
 
     #[test]
+    fn what_was_on_the_map_stays_in_its_place() {
+        let named = |id: &str, files: &[(&str, usize)]| {
+            let lines: Vec<usize> = files.iter().map(|(_, lines)| *lines).collect();
+            let mut part = part(id, &lines);
+            for (file, (name, _)) in part.files.iter_mut().zip(files) {
+                file.id = name.to_string();
+            }
+            part
+        };
+        let mut before = [
+            named("a", &[("x", 900), ("y", 300)]),
+            named("b", &[("z", 50)]),
+        ];
+        lay_out(&mut before, &[], &[]);
+        let mut after = [
+            named("a", &[("x", 20), ("new", 40), ("y", 5000)]),
+            named("b", &[("z", 50)]),
+            named("c", &[("w", 700)]),
+        ];
+        lay_out(&mut after, &[], &before);
+        assert_eq!(after[0].frame, before[0].frame);
+        assert_eq!(after[1].frame, before[1].frame);
+        assert!(clear(&after[2].frame, &after[0].frame) && clear(&after[2].frame, &after[1].frame));
+        let frame =
+            |part: &Part, id: &str| part.files.iter().find(|file| file.id == id).unwrap().frame;
+        assert_eq!(frame(&after[0], "y"), frame(&before[0], "y"));
+        let area: f64 = after[0].files.iter().map(|f| f.frame[2] * f.frame[3]).sum();
+        assert!((area - 1.0).abs() < 1e-9, "{area}");
+    }
+
+    #[test]
     fn files_fill_their_part_and_do_not_overlap() {
         let mut one = [part("a", &[900, 400, 80, 3, 0, 0, 12])];
-        lay_out(&mut one, &[]);
+        lay_out(&mut one, &[], &[]);
         let frames: Vec<[f64; 4]> = one[0].files.iter().map(|file| file.frame).collect();
         let area: f64 = frames.iter().map(|f| f[2] * f[3]).sum();
         assert!((area - 1.0).abs() < 1e-9, "{area}");

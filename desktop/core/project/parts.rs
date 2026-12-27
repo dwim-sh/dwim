@@ -37,6 +37,22 @@ pub fn folders(sizes: &BTreeMap<&str, usize>, manifests: &[String]) -> Vec<Strin
     folders.into_keys().collect()
 }
 
+/// The folders `had`, and the top folders of the files `sizes` has that are
+/// in none of those.
+pub fn more_folders(mut had: Vec<String>, sizes: &BTreeMap<&str, usize>) -> Vec<String> {
+    for path in sizes.keys() {
+        let top = path.split_once('/').map_or("", |(top, _)| top);
+        let known = had
+            .iter()
+            .any(|folder| !folder.is_empty() && path.starts_with(&format!("{folder}/")));
+        if !known && !had.iter().any(|folder| folder == top) {
+            had.push(top.to_string());
+        }
+    }
+    had.sort();
+    had
+}
+
 /// The part that the file at `path` is in: the closest folder around it.
 pub fn folder<'a>(path: &str, folders: &'a [String]) -> &'a str {
     folders

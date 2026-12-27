@@ -8,18 +8,37 @@ public struct Project: Decodable, Sendable {
     public let links: [Link]
     /// How many files git has that are gone from the disk.
     public let missing: Int
+    /// What changed in files that are not on the map.
+    public let elsewhere: [Elsewhere]
 
-    public init(name: String, parts: [Part], links: [Link], missing: Int = 0) {
+    public init(
+        name: String, parts: [Part], links: [Link], missing: Int = 0, elsewhere: [Elsewhere] = []
+    ) {
         self.name = name
         self.parts = parts
         self.links = links
         self.missing = missing
+        self.elsewhere = elsewhere
     }
 
     /// The lines added and removed in all of it, and in how many files.
     public var change: (files: Int, change: Change) {
-        let changes = parts.flatMap(\.files).compactMap(\.change)
+        let changes = parts.flatMap(\.files).compactMap(\.change) + elsewhere.map(\.change)
         return (changes.count, changes.reduce(Change(added: 0, removed: 0), +))
+    }
+}
+
+/// A change in a file that is not on the map: one that is gone, or that is
+/// not code.
+public struct Elsewhere: Decodable, Sendable {
+    public let id: String
+    public let change: Change
+    public let gone: Bool
+
+    public init(id: String, change: Change, gone: Bool) {
+        self.id = id
+        self.change = change
+        self.gone = gone
     }
 }
 

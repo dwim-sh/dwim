@@ -19,6 +19,10 @@ public final class MapView: NSView {
     private var pointed: Place?
     private var dragged = false
 
+    /// The room at the bottom that something else is over.
+    public var covered: CGFloat = 0 {
+        didSet { if covered != oldValue { needsLayout = true } }
+    }
     public private(set) var camera = Camera(center: .zero, scale: 1)
     public private(set) var selected: Place? {
         didSet { if selected != oldValue { onSelect?(selected) } }
@@ -54,16 +58,30 @@ public final class MapView: NSView {
     /// Shows `project`. The same project stays where it was looked at.
     public func show(_ project: Project) {
         let again = self.project?.name == project.name
+        let (wasPointed, wasSelected) = (id(of: pointed), id(of: selected))
         self.project = project
-        pointed = nil
+        // What was a place in the last map may be another in this one.
+        pointed = again ? wasPointed.flatMap(Geometry.places(project)) : nil
+        selected = again ? wasSelected.flatMap(Geometry.places(project)) : nil
         if !again { fitted = true }
-        selected = nil
         without { layers.forEach { $0.show(project) } }
         paint()
         attend()
         if fitted { camera = whole }
         describe()
         draw()
+    }
+
+    /// What the part or file at `place` is called in the project.
+    public func id(of place: Place?) -> String? {
+        guard let place, let project else { return nil }
+        let part = project.parts[place.part]
+        return place.file.map { part.files[$0].id } ?? part.id
+    }
+
+    /// Has the layers drawn again, after one was told of something new.
+    public func refresh() {
+        run()
     }
 
     public func use(_ theme: Theme) {
@@ -83,10 +101,10 @@ public final class MapView: NSView {
     /// leaves, no larger than `most`.
     public func camera(showing rect: CGRect, margin: CGFloat, most: CGFloat = 40) -> Camera {
         let top = safeAreaInsets.top
-        let size = CGSize(width: bounds.width, height: bounds.height - top)
+        let size = CGSize(width: bounds.width, height: bounds.height - top - covered)
         var camera = Camera(showing: rect, in: size, margin: margin)
         camera.scale = min(camera.scale, most)
-        camera.center.y -= top / 2 / camera.scale
+        camera.center.y -= (top - covered) / 2 / camera.scale
         return camera
     }
 

@@ -13,6 +13,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let arguments = CommandLine.arguments.dropFirst()
         if arguments.first == "--measure", let folder = arguments.dropFirst().first {
             Measure.run(in: open(URL(filePath: folder)), into: arguments.dropFirst(2).first)
+        } else if arguments.first == "--rehearse", let folder = arguments.dropFirst().first {
+            Rehearsal.run(in: open(URL(filePath: folder)), Array(arguments.dropFirst(2)))
         } else if let folder = arguments.first, !folder.hasPrefix("-") {
             open(URL(filePath: folder))
         } else if let last = NSDocumentController.shared.recentDocumentURLs.first {

@@ -478,6 +478,8 @@ dependencies = [
 name = "dwim-desktop"
 version = "0.1.0"
 dependencies = [
+ "dwim",
+ "libc",
  "serde",
  "serde_json",
 ]

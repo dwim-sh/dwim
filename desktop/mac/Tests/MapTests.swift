@@ -31,13 +31,17 @@ private let size = CGSize(width: 1000, height: 700)
 @Test func aProjectIsReadWithFieldsTheAppDoesNotKnow() throws {
     let message = """
         {"type":"map","name":"a","missing":0,"later":true,
+         "elsewhere":[{"id":"README.md","change":{"added":1,"removed":0},"gone":false}],
          "links":[{"from":"x","to":"y","new":true}],
          "parts":[{"id":"x","name":"x","lines":9,"frame":[0,0,200,100],"files":[
            {"id":"x/a.rs","name":"a.rs","lines":9,"change":{"added":2,"removed":1},
             "frame":[0,0,0.5,1]}]}]}
         """
-    let project = try Message.project(in: Data(message.utf8))
-    #expect(project.change.files == 1)
+    guard case .map(let project)? = Message(line: Data(message.utf8)) else {
+        Issue.record("not a map")
+        return
+    }
+    #expect(project.change.files == 2)
     #expect(project.parts[0].files[0].change == Change(added: 2, removed: 1))
 }
 
