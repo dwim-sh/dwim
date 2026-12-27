@@ -156,6 +156,7 @@ pub fn run(
         shell_mode: false,
         shell,
         worker,
+        mouse_released: false,
     };
     if first_run {
         app.welcome = Some(providers::welcome(|kind| app.model_at(kind)));
@@ -536,6 +537,18 @@ struct App {
     /// The program direct commands run through, as the model's do.
     shell: Option<PathBuf>,
     worker: Worker,
+    /// Whether the mouse has been handed back to the terminal, so that its
+    /// own menus and selections work after a right-click: the next event is
+    /// swallowed, so a menu's Escape does not interrupt a turn.
+    mouse_released: bool,
+}
+
+/// Whether an event arriving while the mouse has been handed back to the
+/// terminal is swallowed: anything but a paste is the terminal's answer
+/// to the hand-over — a menu closing, a click — so a menu's Escape does
+/// not interrupt a turn.
+fn handoff_swallows(input: &Key) -> bool {
+    !matches!(input, Key::Paste(_))
 }
 
 impl App {
@@ -559,6 +572,20 @@ impl App {
             self.screen.report(&self.report());
             if event::poll(TICK)? {
                 let input = event::read()?;
+                if self.mouse_released {
+                    // The event that closed the terminal's menu or pasted
+                    // back is the terminal's answer to handing the mouse
+                    // over: take the mouse back, and swallow the event but
+                    // for a paste, so a menu's Escape does not interrupt a
+                    // turn.
+                    let _ = self.screen.capture_mouse();
+                    self.mouse_released = false;
+                    self.unseen = None;
+                    if handoff_swallows(&input) {
+                        dirty = true;
+                        continue;
+                    }
+                }
                 // A key, a paste, or a click is the user back at the
                 // keyboard, who has seen how the last turn ended.
                 if match &input {
@@ -589,6 +616,21 @@ impl App {
                     Key::Mouse(mouse) => match mouse.kind {
                         MouseEventKind::ScrollUp => self.scroll(false, mouse.row as usize),
                         MouseEventKind::ScrollDown => self.scroll(true, mouse.row as usize),
+                        MouseEventKind::Down(MouseButton::Right) => {
+                            // The terminal's own right-click menu pastes,
+                            // and Shift-drag selects with the terminal's own
+                            // selection: hand the mouse back to the terminal
+                            // for a moment.
+                            let _ = self.screen.release_mouse_capture();
+                            self.mouse_released = true;
+                        }
+                        MouseEventKind::Down(MouseButton::Left)
+                            if mouse.modifiers.contains(KeyModifiers::SHIFT) =>
+                        {
+                            // Shift-drag uses the terminal's own selection.
+                            let _ = self.screen.release_mouse_capture();
+                            self.mouse_released = true;
+                        }
                         MouseEventKind::Down(MouseButton::Left) => {
                             self.screen.press(mouse.row as usize, mouse.column as usize);
                         }
@@ -2669,5 +2711,20 @@ mod tests {
         entry.paste(" vck_0123456789abcdef\n");
         assert_eq!(entry.key, "vck_0123456789abcdef");
         assert!(entry.refused.is_none());
+    }
+
+    #[test]
+    fn the_event_that_closes_a_menu_is_swallowed_but_a_paste_is_not() {
+        let escape = Key::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(handoff_swallows(&escape));
+        let click = Key::Mouse(crossterm::event::MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 1,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert!(handoff_swallows(&click));
+        let paste = Key::Paste("hello".to_string());
+        assert!(!handoff_swallows(&paste));
     }
 }

@@ -398,6 +398,19 @@ impl Screen {
         let _ = self.output.write_all(osc.as_bytes());
         let _ = sys::clipboard::copy(text);
     }
+
+    /// Hands the mouse back to the terminal for a moment, so that its own
+    /// menus and selections work: the terminal's right-click menu pastes,
+    /// and Shift-drag selects with the terminal's own selection.
+    pub fn release_mouse_capture(&mut self) -> io::Result<()> {
+        execute!(self.output, DisableMouseCapture)
+    }
+
+    /// Takes the mouse back, as the shell shows its own selection and
+    /// folding with it.
+    pub fn capture_mouse(&mut self) -> io::Result<()> {
+        execute!(self.output, EnableMouseCapture)
+    }
 }
 
 /// One logical row in a task. Keys are stable across folding and updates;
