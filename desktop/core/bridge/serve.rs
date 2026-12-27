@@ -1,6 +1,7 @@
 //! Answers an app's requests about one project, until it hangs up.
 
 use std::{
+    collections::BTreeMap,
     error::Error,
     io::{self, BufRead, Write},
     path::PathBuf,
@@ -12,7 +13,7 @@ use std::{
 use crate::{
     bridge::{Message, Request, maps::Maps},
     project::{self, Source},
-    work::{Event, Kept, Kind, Work},
+    work::{self, Event, Kept, Kind, Work},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -24,22 +25,31 @@ const LOOK: Duration = Duration::from_secs(2);
 /// What there is to act on.
 enum Input {
     Asked(Request),
-    /// What the agent of a work did, and which work's: one that is over
-    /// may still have something to say.
-    Did(usize, Event),
-    /// A copy is ready for a work, or could not be made: for the work with
-    /// this number.
-    Ready(usize, std::result::Result<Work, String>),
+    /// What the agent of the work with this id did: one that is over may
+    /// still have something to say.
+    Did(String, Event),
+    /// The copy for the work with this id is ready, or could not be made.
+    Ready(String, std::result::Result<Work, String>),
     HungUp,
 }
 
-/// What a work that is to come is at.
-enum Next {
-    None,
+/// A work, and what is known of it while it is open.
+struct Job {
+    state: State,
+    /// What the agent is doing.
+    doing: Option<Kind>,
+    /// When what changed was last looked at while a command ran.
+    looked: Instant,
+    /// What the agent says, since the last step it took.
+    said: String,
+    /// Whether what it did last was to say something.
+    saying: bool,
+}
+
+enum State {
     /// Its copy is being made, and what to ask once it is, if that has been
     /// said.
     Making(Option<String>),
-    /// Its copy is ready, and nothing was asked yet.
     Made(Work),
 }
 
@@ -55,6 +65,7 @@ pub fn serve(works: PathBuf) -> Result<()> {
                     Ok(request) => drop(inputs.send(Input::Asked(request))),
                     Err(e) => send(&Message::Failed {
                         to: "request",
+                        work: None,
                         reason: e.to_string(),
                     }),
                 }
@@ -67,44 +78,38 @@ pub fn serve(works: PathBuf) -> Result<()> {
         inputs,
         maps: Maps::new(send),
         source: None,
-        work: None,
-        next: Next::None,
-        count: 0,
-        doing: None,
-        looked: Instant::now(),
+        jobs: BTreeMap::new(),
+        spare: None,
+        shown: None,
     };
     for input in input {
         match input {
             Input::Asked(request) => {
-                let to = request.name();
+                let (to, work) = request.name();
                 if let Err(e) = bridge.answer(request) {
                     send(&Message::Failed {
                         to,
+                        work: work.as_deref(),
                         reason: e.to_string(),
                     });
                 }
             }
-            Input::Did(work, event) if work == bridge.count && bridge.work.is_some() => {
-                bridge.follow(&event);
-            }
-            Input::Did(..) => {}
-            Input::Ready(work, made) if work == bridge.count => {
-                if let Err(e) = bridge.ready(made) {
+            Input::Did(id, event) => bridge.follow(&id, &event),
+            Input::Ready(id, made) => {
+                if let Err(e) = bridge.ready(&id, made) {
+                    bridge.jobs.remove(&id);
                     send(&Message::Failed {
-                        to: "ask",
+                        to: "copy",
+                        work: Some(&id),
                         reason: e.to_string(),
                     });
+                    bridge.leave(&id);
                 }
             }
-            Input::Ready(_, Ok(work)) => work.remove()?,
-            Input::Ready(..) => {}
-            // The agent ends as the work is dropped, which stays on disk.
             Input::HungUp => break,
         }
     }
-    if let Next::Made(work) = bridge.next {
-        work.remove()?;
-    }
+    bridge.forget();
     Ok(())
 }
 
@@ -114,201 +119,317 @@ struct Bridge {
     maps: Maps,
     /// The project, once one is open.
     source: Option<Source>,
-    work: Option<Work>,
-    next: Next,
-    /// How many works there have been, which tells one from the next.
-    count: usize,
-    /// What the agent is doing.
-    doing: Option<Kind>,
-    /// When the map was last asked for while a command ran.
-    looked: Instant,
+    /// The works in it, by their ids, which sort by their age.
+    jobs: BTreeMap<String, Job>,
+    /// The work whose copy is ready, or soon is, for what is asked next.
+    spare: Option<String>,
+    /// The work that is shown, or none for the project itself.
+    shown: Option<String>,
 }
 
 impl Bridge {
     fn answer(&mut self, request: Request) -> Result<()> {
         match request {
-            Request::Open { dir, since } => {
-                let mut source = Source {
-                    dir: dir.into(),
-                    since: since.unwrap_or_else(|| "HEAD".to_string()),
-                    ledger: None,
-                };
-                source.dir = source.root()?;
-                self.forget();
-                self.work = Work::unfinished(&source.dir, &self.works);
-                self.source = Some(source);
-                if let Some(work) = &self.work {
-                    send(&Message::Work {
-                        asked: work.asked().last().map_or("", String::as_str),
-                    });
-                }
-                self.look(true);
+            Request::Open { dir, since } => self.open(dir, since)?,
+            Request::Show { work } => {
+                self.shown = work.filter(|id| self.jobs.contains_key(id));
+                self.look(false);
             }
             Request::Reload => self.look(true),
             Request::Code { path } => {
-                let source = self.shown().ok_or("no project is open")?;
+                let source = self.source_of(self.shown.as_deref());
+                let source = source.ok_or("no project is open")?;
                 send(&Message::Code(&project::code(&source, &path)?));
             }
-            Request::Prepare => self.prepare()?,
-            Request::Ask { text, about } => self.ask(match about {
-                Some(about) => format!("About `{about}`: {text}"),
-                None => text,
-            })?,
-            Request::Stop => match &mut self.next {
-                // Nothing was done yet.
-                Next::Making(asked @ Some(_)) => {
-                    *asked = None;
-                    send(&Message::Closed { kept: None });
+            Request::Prepare => {
+                if self.spare.is_none() {
+                    self.spare = Some(self.make()?);
                 }
-                _ => self.at_work()?.stop()?,
+            }
+            Request::Ask { work, text, about } => {
+                let text = about.map_or(text.clone(), |place| work::about(&place, &text));
+                match work {
+                    Some(id) => self.say(&id, &text)?,
+                    None => self.begin(text)?,
+                }
+            }
+            Request::Rename { work, name } => self.work(&work)?.rename(&name)?,
+            Request::Stop { work } => {
+                if let Some(State::Making(_)) = self.jobs.get(&work).map(|job| &job.state) {
+                    // Nothing was done yet. Its copy is deleted once made.
+                    self.jobs.remove(&work);
+                    send(&Message::Closed {
+                        work: &work,
+                        kept: None,
+                    });
+                    self.leave(&work);
+                } else {
+                    self.work(&work)?.stop()?;
+                }
+            }
+            Request::Keep { work } => match self.work(&work)?.keep()? {
+                Kept::Files(files) => self.close(&work, Some(files))?,
+                Kept::Refused(files) => send(&Message::Refused {
+                    work: &work,
+                    files: &files,
+                }),
             },
-            Request::Keep => match self.at_work()?.keep()? {
-                Kept::Files(files) => self.close(Some(files))?,
-                Kept::Refused(files) => send(&Message::Refused { files: &files }),
-            },
-            Request::Discard => self.close(None)?,
+            Request::Discard { work } => self.close(&work, None)?,
         }
         Ok(())
     }
 
-    fn ask(&mut self, text: String) -> Result<()> {
-        send(&Message::Work { asked: &text });
-        if self.work.is_some() {
-            return self.say(&text);
+    fn open(&mut self, dir: String, since: Option<String>) -> Result<()> {
+        let mut source = Source {
+            dir: dir.into(),
+            since: since.unwrap_or_else(|| "HEAD".to_string()),
+            ledger: None,
+        };
+        source.dir = source.root()?;
+        self.forget();
+        let left = Work::unfinished(&source.dir, &self.works);
+        self.source = Some(source);
+        self.look(true);
+        for work in left {
+            let id = work.id();
+            self.jobs.insert(id.clone(), Job::new(State::Made(work)));
+            self.tell(&id, false);
+            self.count(&id);
         }
-        match std::mem::replace(&mut self.next, Next::None) {
-            Next::Made(work) if work.is_current() => {
-                self.work = Some(work);
-                self.say(&text)
-            }
+        Ok(())
+    }
+
+    /// Asks for something new, in a copy of the project as it is now.
+    fn begin(&mut self, text: String) -> Result<()> {
+        let mut id = self.spare.take();
+        if let Some(spare) = &id
+            && let Some(State::Made(work)) = self.jobs.get(spare).map(|job| &job.state)
+            && !work.is_current()
+        {
             // The project was changed while the user wrote.
-            Next::Made(work) => {
-                work.remove()?;
-                self.make(Some(text))
-            }
-            Next::Making(_) => {
-                self.next = Next::Making(Some(text));
-                Ok(())
-            }
-            Next::None => self.make(Some(text)),
+            self.drop_job(spare.clone())?;
+            id = None;
         }
-    }
-
-    fn say(&mut self, text: &str) -> Result<()> {
-        let (inputs, count) = (self.inputs.clone(), self.count);
-        self.at_work()?.say(text, move |event| {
-            let _ = inputs.send(Input::Did(count, event));
-        })
-    }
-
-    /// Makes a copy ready, unless there is one.
-    fn prepare(&mut self) -> Result<()> {
-        if self.work.is_some() || !matches!(self.next, Next::None) {
-            return Ok(());
-        }
-        self.make(None)
-    }
-
-    /// Starts making a copy, on another thread, for a work that is `asked`
-    /// for already or soon will be.
-    fn make(&mut self, asked: Option<String>) -> Result<()> {
-        let source = self.source.as_ref().ok_or("no project is open")?;
-        self.count += 1;
-        self.next = Next::Making(asked);
-        let (project, works) = (source.dir.clone(), self.works.clone());
-        let (inputs, count) = (self.inputs.clone(), self.count);
-        thread::spawn(move || {
-            let made = Work::new(&project, &works).map_err(|e| e.to_string());
-            let _ = inputs.send(Input::Ready(count, made));
+        let id = match id {
+            Some(id) => id,
+            None => self.make()?,
+        };
+        self.shown = Some(id.clone());
+        send(&Message::Work {
+            work: &id,
+            name: work::without_place(&text),
+            asked: work::without_place(&text),
+            said: "",
+            working: true,
         });
+        match self.jobs.get_mut(&id).map(|job| &mut job.state) {
+            Some(State::Making(asked)) => *asked = Some(text),
+            _ => {
+                if let Err(e) = self.say(&id, &text) {
+                    send(&Message::Failed {
+                        to: "ask",
+                        work: Some(&id),
+                        reason: e.to_string(),
+                    });
+                }
+                self.look(false);
+            }
+        }
         Ok(())
+    }
+
+    fn say(&mut self, id: &str, text: &str) -> Result<()> {
+        let (inputs, to) = (self.inputs.clone(), id.to_string());
+        self.work(id)?.say(text, move |event| {
+            let _ = inputs.send(Input::Did(to.clone(), event));
+        })?;
+        self.tell(id, true);
+        Ok(())
+    }
+
+    /// Starts making a copy, on another thread, for a new work, and returns
+    /// the work's id.
+    fn make(&mut self) -> Result<String> {
+        let source = self.source.as_ref().ok_or("no project is open")?;
+        let id = Work::next_id();
+        let (project, works) = (source.dir.clone(), self.works.clone());
+        let (inputs, to) = (self.inputs.clone(), id.clone());
+        thread::spawn(move || {
+            let made = Work::new(&project, &works, &to).map_err(|e| e.to_string());
+            if let Err(mpsc::SendError(Input::Ready(_, Ok(work)))) =
+                inputs.send(Input::Ready(to, made))
+            {
+                let _ = work.remove();
+            }
+        });
+        self.jobs.insert(id.clone(), Job::new(State::Making(None)));
+        Ok(id)
     }
 
     /// Goes on with the work whose copy was `made`.
-    fn ready(&mut self, made: std::result::Result<Work, String>) -> Result<()> {
-        let Next::Making(asked) = std::mem::replace(&mut self.next, Next::None) else {
-            return Ok(());
+    fn ready(&mut self, id: &str, made: std::result::Result<Work, String>) -> Result<()> {
+        let Some(job) = self.jobs.get_mut(id) else {
+            // It was stopped, or another project was opened.
+            return made.map_or(Ok(()), Work::remove);
+        };
+        let asked = match &mut job.state {
+            State::Making(asked) => asked.take(),
+            State::Made(_) => None,
         };
         match (made, asked) {
-            (Ok(work), Some(text)) => {
-                self.work = Some(work);
-                self.say(&text)
-            }
-            (Ok(work), None) => {
-                self.next = Next::Made(work);
+            (Ok(work), asked) => {
+                job.state = State::Made(work);
+                if let Some(text) = asked {
+                    self.say(id, &text)?;
+                    self.look_at(id);
+                }
                 Ok(())
             }
             (Err(e), Some(_)) => Err(e.into()),
             // It is tried again, and then told, once something is asked.
-            (Err(_), None) => Ok(()),
+            (Err(_), None) => {
+                self.jobs.remove(id);
+                self.spare = None;
+                Ok(())
+            }
         }
     }
 
-    /// Lets go of what was under way for the project that was open.
+    /// Lets go of the project that was open. Its works stay on disk, their
+    /// agents end.
     fn forget(&mut self) {
-        self.count += 1;
-        self.work = None;
-        self.doing = None;
-        if let Next::Made(work) = std::mem::replace(&mut self.next, Next::None) {
-            let _ = work.remove();
+        if let Some(spare) = self.spare.take() {
+            let _ = self.drop_job(spare);
         }
+        self.jobs.clear();
+        self.shown = None;
     }
 
-    /// Passes on what the agent did, and has the map read again if that may
-    /// have changed a file.
-    fn follow(&mut self, event: &Event) {
-        send(&Message::Agent { event });
-        let changes = matches!(self.doing, Some(Kind::Run | Kind::Write | Kind::Other));
+    /// Passes on what the agent of a work did, and has what changed read
+    /// again if that may have changed a file.
+    fn follow(&mut self, id: &str, event: &Event) {
+        let Some(job) = self.jobs.get_mut(id) else {
+            return;
+        };
+        send(&Message::Agent { work: id, event });
+        let changes = matches!(job.doing, Some(Kind::Run | Kind::Write | Kind::Other));
+        let mut look = false;
         match event {
+            Event::Said { text } => {
+                if !job.saying {
+                    job.said.clear();
+                }
+                job.said.push_str(text);
+            }
             Event::Doing { kind, .. } => {
                 // The step before it is done.
-                if changes {
-                    self.look(false);
-                }
-                self.doing = Some(*kind);
-                self.looked = Instant::now();
+                look = changes;
+                job.doing = Some(*kind);
+                job.looked = Instant::now();
             }
-            Event::Printing { .. } if changes && self.looked.elapsed() > LOOK => {
-                self.looked = Instant::now();
-                self.look(false);
+            Event::Printing { .. } if changes && job.looked.elapsed() > LOOK => {
+                job.looked = Instant::now();
+                look = true;
             }
             Event::Did if changes => {
-                self.doing = None;
-                self.look(false);
+                job.doing = None;
+                look = true;
             }
             Event::Over { .. } | Event::Failed { .. } => {
-                self.doing = None;
-                self.look(false);
+                job.doing = None;
+                look = true;
+                if let State::Made(work) = &mut job.state {
+                    let _ = work.heard(&job.said);
+                }
+                job.said.clear();
             }
             _ => {}
         }
+        job.saying = matches!(event, Event::Said { .. });
+        if look {
+            self.look_at(id);
+        }
     }
 
-    /// Does away with the work, and shows the project again.
-    fn close(&mut self, kept: Option<usize>) -> Result<()> {
-        let work = self.work.take().ok_or("nothing is under way")?;
-        self.doing = None;
-        send(&Message::Closed { kept });
-        self.look(false);
-        work.remove()
+    /// Does away with a work that is over.
+    fn close(&mut self, id: &str, kept: Option<usize>) -> Result<()> {
+        self.work(id)?;
+        send(&Message::Closed { work: id, kept });
+        let gone = self.drop_job(id.to_string());
+        self.leave(id);
+        // The project itself has changed.
+        if kept.is_some() && self.shown.is_none() {
+            self.look(false);
+        }
+        gone
     }
 
-    fn at_work(&mut self) -> Result<&mut Work> {
-        self.work
-            .as_mut()
-            .ok_or_else(|| "nothing is under way".into())
+    fn drop_job(&mut self, id: String) -> Result<()> {
+        match self.jobs.remove(&id).map(|job| job.state) {
+            Some(State::Made(work)) => work.remove(),
+            _ => Ok(()),
+        }
+    }
+
+    /// Shows the project again if the work that is gone was shown.
+    fn leave(&mut self, id: &str) {
+        if self.shown.as_deref() == Some(id) {
+            self.shown = None;
+            self.look(false);
+        }
+    }
+
+    fn work(&mut self, id: &str) -> Result<&mut Work> {
+        match self.jobs.get_mut(id).map(|job| &mut job.state) {
+            Some(State::Made(work)) => Ok(work),
+            Some(State::Making(_)) => Err("its copy of the project is not ready yet".into()),
+            None => Err("this work is not there any more".into()),
+        }
+    }
+
+    /// Says what is known of a work.
+    fn tell(&self, id: &str, working: bool) {
+        if let Some(State::Made(work)) = self.jobs.get(id).map(|job| &job.state) {
+            send(&Message::Work {
+                work: id,
+                name: work.name(),
+                asked: work
+                    .asked()
+                    .last()
+                    .map_or("", |text| work::without_place(text)),
+                said: work.said(),
+                working,
+            });
+        }
     }
 
     /// Asks for the map of what is shown.
     fn look(&self, afresh: bool) {
-        if let Some(source) = self.shown() {
-            self.maps.ask(source, afresh);
+        if let Some(source) = self.source_of(self.shown.as_deref()) {
+            self.maps.ask(self.shown.clone(), source, afresh);
         }
     }
 
-    /// The project, or its copy if there is work.
-    fn shown(&self) -> Option<Source> {
-        let Some(work) = &self.work else {
+    /// Asks for the map of a work if it is shown, and else only for what
+    /// changed in it.
+    fn look_at(&self, id: &str) {
+        if self.shown.as_deref() == Some(id) {
+            self.look(false);
+        } else {
+            self.count(id);
+        }
+    }
+
+    fn count(&self, id: &str) {
+        if let Some(source) = self.source_of(Some(id)) {
+            self.maps.count(id.to_string(), source);
+        }
+    }
+
+    /// Where the project is, or the copy of a work that has one.
+    fn source_of(&self, work: Option<&str>) -> Option<Source> {
+        let job = work.and_then(|id| self.jobs.get(id));
+        let Some(State::Made(work)) = job.map(|job| &job.state) else {
             return self.source.clone();
         };
         let (ledger, since) = work.before();
@@ -320,18 +441,33 @@ impl Bridge {
     }
 }
 
+impl Job {
+    fn new(state: State) -> Self {
+        Self {
+            state,
+            doing: None,
+            looked: Instant::now(),
+            said: String::new(),
+            saying: false,
+        }
+    }
+}
+
 impl Request {
-    /// What the request is called in the messages.
-    fn name(&self) -> &'static str {
+    /// What the request is called in the messages, and the work it is
+    /// about.
+    fn name(&self) -> (&'static str, Option<String>) {
         match self {
-            Request::Open { .. } => "open",
-            Request::Reload => "reload",
-            Request::Code { .. } => "code",
-            Request::Prepare => "prepare",
-            Request::Ask { .. } => "ask",
-            Request::Stop => "stop",
-            Request::Keep => "keep",
-            Request::Discard => "discard",
+            Request::Open { .. } => ("open", None),
+            Request::Show { work } => ("show", work.clone()),
+            Request::Reload => ("reload", None),
+            Request::Code { .. } => ("code", None),
+            Request::Prepare => ("prepare", None),
+            Request::Ask { work, .. } => ("ask", work.clone()),
+            Request::Rename { work, .. } => ("rename", Some(work.clone())),
+            Request::Stop { work } => ("stop", Some(work.clone())),
+            Request::Keep { work } => ("keep", Some(work.clone())),
+            Request::Discard { work } => ("discard", Some(work.clone())),
         }
     }
 }

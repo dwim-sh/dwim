@@ -26,18 +26,11 @@ public final class AgentLayer: MapLayer {
         screen.addSublayer(marker)
     }
 
-    /// Has the agent at `path` in the project, or, with none, somewhere
-    /// that is not on the map.
-    public func go(to path: String?) {
-        if let now, now != path, !before.contains(now) { before.append(now) }
-        now = path
-        find()
-    }
-
-    /// Forgets where the agent was.
-    public func clear() {
-        now = nil
-        before = []
+    /// Has the agent at the path `now` in the project, or, with none,
+    /// somewhere that is not on the map, after it was at those `before`.
+    public func put(_ now: String?, before: [String]) {
+        self.now = now
+        self.before = before
         find()
     }
 

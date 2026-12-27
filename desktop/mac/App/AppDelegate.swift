@@ -14,13 +14,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if arguments.first == "--measure", let folder = arguments.dropFirst().first {
             Measure.run(in: open(URL(filePath: folder)), into: arguments.dropFirst(2).first)
         } else if arguments.first == "--rehearse", let folder = arguments.dropFirst().first {
-            Rehearsal.run(in: open(URL(filePath: folder)), Array(arguments.dropFirst(2)))
-        } else if let folder = arguments.first, !folder.hasPrefix("-") {
-            open(URL(filePath: folder))
-        } else if let last = NSDocumentController.shared.recentDocumentURLs.first {
-            open(last)
+            // Several folders have a colon between them; it is done in the last.
+            let windows = folder.split(separator: ":").map { open(URL(filePath: String($0))) }
+            Rehearsal.run(in: windows[windows.count - 1], Array(arguments.dropFirst(2)))
         } else {
-            open(nil)
+            Projects.remembers = true
+            let named = arguments.first.flatMap { $0.hasPrefix("-") ? nil : URL(filePath: $0) }
+            let last = NSDocumentController.shared.recentDocumentURLs.prefix(1)
+            let before = Projects.open.filter { FileManager.default.fileExists(atPath: $0.path) }
+            let folders = (before.isEmpty && named == nil ? Array(last) : before) + [named]
+            folders.compactMap { $0 }.forEach { open($0) }
+            if windows.isEmpty { open(nil) }
         }
         NSApp.activate()
     }
@@ -49,12 +53,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// one.
     @discardableResult
     private func open(_ folder: URL?) -> ProjectWindow {
-        windows.removeAll { !$0.isOpen }
+        if let folder, let window = windows.first(where: { $0.has(folder) }) {
+            window.show()
+            return window
+        }
         let window =
             windows.first { $0.folder == nil }
             ?? ProjectWindow(core: core, appearance: appearance)
         if !windows.contains(where: { $0 === window }) { windows.append(window) }
+        window.onClose = { [weak self, weak window] in
+            self?.windows.removeAll { $0 === window }
+            self?.remember()
+        }
         window.show(folder)
+        remember()
         return window
+    }
+
+    private func remember() {
+        if Projects.remembers { Projects.open = windows.compactMap(\.folder) }
     }
 }

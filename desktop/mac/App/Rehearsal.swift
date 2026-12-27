@@ -2,7 +2,7 @@ import AppKit
 import Client
 
 /// `Dwim --rehearse FOLDER TEXT PICTURES [keep]` asks the agent for `TEXT`
-/// as a user would, leaves a picture of the window every second in the
+/// as a user would, for several things at once if ` || ` is between them, leaves a picture of the window every second in the
 /// folder for them, or none if that is `-`, keeps the changes or discards
 /// them, and quits. Pictures take more time than all the rest.
 @MainActor
@@ -22,10 +22,13 @@ final class Rehearsal {
                 window, into: arguments[1] == "-" ? nil : URL(filePath: arguments[1]),
                 keep: arguments.dropFirst(2).first == "keep")
             running = rehearsal
-            window.work.draft = arguments[0]
-            window.work.prepare()
-            rehearsal.look()
-            window.work.ask()
+            for text in arguments[0].components(separatedBy: " || ") {
+                window.works.new()
+                window.works.shown.draft = text
+                window.works.prepare()
+                rehearsal.look()
+                window.works.ask()
+            }
             Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
                 MainActor.assumeIsolated { rehearsal.step() }
             }
@@ -40,7 +43,8 @@ final class Rehearsal {
 
     private func step() {
         look()
-        switch window.work.phase {
+        guard !window.works.isWorking else { return }
+        switch window.works.shown.phase {
         case .working: break
         // Looks into what changed most first.
         case .waiting where looked < 4:
@@ -48,7 +52,13 @@ final class Rehearsal {
             if looked == 1 { enter() }
         case .waiting where !closing:
             closing = true
-            if keep { window.work.keep() } else { window.work.discard() }
+            if keep { window.works.keep() } else { window.works.discard(window.works.shown) }
+        // It is being kept.
+        case .waiting where window.works.shown.problem == nil: break
+        case .none where !window.works.all.isEmpty:
+            (looked, closing) = (0, false)
+            window.map.showAll(nil)
+            window.works.show(window.works.all[0])
         case .waiting, .none:
             NSApp.terminate(nil)
         }
@@ -62,21 +72,48 @@ final class Rehearsal {
 
     private func look() {
         if let pictures {
-            Picture.take(of: window.map, to: pictures.appending(path: "\(100 + count).png"))
+            Picture.take(of: window.map, with: window.list.flatMap(Picture.table), to: pictures.appending(path: "\(100 + count).png"))
         }
         count += 1
-        print(count, window.work.phase, window.work.now, window.work.problem ?? "")
+        for work in window.works.all {
+            print(count, work.phase, work.now, work.changed.files, work.problem ?? "")
+        }
     }
 }
 
 /// A picture of the window a view is in.
 @MainActor
 enum Picture {
-    static func take(of view: NSView, to file: URL) {
+    /// The table in `view`, which is what of a list can be drawn.
+    static func table(in view: NSView) -> NSView? {
+        view as? NSTableView ?? view.subviews.lazy.compactMap(table).first
+    }
+
+    /// The glass that a sidebar is on comes out white, so it is drawn again
+    /// from `side` alone.
+    static func take(of view: NSView, with side: NSView? = nil, to file: URL) {
         guard let frame = view.window?.contentView?.superview,
             let bitmap = frame.bitmapImageRepForCachingDisplay(in: frame.bounds)
         else { return }
         frame.cacheDisplay(in: frame.bounds, to: bitmap)
+        if let side, side.window != nil,
+            let list = side.bitmapImageRepForCachingDisplay(in: side.bounds)
+        {
+            side.effectiveAppearance.performAsCurrentDrawingAppearance {
+                side.cacheDisplay(in: side.bounds, to: list)
+            }
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+            var place = side.convert(side.bounds, to: frame)
+            if frame.isFlipped { place.origin.y = frame.bounds.height - place.maxY }
+            side.effectiveAppearance.performAsCurrentDrawingAppearance {
+                NSColor.windowBackgroundColor.setFill()
+                place.fill()
+            }
+            list.draw(in: place, from: .zero, operation: .sourceOver, fraction: 1,
+                respectFlipped: false, hints: nil)
+            NSGraphicsContext.restoreGraphicsState()
+        }
         try? bitmap.representation(using: .png, properties: [:])?.write(to: file)
     }
 }

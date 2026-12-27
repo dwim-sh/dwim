@@ -36,7 +36,7 @@ private let size = CGSize(width: 1000, height: 700)
            {"id":"x/a.rs","name":"a.rs","lines":9,"change":{"added":2,"removed":1},"gone":false,
             "frame":[0,0,0.5,1]}]}]}
         """
-    guard case .map(let project)? = Message(line: Data(message.utf8)) else {
+    guard case .map(let project, nil)? = Message(line: Data(message.utf8)) else {
         Issue.record("not a map")
         return
     }

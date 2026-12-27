@@ -15,7 +15,7 @@ public final class MapView: NSView {
     private var journey: (from: Camera, to: Camera, start: CFTimeInterval, length: CFTimeInterval)?
     /// Whether the map still shows all of the project, and goes on doing so
     /// when the window changes size.
-    private var fitted = true
+    public private(set) var fitted = true
     private var pointed: Place?
     private var dragged = false
 

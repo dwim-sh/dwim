@@ -28,6 +28,7 @@ enum MainMenu {
         add(
             "File", to: menu,
             [
+                item("New", #selector(ProjectWindow.newWork(_:)), "n"),
                 item("Open…", #selector(AppDelegate.openProject(_:)), "o", target: delegate),
                 .separator(),
                 item("Close", #selector(NSWindow.performClose(_:)), "w"),
@@ -43,6 +44,10 @@ enum MainMenu {
         add(
             "View", to: menu,
             [
+                item(
+                    "Show or Hide Sidebar",
+                    #selector(NSSplitViewController.toggleSidebar(_:)), "s",
+                    [.command, .control]),
                 item("Reload", #selector(ProjectWindow.reload(_:)), "r"),
                 .separator(),
                 item("Show All", #selector(MapView.showAll(_:)), "0"),
@@ -60,6 +65,13 @@ enum MainMenu {
             "Work", to: menu,
             [
                 item("Ask", #selector(ProjectWindow.write(_:)), "k"),
+                item(
+                    "Next", #selector(ProjectWindow.nextWork(_:)), "\u{F701}",
+                    [.command, .option]),
+                item(
+                    "Previous", #selector(ProjectWindow.previousWork(_:)), "\u{F700}",
+                    [.command, .option]),
+                .separator(),
                 item("Stop", #selector(ProjectWindow.stopWork(_:)), "."),
                 .separator(),
                 item("Keep Changes", #selector(ProjectWindow.keepWork(_:)), "s"),

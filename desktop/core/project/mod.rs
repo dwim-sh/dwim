@@ -108,6 +108,11 @@ pub struct Link {
     pub new: bool,
 }
 
+/// What changed in the project at `source`, by the paths of its files.
+pub fn changes(source: &Source) -> Result<BTreeMap<String, Change>> {
+    source.git()?.changes(&source.since, &BTreeMap::new())
+}
+
 /// The map of the project at `source` as its files are now. What was on
 /// the map `last` stays in its place.
 pub fn map(source: &Source, last: Option<&Map>) -> Result<Map> {

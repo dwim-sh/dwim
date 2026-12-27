@@ -41,7 +41,7 @@ fn a_change_reaches_the_project_only_once_kept() {
     assert!(!place.project().join("made.txt").exists());
     assert!(!outside.exists(), "the agent wrote outside its copy");
 
-    core.send(json!({"type": "keep"}));
+    core.send(json!({"type": "keep", "work": map["work"]}));
     assert_eq!(core.until("closed")["kept"], 1);
     let made = fs::read_to_string(place.project().join("made.txt"));
     assert_eq!(made.unwrap(), "made\n");
@@ -61,7 +61,8 @@ fn work_is_there_after_the_app_was_quit_and_gone_once_discarded() {
     core.until("map");
     core.send(json!({"type": "ask", "text": "Make the file."}));
     while core.until_event(&["doing"])["kind"] != "run" {}
-    core.send(json!({"type": "stop"}));
+    let work = core.work.clone();
+    core.send(json!({"type": "stop", "work": work}));
     let since = Instant::now();
     assert_eq!(core.until_event(&["over"])["stopped"], true);
     assert!(since.elapsed() < Duration::from_secs(10));
@@ -69,12 +70,78 @@ fn work_is_there_after_the_app_was_quit_and_gone_once_discarded() {
 
     let mut core = Core::start(&place, calls());
     core.send(json!({"type": "open", "dir": place.project()}));
-    assert_eq!(core.until("work")["asked"], "Make the file.");
+    let work = core.until("work");
+    assert_eq!(work["asked"], "Make the file.");
+    assert_eq!(work["working"], false);
+    let files = core.until("changed")["files"].take();
+    assert_eq!(files["made.txt"]["added"], 1, "{files}");
+    core.send(json!({"type": "show", "work": work["work"]}));
     assert_eq!(changed(&core.until("map")), ["made.txt"]);
-    core.send(json!({"type": "discard"}));
+    core.send(json!({"type": "discard", "work": work["work"]}));
     assert_eq!(core.until("closed")["kept"], Value::Null);
     assert_eq!(changed(&core.until("map")), [""; 0]);
     assert!(!place.project().join("made.txt").exists());
+}
+
+#[test]
+fn two_works_go_on_at_once_and_each_is_kept_on_its_own() {
+    let place = Place::new("two");
+    let mut core = Core::start(
+        &place,
+        vec![code(
+            "import os, time\n\
+             write('made-' + str(os.getpid()) + '.txt', 'made\\n')\n\
+             time.sleep(3)",
+        )],
+    );
+    core.send(json!({"type": "open", "dir": place.project()}));
+    core.until("map");
+    core.send(json!({"type": "ask", "text": "Make the file."}));
+    let first = core.until("work")["work"].take();
+    core.send(json!({"type": "ask", "text": "Make the file. Again."}));
+    let mut second = first.clone();
+    let (mut under_way, mut most, mut over) = (vec![], 0, 0);
+    while over < 2 {
+        let message = core.next();
+        assert!(message["type"] != "failed", "{message}");
+        if message["type"] == "work" && message["work"] != first {
+            second = message["work"].clone();
+        }
+        match message["event"]["type"].as_str() {
+            Some("doing") if !under_way.contains(&message["work"]) => {
+                under_way.push(message["work"].clone());
+            }
+            Some("over") => {
+                under_way.retain(|work| *work != message["work"]);
+                over += 1;
+            }
+            Some("failed") => panic!("{message}"),
+            _ => {}
+        }
+        most = most.max(under_way.len());
+    }
+    assert_ne!(first, second);
+    assert_eq!(most, 2, "one waited for the other");
+
+    core.send(json!({"type": "show", "work": first}));
+    let map = loop {
+        let map = core.until("map");
+        if map["work"] == first {
+            break map;
+        }
+    };
+    assert_eq!(changed(&map).len(), 1, "{map}");
+    for work in [&second, &first] {
+        core.send(json!({"type": "keep", "work": work}));
+        let closed = core.until("closed");
+        assert_eq!((&closed["work"], &closed["kept"]), (work, &json!(1)));
+    }
+    let made = fs::read_dir(place.project()).unwrap();
+    let made = made.filter(|file| {
+        let name = file.as_ref().unwrap().file_name();
+        name.to_string_lossy().starts_with("made-")
+    });
+    assert_eq!(made.count(), 2);
 }
 
 /// A home directory, and a project in it.
@@ -123,6 +190,8 @@ struct Core {
     child: Child,
     input: Option<ChildStdin>,
     output: BufReader<ChildStdout>,
+    /// The last work that something was said of.
+    work: Value,
 }
 
 impl Core {
@@ -147,6 +216,7 @@ impl Core {
             input: child.stdin.take(),
             output: BufReader::new(child.stdout.take().unwrap()),
             child,
+            work: Value::Null,
         }
     }
 
@@ -154,13 +224,21 @@ impl Core {
         writeln!(self.input.as_mut().unwrap(), "{request}").unwrap();
     }
 
+    fn next(&mut self) -> Value {
+        let mut line = String::new();
+        let read = self.output.read_line(&mut line).unwrap();
+        assert_ne!(read, 0, "the core ended");
+        let message: Value = serde_json::from_str(&line).unwrap();
+        if message["work"].is_string() {
+            self.work = message["work"].clone();
+        }
+        message
+    }
+
     /// The next message of the type `kind`.
     fn until(&mut self, kind: &str) -> Value {
         loop {
-            let mut line = String::new();
-            let read = self.output.read_line(&mut line).unwrap();
-            assert_ne!(read, 0, "the core ended before it said {kind}");
-            let message: Value = serde_json::from_str(&line).unwrap();
+            let message = self.next();
             assert!(message["type"] != "failed", "{message}");
             if message["type"] == kind {
                 return message;

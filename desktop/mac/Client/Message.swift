@@ -9,39 +9,62 @@ public struct Request: Encodable, Sendable {
     var since: String?
     var text: String?
     var about: String?
+    /// The work it is about, by the name the core gave it.
+    var work: String?
+    var name: String?
 
     /// Show the project in `folder`, with what changed since a commit.
     public static func open(_ folder: URL, since: String) -> Request {
         Request(type: "open", dir: folder.path(percentEncoded: false), since: since)
     }
-    /// Ask the agent for something, about a part or file if one is given.
-    public static func ask(_ text: String, about: String?) -> Request {
-        Request(type: "ask", text: text, about: about)
+    /// Show what a work made of the project, or the project itself.
+    public static func show(_ work: String?) -> Request { Request(type: "show", work: work) }
+    /// Ask the agent of a work for more, or for something new, about a part
+    /// or file if one is given.
+    public static func ask(_ text: String, about: String?, of work: String?) -> Request {
+        Request(type: "ask", text: text, about: about, work: work)
     }
+    public static func rename(_ work: String, _ name: String) -> Request {
+        Request(type: "rename", work: work, name: name)
+    }
+    public static func stop(_ work: String) -> Request { Request(type: "stop", work: work) }
+    public static func keep(_ work: String) -> Request { Request(type: "keep", work: work) }
+    public static func discard(_ work: String) -> Request { Request(type: "discard", work: work) }
     /// Show what is in the file at `path`.
     public static func code(_ path: String) -> Request { Request(type: "code", path: path) }
     /// Read the project's files again.
     public static let reload = Request(type: "reload")
     /// Get ready for something to be asked.
     public static let prepare = Request(type: "prepare")
-    public static let stop = Request(type: "stop")
-    public static let keep = Request(type: "keep")
-    public static let discard = Request(type: "discard")
 }
 
 /// What the core says.
 public enum Message: Sendable {
-    case map(Project)
+    /// The project, or what a work made of it.
+    case map(Project, work: String?)
+    /// What a work that is not shown has changed, by the paths of files.
+    case changed(work: String, files: [String: Change])
     case code(Code)
     case themes([Theme])
-    /// There is work that is neither kept nor discarded, and what was asked.
-    case work(asked: String)
-    case agent(AgentEvent)
+    /// There is a work that is neither kept nor discarded.
+    case work(WorkNote)
+    case agent(work: String, AgentEvent)
     /// The work is over: in how many files, if it was kept.
-    case closed(kept: Int?)
+    case closed(work: String, kept: Int?)
     /// The work was not kept: these files changed in the project as well.
-    case refused([String])
-    case failed(to: String, reason: String)
+    case refused(work: String, [String])
+    case failed(to: String, work: String?, reason: String)
+}
+
+/// What the core knows of a work.
+public struct WorkNote: Sendable {
+    public let id: String
+    public let name: String
+    /// What was asked last, and what the agent said to it.
+    public let asked: String
+    public let said: String
+    /// Whether the agent is at it.
+    public let working: Bool
 }
 
 /// What the agent does, as it happens.
@@ -79,36 +102,57 @@ extension Message {
     /// not know, which a newer core may send.
     public init?(line: Data) {
         let decoder = JSONDecoder()
+        guard let kind = try? decoder.decode(Kind.self, from: line) else { return nil }
+        if kind.type == "changed" {
+            guard let changes = try? decoder.decode(Changes.self, from: line) else { return nil }
+            self = .changed(work: changes.work, files: changes.files)
+            return
+        }
         guard let fields = try? decoder.decode(Fields.self, from: line) else { return nil }
         switch fields.type {
         case "map":
             guard let project = try? decoder.decode(Project.self, from: line) else { return nil }
-            self = .map(project)
+            self = .map(project, work: fields.work)
         case "code":
             guard let code = try? decoder.decode(Code.self, from: line) else { return nil }
             self = .code(code)
         case "themes":
             self = .themes((fields.themes ?? []).map(\.theme))
         case "work":
-            self = .work(asked: fields.asked ?? "")
+            self = .work(
+                WorkNote(
+                    id: fields.work ?? "", name: fields.name ?? "", asked: fields.asked ?? "",
+                    said: fields.said ?? "", working: fields.working ?? false))
         case "agent":
             guard let event = fields.event?.event else { return nil }
-            self = .agent(event)
+            self = .agent(work: fields.work ?? "", event)
         case "closed":
-            self = .closed(kept: fields.kept)
+            self = .closed(work: fields.work ?? "", kept: fields.kept)
         case "refused":
-            self = .refused(fields.files ?? [])
+            self = .refused(work: fields.work ?? "", fields.files ?? [])
         case "failed":
-            self = .failed(to: fields.to ?? "", reason: fields.reason ?? "")
+            self = .failed(to: fields.to ?? "", work: fields.work, reason: fields.reason ?? "")
         default:
             return nil
         }
     }
 
+    private struct Kind: Decodable { let type: String }
+
+    /// Its files are not the list that others have.
+    private struct Changes: Decodable {
+        let work: String
+        let files: [String: Change]
+    }
+
     /// The fields of every message but a map's.
     private struct Fields: Decodable {
         let type: String
+        let work: String?
+        let name: String?
         let asked: String?
+        let said: String?
+        let working: Bool?
         let event: Event?
         let kept: Int?
         let files: [String]?

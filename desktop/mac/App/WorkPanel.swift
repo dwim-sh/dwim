@@ -4,17 +4,21 @@ import SwiftUI
 /// Where the user says what they want, at the bottom of the map, and over
 /// that what the agent does and what came of it.
 struct WorkPanel: View {
-    @Bindable var work: Work
+    let works: Works
     let discard: () -> Void
     /// Gives the keyboard back to the map.
     let leave: () -> Void
     @FocusState private var writing: Bool
-    /// Whether all of the reply is shown though a file is being read.
+    /// Whether all of the reply is shown, over the map.
     @State private var unfolded = false
+
+    private var work: Work { works.shown }
 
     static let width: CGFloat = 700
     /// The room it takes when there is nothing to tell.
     static let height: CGFloat = 76
+    /// The room it takes at most, unless all of an answer is unfolded.
+    static let told: CGFloat = 236
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -22,7 +26,7 @@ struct WorkPanel: View {
                 VStack(alignment: .leading, spacing: 10) {
                     if work.phase != .none { request }
                     if !work.said.isEmpty {
-                        if work.reading, work.phase == .waiting, !unfolded { folded } else { reply }
+                        if work.phase == .waiting, !unfolded { folded } else { reply }
                     }
                     if let problem = work.problem {
                         Label(problem, systemImage: "exclamationmark.triangle")
@@ -31,7 +35,10 @@ struct WorkPanel: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     if work.phase == .working { progress }
-                    if work.phase == .waiting { outcome }
+                    if work.phase == .waiting {
+                        if !works.shared.isEmpty { shared }
+                        outcome
+                    }
                 }
                 .padding(EdgeInsets(top: 14, leading: 16, bottom: 12, trailing: 12))
                 Divider()
@@ -43,8 +50,9 @@ struct WorkPanel: View {
         .shadow(color: .black.opacity(0.16), radius: 14, y: 5)
         .frame(maxWidth: Self.width)
         .padding(EdgeInsets(top: 0, leading: 16, bottom: 16, trailing: 16))
-        .onChange(of: work.calls) { writing = true }
-        .onChange(of: work.reading) { unfolded = false }
+        .onChange(of: works.calls) { writing = true }
+        .onChange(of: works.reading) { unfolded = false }
+        .onChange(of: ObjectIdentifier(work)) { unfolded = false }
     }
 
     private var shape: some InsettableShape {
@@ -63,23 +71,33 @@ struct WorkPanel: View {
         ScrollView {
             Prose(text: work.said)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.trailing, 8)
+                .padding(.trailing, 22)
         }
         .defaultScrollAnchor(work.phase == .working ? .bottom : .top)
         .scrollBounceBehavior(.basedOnSize)
-        .frame(maxHeight: work.phase == .working ? 60 : 220)
+        .frame(maxHeight: work.phase == .working ? 60 : 320)
         .fixedSize(horizontal: false, vertical: true)
+        .overlay(alignment: .topTrailing) {
+            if work.phase == .waiting {
+                Button("Show Less", systemImage: "chevron.down") { unfolded = false }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .help("Show less of the answer")
+            }
+        }
     }
 
-    /// The start of the reply, which leaves the room to the file.
+    /// The start of the reply, which leaves the room to the map or the file.
     private var folded: some View {
         Button {
             unfolded = true
         } label: {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(Prose.read(work.said.split(whereSeparator: \.isNewline).joined(separator: " ")))
-                    .lineLimit(1)
-                    .foregroundStyle(.secondary)
+                Text(Prose.read(work.said.split(whereSeparator: \.isNewline).joined(separator: works.reading ? " " : "\n")))
+                    .lineLimit(works.reading ? 1 : 3)
+                    .lineSpacing(2)
+                    .multilineTextAlignment(.leading)
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.up").foregroundStyle(.secondary)
             }
@@ -110,10 +128,28 @@ struct WorkPanel: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            Button("Stop", action: work.stop)
+            Button("Stop", action: works.stop)
                 .help("Stop. What is done so far stays (⌘.)")
         }
         .accessibilityElement(children: .contain)
+    }
+
+    /// Which files another work has changed too.
+    private var shared: some View {
+        let files = works.shared.keys.sorted()
+        let others = Set(works.shared.values.joined()).sorted().map {
+            $0.count > 40 ? $0.prefix(39) + "…" : $0
+        }
+        let what = files.count == 1 ? files[0] : "\(files.count) files"
+        return Label(
+            "\(what) also changed in “\(others.formatted(.list(type: .and)))”",
+            systemImage: "square.dashed"
+        )
+        .font(.callout)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .truncationMode(.tail)
+        .help(files.joined(separator: "\n"))
     }
 
     private var outcome: some View {
@@ -121,11 +157,11 @@ struct WorkPanel: View {
             summary
             Spacer(minLength: 12)
             if work.changed.files == 0 {
-                Button("Done", action: work.discard)
+                Button("Done") { works.discard(work) }
             } else {
                 Button("Discard", action: discard)
                     .help("Leave your project as it is")
-                Button("Keep", action: work.keep)
+                Button("Keep", action: works.keep)
                     .buttonStyle(.borderedProminent)
                     .help("Put the changes in your project (⌘S)")
             }
@@ -143,19 +179,19 @@ struct WorkPanel: View {
     private var ask: some View {
         HStack(alignment: .bottom, spacing: 10) {
             VStack(alignment: .leading, spacing: 6) {
-                if let about = work.about {
+                if let about = works.about {
                     Label(about, systemImage: "scope")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.head)
                 }
-                TextField(prompt, text: $work.draft, axis: .vertical)
+                TextField(prompt, text: Bindable(work).draft, axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(.system(size: 15))
                     .lineLimit(1...12)
                     .focused($writing)
-                    .onSubmit(work.ask)
+                    .onSubmit(works.ask)
                     .onKeyPress(keys: [.return], phases: .down) { key in
                         guard key.modifiers.contains(.shift) else { return .ignored }
                         NSApp.sendAction(
@@ -164,10 +200,10 @@ struct WorkPanel: View {
                         return .handled
                     }
                     .onExitCommand(perform: leave)
-                    .onChange(of: work.draft) { work.prepare() }
+                    .onChange(of: work.draft) { works.prepare() }
             }
             .frame(minHeight: 28)
-            Button(action: work.ask) {
+            Button(action: works.ask) {
                 Image(systemName: "arrow.up.circle.fill")
                     .resizable()
                     .frame(width: 26, height: 26)

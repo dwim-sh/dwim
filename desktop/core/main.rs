@@ -50,7 +50,10 @@ fn map(dir: &str, since: &str) -> Result<(), Box<dyn Error>> {
         since: since.to_string(),
         ledger: None,
     };
-    print(&Message::Map(&project::map(&source, None)?))
+    print(&Message::Map {
+        work: None,
+        map: &project::map(&source, None)?,
+    })
 }
 
 fn themes() -> Result<(), Box<dyn Error>> {

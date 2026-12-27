@@ -9,63 +9,97 @@
 mod maps;
 mod serve;
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 pub use crate::bridge::serve::serve;
 use crate::{
-    project::{Code, Map},
+    project::{Change, Code, Map},
     themes::Theme,
     work::Event,
 };
 
-/// What an app asks of the core.
+/// What an app asks of the core. There can be several works in a project
+/// at once, each called by the name the core gave it.
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
     /// Show the project in `dir`, with what changed since `since`.
     Open { dir: String, since: Option<String> },
+    /// Show what `work` made of the project, or the project itself.
+    Show { work: Option<String> },
     /// Read the project's files again.
     Reload,
-    /// Show what is in the file at `path`.
+    /// Show what is in the file at `path`, in what is shown.
     Code { path: String },
-    /// The user is about to ask for something: a copy of the project is
+    /// The user is about to ask for something new: a copy of the project is
     /// made ready, which can take some seconds.
     Prepare,
-    /// Ask the agent for something, or for more. It is about the part or
-    /// file `about`, if that is given.
-    Ask { text: String, about: Option<String> },
+    /// Ask the agent of `work` for more, or for something new, which is
+    /// shown from then on. It is about the part or file `about`, if that is
+    /// given.
+    Ask {
+        work: Option<String>,
+        text: String,
+        about: Option<String>,
+    },
+    /// Call the work something else.
+    Rename { work: String, name: String },
     /// Stop what the agent is doing.
-    Stop,
+    Stop { work: String },
     /// Take what the agent did to the project.
-    Keep,
+    Keep { work: String },
     /// Do away with what the agent did.
-    Discard,
+    Discard { work: String },
 }
 
 /// What the core tells an app.
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Message<'a> {
-    /// What a project is made of: the project itself or, while there is
-    /// work in it, the copy that is done in, with what the agent changed.
-    Map(&'a Map),
+    /// What a project is made of: the project itself or, for a `work`, the
+    /// copy that is done in, with what the agent changed.
+    Map {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        work: Option<&'a str>,
+        #[serde(flatten)]
+        map: &'a Map,
+    },
+    /// What a work that is not shown has changed, by the paths of files.
+    Changed {
+        work: &'a str,
+        files: &'a BTreeMap<String, Change>,
+    },
     /// What is in a file, with what changed in it.
     Code(&'a Code),
     /// The colour themes to choose from.
     Themes { themes: &'a [Theme] },
-    /// There is work in the project, neither kept nor discarded, and what
-    /// was asked last. The agent is not at it until something says so.
-    Work { asked: &'a str },
-    /// What the agent does.
-    Agent { event: &'a Event },
+    /// There is a work in the project, neither kept nor discarded: what it
+    /// is called, what was asked last and what the agent said to it, and
+    /// whether the agent is at it.
+    Work {
+        work: &'a str,
+        name: &'a str,
+        asked: &'a str,
+        said: &'a str,
+        working: bool,
+    },
+    /// What the agent of a work does.
+    Agent { work: &'a str, event: &'a Event },
     /// The work is over: how many files of the project it changed, if it
     /// was kept.
-    Closed { kept: Option<usize> },
+    Closed { work: &'a str, kept: Option<usize> },
     /// The work was not kept, and is still there: these files changed in
     /// the project too.
-    Refused { files: &'a [String] },
+    Refused { work: &'a str, files: &'a [String] },
     /// What was asked could not be done.
-    Failed { to: &'static str, reason: String },
+    Failed {
+        to: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        work: Option<&'a str>,
+        reason: String,
+    },
 }
 
 impl Message<'_> {

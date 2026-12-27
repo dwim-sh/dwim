@@ -83,8 +83,14 @@ pub enum Order {
 struct Notes {
     project: PathBuf,
     base: String,
+    /// What the user calls the work, if they gave it a name.
+    #[serde(default)]
+    name: Option<String>,
     /// What the user asked, in order.
     asked: Vec<String>,
+    /// What the agent said last.
+    #[serde(default)]
+    said: String,
     /// The process that has the work open.
     owner: u32,
 }
@@ -92,7 +98,9 @@ struct Notes {
 /// Something asked of the agent, and its copy of the project.
 pub struct Work {
     copy: Copy,
+    name: Option<String>,
     asked: Vec<String>,
+    said: String,
     agent: Option<Running>,
 }
 
@@ -106,19 +114,27 @@ struct Running {
 const ENDING: Duration = Duration::from_secs(2);
 
 impl Work {
-    /// Copies `project`, the top of a git project, for a work in it.
-    /// Works are kept in `works`.
-    pub fn new(project: &Path, works: &Path) -> Result<Self> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis();
-        let home = works.join(format!("{now:x}"));
+    /// What to call the next work: not the same twice, and a later one
+    /// comes after an earlier one.
+    pub fn next_id() -> String {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        format!("{:x}", now.unwrap_or_default().as_micros())
+    }
+
+    /// Copies `project`, the top of a git project, for a work in it, called
+    /// `id`. Works are kept in `works`.
+    pub fn new(project: &Path, works: &Path, id: &str) -> Result<Self> {
+        let home = works.join(id);
         // Noted first, so that what is left of it is found if this process
         // ends before the copy is made.
         fs::create_dir_all(&home)?;
-        note(&home, project, "", &[])?;
+        note(&home, &Notes::new(project, ""))?;
         let made = Copy::make(project, &home).and_then(|copy| {
             let work = Self {
                 copy,
+                name: None,
                 asked: Vec::new(),
+                said: String::new(),
                 agent: None,
             };
             work.note()?;
@@ -130,18 +146,17 @@ impl Work {
         made
     }
 
-    /// The work in `project` that was neither kept nor discarded, if there
-    /// is one in `works` that no other process has open. What was left in
-    /// `works` by a process that ended too soon is deleted.
-    pub fn unfinished(project: &Path, works: &Path) -> Option<Self> {
-        let project = project.canonicalize().ok()?;
-        let mut homes: Vec<PathBuf> = fs::read_dir(works)
-            .ok()?
-            .filter_map(|entry| Some(entry.ok()?.path()))
-            .collect();
+    /// The works in `project` that were neither kept nor discarded, those of
+    /// `works` that no other process has open, the oldest first. What was
+    /// left in `works` by a process that ended too soon is deleted.
+    pub fn unfinished(project: &Path, works: &Path) -> Vec<Self> {
+        let (Ok(project), Ok(homes)) = (project.canonicalize(), fs::read_dir(works)) else {
+            return Vec::new();
+        };
+        let mut homes: Vec<PathBuf> = homes.filter_map(|entry| Some(entry.ok()?.path())).collect();
         homes.sort();
-        let mut found = None;
-        for home in homes.into_iter().rev() {
+        let mut found = Vec::new();
+        for home in homes {
             let name = home.file_name().unwrap_or_default().to_string_lossy();
             if name.starts_with(GONE) {
                 let _ = copy::delete(&home);
@@ -158,17 +173,51 @@ impl Work {
                 continue;
             } else if notes.asked.is_empty() {
                 let _ = copy.remove();
-            } else if found.is_none() && notes.project == project && copy.dir().is_dir() {
-                found = Some(Self {
+            } else if notes.project == project && copy.dir().is_dir() {
+                let work = Self {
                     copy,
+                    name: notes.name,
                     asked: notes.asked,
+                    said: notes.said,
                     agent: None,
-                });
+                };
+                if work.note().is_ok() {
+                    found.push(work);
+                }
             }
         }
-        let work = found?;
-        work.note().ok()?;
-        Some(work)
+        found
+    }
+
+    /// What the work is called among all there are.
+    pub fn id(&self) -> String {
+        let name = self.copy.home().file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
+    }
+
+    /// What the work is called on screen: what the user calls it, or what
+    /// was asked first.
+    pub fn name(&self) -> &str {
+        let first = self.asked.first().map_or("", |text| without_place(text));
+        self.name.as_deref().unwrap_or(first)
+    }
+
+    /// Calls the work `name`, or by what was asked if that is empty.
+    pub fn rename(&mut self, name: &str) -> Result<()> {
+        let name = name.trim();
+        self.name = (!name.is_empty()).then(|| name.to_string());
+        self.note()
+    }
+
+    /// What the agent said last.
+    pub fn said(&self) -> &str {
+        &self.said
+    }
+
+    /// Keeps what the agent `said`, to be read again another day.
+    pub fn heard(&mut self, said: &str) -> Result<()> {
+        self.said = said.to_string();
+        self.note()
     }
 
     /// Whether the project still is as it was when it was copied.
@@ -221,6 +270,7 @@ impl Work {
         }
         self.order(&Order::Say { text: message })?;
         self.asked.push(text.to_string());
+        self.said.clear();
         self.note()
     }
 
@@ -314,22 +364,49 @@ impl Work {
 
     /// Keeps what is known of the work.
     fn note(&self) -> Result<()> {
-        let copy = &self.copy;
-        note(copy.home(), copy.project(), copy.base(), &self.asked)
+        let notes = Notes {
+            name: self.name.clone(),
+            asked: self.asked.clone(),
+            said: self.said.clone(),
+            ..Notes::new(self.copy.project(), self.copy.base())
+        };
+        note(self.copy.home(), &notes)
     }
 }
 
+impl Notes {
+    /// Of a work of this process in which nothing was asked yet.
+    fn new(project: &Path, base: &str) -> Self {
+        Self {
+            project: project.to_path_buf(),
+            base: base.to_string(),
+            name: None,
+            asked: Vec::new(),
+            said: String::new(),
+            owner: std::process::id(),
+        }
+    }
+}
+
+/// What is asked of the agent when the user asks for `text` about `place`,
+/// a part, a file or lines of one.
+pub fn about(place: &str, text: &str) -> String {
+    format!("About `{place}`: {text}")
+}
+
+/// What the user wrote of `asked`, without the place that [`about`] added.
+pub fn without_place(asked: &str) -> &str {
+    asked
+        .strip_prefix("About `")
+        .and_then(|rest| rest.split_once("`: "))
+        .map_or(asked, |(_, text)| text)
+}
+
 /// Keeps what is known of the work in `home`.
-fn note(home: &Path, project: &Path, base: &str, asked: &[String]) -> Result<()> {
-    let notes = Notes {
-        project: project.to_path_buf(),
-        base: base.to_string(),
-        asked: asked.to_vec(),
-        owner: std::process::id(),
-    };
+fn note(home: &Path, notes: &Notes) -> Result<()> {
     let path = home.join("work.json");
     let partial = path.with_extension("partial");
-    fs::write(&partial, serde_json::to_string(&notes)?)?;
+    fs::write(&partial, serde_json::to_string(notes)?)?;
     Ok(fs::rename(partial, path)?)
 }
 
