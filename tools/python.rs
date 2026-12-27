@@ -11,6 +11,7 @@
 use std::{
     env,
     io::{BufRead, BufReader, Read, Write},
+    ops::ControlFlow,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
@@ -18,14 +19,18 @@ use std::{
         mpsc::{self, Receiver, RecvTimeoutError},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
 
 use crate::{
     sys::{self, process::Held},
-    tools::{Parameter, Signature, Tool, Tools, bash, optional_number, required},
+    tools::{
+        OnRunning, Parameter, Running, Signature, Tool, Tools,
+        bash::{self, Progress},
+        optional_number, required,
+    },
 };
 
 pub const NAME: &str = "python";
@@ -46,6 +51,13 @@ pub const TRACEBACK: &str = "Traceback, in your code:";
 /// taken to be stuck and is started again.
 const GRACE: u64 = 15;
 
+/// How often what the code does is told while it runs, which is how soon it
+/// is stopped when the answer is to stop it.
+const PROGRESS: Duration = Duration::from_millis(100);
+
+/// What the model is told of code that was stopped.
+const INTERRUPTED: &str = "the turn was interrupted, so the Python process was stopped; the next call starts a new one, without what earlier calls defined";
+
 /// The helpers, run as the process's program.
 const KERNEL: &str = include_str!("python/kernel.py");
 
@@ -58,14 +70,22 @@ pub const TOOL: Tool = Tool {
     signature,
     changes: true,
     describe,
-    run: |tools, arguments| {
-        let code = required(arguments, NAME, "code")?;
-        let timeout = optional_number(arguments, "timeout", "a number of seconds")?
-            .unwrap_or(TIMEOUT)
-            .clamp(1, LONGEST);
-        tools.python_run(code, timeout)
-    },
+    run: |tools, arguments| run_with(tools, arguments, &mut |_| ControlFlow::Continue(())),
 };
+
+/// Runs a call, telling `on_running` which helpers its code uses and what
+/// their commands print, and ending the process when `on_running` breaks.
+pub fn run_with(
+    tools: &mut Tools,
+    arguments: &Value,
+    on_running: OnRunning,
+) -> Result<String, String> {
+    let code = required(arguments, NAME, "code")?;
+    let timeout = optional_number(arguments, "timeout", "a number of seconds")?
+        .unwrap_or(TIMEOUT)
+        .clamp(1, LONGEST);
+    tools.python_run_with(code, timeout, on_running)
+}
 
 fn signature() -> Signature {
     Signature {
@@ -174,13 +194,16 @@ impl Python {
 
     /// Runs `code` for at most `timeout` seconds of its own, the time the
     /// tools it asks for take not counted, and says what the model should
-    /// see of it. `tool` runs a tool the code asks for. An error means the
-    /// process is gone, and the caller starts a new one.
+    /// see of it. `tool` runs a tool the code asks for, and `on_running` is
+    /// told what the code does. An error means the process is gone, or is
+    /// to go, and the caller starts a new one: so it does when `on_running`
+    /// breaks.
     pub fn run(
         &mut self,
         code: &str,
         timeout: u64,
-        mut tool: impl FnMut(&str, &Value) -> Result<String, String>,
+        on_running: OnRunning,
+        mut tool: impl FnMut(&str, &Value, OnRunning) -> Result<String, String>,
     ) -> Result<String, String> {
         let shape = shape(code);
         let earlier: Vec<usize> = self
@@ -196,12 +219,18 @@ impl Python {
         writeln!(self.input, "{request}")
             .and_then(|()| self.input.flush())
             .map_err(|error| format!("the Python process stopped: {error}"))?;
+        let idle = Progress::default();
+        let longest = Duration::from_secs(timeout + GRACE);
+        let mut since = Instant::now();
         let reply = loop {
-            let line = match self
-                .replies
-                .recv_timeout(Duration::from_secs(timeout + GRACE))
-            {
+            let line = match self.replies.recv_timeout(PROGRESS) {
                 Ok(line) => line,
+                Err(RecvTimeoutError::Timeout) if since.elapsed() < longest => {
+                    if on_running(Running::Printed(&idle)).is_break() {
+                        return Err(INTERRUPTED.to_string());
+                    }
+                    continue;
+                }
                 Err(RecvTimeoutError::Timeout) => {
                     return Err(format!(
                         "the code was still running {GRACE} s after its timeout of {timeout} s, so the Python process was stopped; the next call starts a new one, without what earlier calls defined"
@@ -217,10 +246,30 @@ impl Python {
             let message: Value = serde_json::from_str(&line).map_err(|error| {
                 format!("the Python process answered with something unreadable: {error}")
             })?;
-            let Some(name) = message["call"].as_str() else {
+            let arguments = &message["arguments"];
+            let asked = message["call"].as_str();
+            if let Some(name) = asked.or(message["note"].as_str())
+                && on_running(Running::Step { name, arguments }).is_break()
+            {
+                return Err(INTERRUPTED.to_string());
+            }
+            if message["note"].is_string() {
+                continue;
+            }
+            let Some(name) = asked else {
                 break message;
             };
-            let answer = match tool(name, &message["arguments"]) {
+            let mut stopped = false;
+            let answer = tool(name, arguments, &mut |running| {
+                let flow = on_running(running);
+                stopped |= flow.is_break();
+                flow
+            });
+            if stopped {
+                return Err(INTERRUPTED.to_string());
+            }
+            since = Instant::now();
+            let answer = match answer {
                 Ok(text) => json!({ "ok": true, "text": text }),
                 Err(error) => json!({ "ok": false, "text": error }),
             };
@@ -277,13 +326,18 @@ impl Drop for Python {
 impl Tools {
     /// Runs `code` in the session's Python process, starting it if there
     /// is none, or again if the last call ended it.
-    fn python_run(&mut self, code: &str, timeout: u64) -> Result<String, String> {
+    fn python_run_with(
+        &mut self,
+        code: &str,
+        timeout: u64,
+        on_running: OnRunning,
+    ) -> Result<String, String> {
         let mut python = match self.python.take() {
             Some(python) => python,
             None => Python::start(&self.dir)?,
         };
-        let result = python.run(code, timeout, |name, arguments| {
-            self.for_python(name, arguments)
+        let result = python.run(code, timeout, on_running, |name, arguments, on_running| {
+            self.for_python(name, arguments, on_running)
         });
         if result.is_ok() {
             self.python = Some(python);
@@ -366,6 +420,52 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    impl Tools {
+        fn python_run(&mut self, code: &str, timeout: u64) -> Result<String, String> {
+            self.python_run_with(code, timeout, &mut |_| ControlFlow::Continue(()))
+        }
+    }
+
+    #[test]
+    fn tells_the_helpers_code_uses_as_it_uses_them() {
+        let Some((dir, mut tools)) = workspace("told") else {
+            return;
+        };
+        fs::write(dir.join("f.py"), "x = 1\n").unwrap();
+        let mut steps = Vec::new();
+        let code = "read('f.py')\nedit('f.py', 'x = 1', 'x = 2')\nsh('true')";
+        tools
+            .python_run_with(code, 30, &mut |running| {
+                if let Running::Step { name, arguments } = running {
+                    let path = arguments["path"].as_str().unwrap_or_default();
+                    steps.push((name.to_string(), path.ends_with("/f.py")));
+                }
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        let expected = [("read", true), ("edit", true), ("bash", false)];
+        assert_eq!(
+            steps,
+            expected.map(|(name, there)| (name.to_string(), there))
+        );
+    }
+
+    #[test]
+    fn code_is_stopped_when_told_to_and_so_is_its_command() {
+        let Some(mut tools) = python() else { return };
+        for code in ["import time\ntime.sleep(30)", "sh('sleep 30')"] {
+            let since = Instant::now();
+            let stopped = tools.python_run_with(code, 60, &mut |running| match running {
+                Running::Printed(_) => ControlFlow::Break(()),
+                Running::Step { .. } => ControlFlow::Continue(()),
+            });
+            assert_eq!(stopped, Err(INTERRUPTED.to_string()));
+            assert!(since.elapsed() < Duration::from_secs(10));
+        }
+        let after = tools.python_run("1 + 1", 30).unwrap();
+        assert!(after.starts_with("2\n"), "{after}");
+    }
 
     fn python() -> Option<Tools> {
         let found = Command::new(interpreter())

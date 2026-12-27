@@ -228,7 +228,7 @@ impl Conversation {
                 let buffer = self.folded("Plan", false, false);
                 append(&buffer, &text);
             }
-            Event::Token | Event::Progress(_) | Event::Plan(_) => {}
+            Event::Token | Event::Step { .. } | Event::Progress(_) | Event::Plan(_) => {}
         }
     }
 

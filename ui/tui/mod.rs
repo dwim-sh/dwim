@@ -1987,6 +1987,8 @@ impl App {
                 self.sync_work();
             }
             Event::Progress(progress) => self.work.progress(&progress),
+            // The code that uses them is shown.
+            Event::Step { .. } => {}
             Event::Output(output) => {
                 if !self.work.active() {
                     self.finish();

@@ -61,7 +61,7 @@ use crate::{
         steering::Feature,
     },
     model::{Chunk, Effort, Model, Session, Turn},
-    tools::{Custom, ToolCall, Tools, Toolset, bash, plan::Plan, python, read},
+    tools::{Custom, Running, ToolCall, Tools, Toolset, bash, plan::Plan, python, read},
 };
 
 pub use crate::harness::{steering::Steering, transcript::Transcript};
@@ -563,6 +563,14 @@ pub enum Event {
     /// and the arguments the model gave it, a JSON object, for a program
     /// that shows the calls of its own tools its own way.
     Call {
+        name: String,
+        detail: String,
+        arguments: Value,
+    },
+    /// The code of a `python` call uses a helper: the tool that does what
+    /// the helper does, how that reads on screen, and what it is given.
+    /// Breaking on it stops the code.
+    Step {
         name: String,
         detail: String,
         arguments: Value,
@@ -1320,8 +1328,20 @@ impl<S: Session> Harness<S> {
                             let mut stopped = false;
                             let output = self.tools.run_with(
                                 &call,
-                                Some(&mut |progress| {
-                                    let flow = on_event(Event::Progress(progress.clone()));
+                                Some(&mut |running| {
+                                    let flow = on_event(match running {
+                                        Running::Printed(progress) => {
+                                            Event::Progress(progress.clone())
+                                        }
+                                        Running::Step { name, arguments } => Event::Step {
+                                            name: name.to_string(),
+                                            detail: crate::tools::describe(&ToolCall {
+                                                name: name.to_string(),
+                                                arguments: arguments.clone(),
+                                            }),
+                                            arguments: arguments.clone(),
+                                        },
+                                    });
                                     stopped |= flow.is_break();
                                     flow
                                 }),
@@ -1823,7 +1843,9 @@ mod tests {
                 let name = match event {
                     Event::Thought(_) => "thought",
                     Event::Text(_) => "text",
-                    Event::Token | Event::Progress(_) => return ControlFlow::Continue(()),
+                    Event::Token | Event::Step { .. } | Event::Progress(_) => {
+                        return ControlFlow::Continue(());
+                    }
                     Event::Call { .. } => "call",
                     Event::Output(_) => "output",
                     Event::Cut => "cut",
@@ -1872,7 +1894,9 @@ mod tests {
                     Event::Text(_) => "text",
                     Event::Call { .. } => "call",
                     Event::Output(_) => "output",
-                    Event::Token | Event::Progress(_) => return ControlFlow::Continue(()),
+                    Event::Token | Event::Step { .. } | Event::Progress(_) => {
+                        return ControlFlow::Continue(());
+                    }
                     _ => "other",
                 };
                 events.push(name);

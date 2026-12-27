@@ -37,6 +37,11 @@ def _tool(name, arguments):
     return answer["ok"], answer["text"]
 
 
+def _note(name, path, **more):
+    CHANNEL.write(json.dumps({"note": name, "arguments": {"path": os.path.abspath(path), **more}}) + "\n")
+    CHANNEL.flush()
+
+
 def sh(command, timeout=None):
     ok, text = _tool("bash", {"command": command, "timeout": timeout or TIMEOUT, "workdir": os.getcwd()})
     code = re.search(r"\[exit code (-?\d+)\]\s*$", text) if ok else None
@@ -58,6 +63,7 @@ def job(id, wait=None, stop=False):
 
 
 def read(path, start=1, end=None):
+    _note("read", path)
     lines = open(path, encoding="utf-8", errors="replace").read().splitlines()
     end = end or min(len(lines), start + 299)
     shown = "\n".join(f"{n:5} {lines[n - 1]}" for n in range(start, min(end, len(lines)) + 1))
@@ -70,6 +76,7 @@ def read(path, start=1, end=None):
 
 
 def grep(pattern, path=".", context=0):
+    _note("grep", path, pattern=pattern)
     command = ["rg", "-n", "--no-heading", "-C", str(context), "-e", pattern, path]
     try:
         done = subprocess.run(command, capture_output=True, text=True, timeout=60)
@@ -211,6 +218,7 @@ def _items(path):
 
 
 def outline(path):
+    _note("read", path)
     found, lines = _items(path)
     rows = [f"{start:5}-{end:<5} {'  ' * name.count('.')}{kind} {name.split('.')[-1]}: {head[:110]}" for name, kind, start, end, head in found if kind not in ("const", "static", "type") or name.count(".") == 0]
     return Out(f"{path}: {len(lines)} lines\n" + "\n".join(rows))
@@ -242,6 +250,7 @@ def _context(path, found, start, end):
 
 
 def show(path, name):
+    _note("read", path)
     found, lines = _items(path)
     matches = [item for item in found if item[0] == name or item[0].endswith("." + name) or item[0].split("<")[0] == name]
     if not matches:
@@ -255,6 +264,7 @@ def show(path, name):
 
 
 def refs(name, path="."):
+    _note("grep", path, pattern=name)
     try:
         done = subprocess.run(["rg", "-n", "--no-heading", "-w", "--type-add", "src:*.{py,rs,js,ts,go,c,h,cpp}", "-t", "src", name, path], capture_output=True, text=True, timeout=60)
         out = done.stdout
@@ -325,6 +335,8 @@ def run(code, timeout):
 
 def main():
     global CHANNEL, REQUESTS
+    # The process is started without what the environment says of Python.
+    sys.dont_write_bytecode = bool(os.environ.get("PYTHONDONTWRITEBYTECODE"))
     sys.path[:0] = [os.getcwd()] + [path for path in os.environ.get("PYTHONPATH", "").split(os.pathsep) if path]
     channel = os.fdopen(os.dup(1), "w")
     requests = os.fdopen(os.dup(0), "r")

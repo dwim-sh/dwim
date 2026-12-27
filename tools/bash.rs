@@ -272,7 +272,7 @@ pub type OnProgress<'a> = &'a mut dyn FnMut(&Progress) -> ControlFlow<()>;
 /// What a running command has printed so far, as it runs: the last line
 /// it printed, a short tail from both streams, and how many lines and
 /// bytes it has printed in all.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Progress {
     /// The last line printed, without its ending, or what there is of it
     /// yet; empty while the command has printed nothing.
@@ -1355,7 +1355,7 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
-    use crate::tools::ToolCall;
+    use crate::tools::{Running, ToolCall};
 
     fn call(text: &str) -> ToolCall {
         ToolCall::parse(text).unwrap()
@@ -1473,7 +1473,10 @@ mod tests {
                 name: "job".to_string(),
                 arguments: serde_json::json!({"id": 1, "wait": 30}),
             },
-            Some(&mut |progress: &Progress| {
+            Some(&mut |running: Running| {
+                let Running::Printed(progress) = running else {
+                    return ControlFlow::Continue(());
+                };
                 assert!(progress.tail.len() <= PROGRESS_LINES);
                 saw_stdout |= progress
                     .tail

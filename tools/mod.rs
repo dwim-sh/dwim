@@ -30,6 +30,7 @@ mod write;
 
 use std::{
     fs,
+    ops::ControlFlow,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -320,6 +321,20 @@ impl Custom {
     }
 }
 
+/// What is told of a call while it runs.
+pub enum Running<'a> {
+    /// What the command it runs has printed so far; nothing, if it runs
+    /// none.
+    Printed(&'a bash::Progress),
+    /// The code of a `python` call uses a helper: the tool that does what
+    /// the helper does, and what it is given.
+    Step { name: &'a str, arguments: &'a Value },
+}
+
+/// What is told of a call while it runs, a few times a second at least,
+/// and stops the call by breaking.
+pub type OnRunning<'a> = &'a mut dyn FnMut(Running) -> ControlFlow<()>;
+
 /// The tools, working in a directory, with what they keep between calls.
 pub struct Tools {
     dir: PathBuf,
@@ -407,9 +422,10 @@ impl Tools {
         self.run_with(call, None)
     }
 
-    /// The same, telling `on_progress` what a command prints during
-    /// `bash` and `job` calls, and killing it when `on_progress` breaks.
-    pub fn run_with(&mut self, call: &ToolCall, on_progress: Option<bash::OnProgress>) -> String {
+    /// The same, telling `on_running` what a command prints during `bash`,
+    /// `job` and `python` calls, and which helpers the code of a `python`
+    /// call uses, and killing what runs when `on_running` breaks.
+    pub fn run_with(&mut self, call: &ToolCall, on_running: Option<OnRunning>) -> String {
         let Some(tool) = self.set.tools().iter().find(|tool| tool.name == call.name) else {
             return shown(match self.custom(&call.name) {
                 Some(tool) => (tool.run)(&call.arguments),
@@ -419,7 +435,7 @@ impl Tools {
         if empty(&call.arguments) {
             return shown(Err(unsent(tool)));
         }
-        shown(self.execute(tool, &call.arguments, on_progress))
+        shown(self.execute(tool, &call.arguments, on_running))
     }
 
     /// Runs `tool` with `arguments`, and notes for the plan a command that
@@ -429,13 +445,19 @@ impl Tools {
         &mut self,
         tool: &Tool,
         arguments: &Value,
-        on_progress: Option<bash::OnProgress>,
+        on_running: Option<OnRunning>,
     ) -> Result<String, String> {
         let jobs = self.bash.job_count();
+        let mut nothing = |_: Running| ControlFlow::Continue(());
+        let on_running = on_running.unwrap_or(&mut nothing);
         let result = if tool.name == bash::NAME {
-            self.bash.run_with(&self.dir, arguments, on_progress)
+            let mut printed = |progress: &bash::Progress| on_running(Running::Printed(progress));
+            self.bash.run_with(&self.dir, arguments, Some(&mut printed))
         } else if tool.name == job::NAME {
-            job::run_with(self, arguments, on_progress)
+            let mut printed = |progress: &bash::Progress| on_running(Running::Printed(progress));
+            job::run_with(self, arguments, Some(&mut printed))
+        } else if tool.name == python::NAME {
+            python::run_with(self, arguments, on_running)
         } else {
             (tool.run)(self, arguments)
         };
@@ -458,7 +480,12 @@ impl Tools {
     /// Runs `name`, one of `bash`, `job`, `edit` and `write`, for the code
     /// of a `python` call: the same tools as the separate set has, so that
     /// both sets run commands and change files the same way.
-    fn for_python(&mut self, name: &str, arguments: &Value) -> Result<String, String> {
+    fn for_python(
+        &mut self,
+        name: &str,
+        arguments: &Value,
+        on_running: OnRunning,
+    ) -> Result<String, String> {
         let tool = TOOLS
             .iter()
             .find(|tool| {
@@ -466,7 +493,7 @@ impl Tools {
                     && [bash::NAME, job::NAME, edit::NAME, write::NAME].contains(&name)
             })
             .ok_or_else(|| format!("the python helpers have no tool '{name}'"))?;
-        self.execute(tool, arguments, None)
+        self.execute(tool, arguments, Some(on_running))
     }
 
     /// Notes for the step of the plan under way that the file at `path`
