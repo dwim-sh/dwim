@@ -38,7 +38,7 @@ pub fn help(columns: usize) -> Vec<Line> {
     lines.push(
         "mouse wheel scrolls under the pointer · ctrl+home/end goes to the start/end".to_string(),
     );
-    lines.push("drag selects and copies text · shift+drag uses terminal selection".to_string());
+    lines.push("drag selects and copies text · shift+drag uses terminal selection · right-click opens the terminal's menu".to_string());
     report(vec![span("● "), span("Commands").bold()], lines, columns)
 }
 
