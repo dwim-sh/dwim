@@ -54,7 +54,7 @@ fn a_result_the_user_changes_comes_true() {
     let mut core = Core::start(&place, vec![code("edit('say.sh', 'two', 'three')")]);
     core.send(json!({"type": "open", "dir": place.project()}));
     core.until("map");
-    core.send(json!({"type": "run", "command": "sh say.sh"}));
+    core.send(json!({"type": "ask", "text": "Show it."}));
     let printed = core.until_result();
     let states = |result: &Value| -> Vec<(String, String)> {
         let rows = result["rows"].as_array().unwrap().iter();
@@ -392,7 +392,7 @@ fn listing() -> String {
 fn reply(body: &[u8], calls: &[Value]) -> String {
     let request: Value = serde_json::from_slice(body).unwrap_or_default();
     let messages = request["messages"].to_string();
-    let asked = ["Make the file.", "sh say.sh"]
+    let asked = ["Make the file.", "The user typed over"]
         .iter()
         .any(|text| messages.contains(text));
     let done = request["messages"].as_array().map_or(0, |messages| {
@@ -400,7 +400,12 @@ fn reply(body: &[u8], calls: &[Value]) -> String {
     });
     let call = calls.get(done).filter(|_| asked).cloned();
     let end = if call.is_some() { "tool_calls" } else { "stop" };
-    let delta = call.unwrap_or_else(|| json!({"content": "Done."}));
+    let say = if messages.contains("Show it.") {
+        "Done.\n\n```show\nsh say.sh\n```"
+    } else {
+        "Done."
+    };
+    let delta = call.unwrap_or_else(|| json!({"content": say}));
     let part = json!({"choices": [{"index": 0, "delta": delta, "finish_reason": null}]});
     let last = json!({
         "choices": [{"index": 0, "delta": {}, "finish_reason": end}],

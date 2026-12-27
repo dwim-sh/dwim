@@ -12,8 +12,6 @@ struct WorkView: View {
     let works: Works
     let card: CodeCard
     let appearance: Appearance
-    /// The commands that were run in the project, the last one first.
-    let commands: Commands
     let discard: () -> Void
     let leave: () -> Void
     /// Whether all of the steps are shown.
@@ -21,8 +19,6 @@ struct WorkView: View {
 
     /// Whether to show how the agent does it, in place of the result.
     @State private var how = false
-    @State private var command = ""
-    @FocusState private var writing: Bool
     /// The colours change with the Mac's appearance.
     @Environment(\.colorScheme) private var scheme
 
@@ -36,19 +32,11 @@ struct WorkView: View {
             if work.phase == .none {
                 Spacer()
                 trouble.padding(.bottom, 12)
-                start.padding(.bottom, 26)
             } else if let result = work.result, !how {
                 heading(result).padding(.bottom, 12)
                 ResultView(work: work, works: works).layoutPriority(1)
                 state(of: result).padding(.vertical, 14)
                 Spacer(minLength: 0)
-            } else if work.title != "", work.result == nil, work.steps.isEmpty, work.phase == .waiting,
-                work.asked.isEmpty
-            {
-                // Its copy is being made.
-                Spacer()
-                ProgressView().controlSize(.small).frame(maxWidth: .infinity)
-                Spacer()
             } else {
                 told
             }
@@ -76,46 +64,6 @@ struct WorkView: View {
 
     // MARK: A program
 
-    /// Where to have a program run, with the commands from before.
-    private var start: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 10) {
-                TextField("Run a command to see what it prints", text: $command)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 16, design: .monospaced))
-                    .focused($writing)
-                    .onSubmit { run(command) }
-                    .onChange(of: command) { works.prepare(command) }
-                Button("Run", systemImage: "play.fill") { run(command) }
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.plain)
-                    .disabled(command.isEmpty)
-            }
-            .padding(EdgeInsets(top: 16, leading: 18, bottom: 16, trailing: 18))
-            .background(
-                Color(nsColor: theme.color(.part)), in: RoundedRectangle(cornerRadius: 14)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 14)
-                    .strokeBorder(Color(nsColor: theme.color(.link)).opacity(0.5)))
-            ForEach(commands.all.prefix(3), id: \.self) { line in
-                Button(line) { run(line) }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 13, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .padding(.leading, 18)
-            }
-        }
-        .onChange(of: works.calls, initial: true) { writing = true }
-    }
-
-    private func run(_ line: String) {
-        commands.add(line)
-        command = ""
-        works.run(line)
-    }
-
     private func heading(_ result: Client.Result) -> some View {
         HStack(spacing: 10) {
             Text(result.command)
@@ -127,7 +75,7 @@ struct WorkView: View {
             if result.running {
                 ProgressView().controlSize(.mini)
             } else if work.phase != .working {
-                Button("Run Again", systemImage: "arrow.clockwise") { works.run(result.command) }
+                Button("Run Again", systemImage: "arrow.clockwise") { works.runAgain() }
                     .labelStyle(.iconOnly)
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
@@ -152,7 +100,7 @@ struct WorkView: View {
                     .symbolRenderingMode(.multicolor)
             }
             if work.phase == .waiting, !work.blocks.isEmpty, !work.isEdited {
-                Prose(blocks: work.blocks).frame(maxHeight: 110)
+                Prose(blocks: work.blocks).frame(maxHeight: 200)
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 8) {
@@ -209,7 +157,7 @@ struct WorkView: View {
 
     /// What the agent does now, in its own words if it has said it.
     private var sentence: String {
-        if work.lastSaid { return work.said }
+        if work.lastSaid, !work.saying.isEmpty { return work.saying }
         return work.steps.last?.text ?? work.now
     }
 

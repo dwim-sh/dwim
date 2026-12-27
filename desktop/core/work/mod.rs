@@ -102,6 +102,9 @@ struct Notes {
     /// What a program should print, if that is what was asked.
     #[serde(default)]
     wanted: Option<Wanted>,
+    /// The command whose result is shown.
+    #[serde(default)]
+    shows: Option<String>,
     /// The process that has the work open.
     owner: u32,
 }
@@ -113,6 +116,7 @@ pub struct Work {
     asked: Vec<String>,
     said: String,
     wanted: Option<Wanted>,
+    shows: Option<String>,
     agent: Option<Running>,
 }
 
@@ -148,6 +152,7 @@ impl Work {
                 asked: Vec::new(),
                 said: String::new(),
                 wanted: None,
+                shows: None,
                 agent: None,
             };
             work.note()?;
@@ -193,6 +198,7 @@ impl Work {
                     asked: notes.asked,
                     said: notes.said,
                     wanted: notes.wanted,
+                    shows: notes.shows,
                     agent: None,
                 };
                 if work.note().is_ok() {
@@ -234,10 +240,21 @@ impl Work {
         wanted: Wanted,
         on_event: impl FnMut(Event) + Send + 'static,
     ) -> Result<()> {
-        let request = wanted.request();
-        self.name.get_or_insert_with(|| wanted.command.clone());
+        self.say(&wanted.request(), on_event)?;
         self.wanted = Some(wanted);
-        self.say(&request, on_event)
+        self.note()
+    }
+
+    /// The command whose result is shown, if there is one.
+    pub fn shows(&self) -> Option<&str> {
+        let wanted = self.wanted.as_ref().map(|wanted| &wanted.command);
+        self.shows.as_ref().or(wanted).map(String::as_str)
+    }
+
+    /// Has the result of `command` shown from now on.
+    pub fn show(&mut self, command: &str) -> Result<()> {
+        self.shows = Some(command.to_string());
+        self.note()
     }
 
     /// What runs `line` in the copy as the user's shell would, as confined
@@ -315,6 +332,8 @@ impl Work {
         self.order(&Order::Say { text: message })?;
         self.asked.push(text.to_string());
         self.said.clear();
+        // What is asked now may be for something else to be printed.
+        self.wanted = None;
         self.note()
     }
 
@@ -420,6 +439,7 @@ impl Work {
             asked: self.asked.clone(),
             said: self.said.clone(),
             wanted: self.wanted.clone(),
+            shows: self.shows.clone(),
             ..Notes::new(self.copy.project(), self.copy.base())
         };
         note(self.copy.home(), &notes)
@@ -436,6 +456,7 @@ impl Notes {
             asked: Vec::new(),
             said: String::new(),
             wanted: None,
+            shows: None,
             owner: std::process::id(),
         }
     }

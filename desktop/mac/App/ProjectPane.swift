@@ -55,7 +55,6 @@ final class ProjectPane: NSObject, Identifiable {
         work = NSHostingView(
             rootView: WorkView(
                 works: works, card: changed, appearance: appearance,
-                commands: Commands(folder),
                 discard: { NSApp.sendAction(#selector(MainWindow.discardWork(_:)), to: nil, from: nil) },
                 leave: { map.window?.makeFirstResponder(nil) }))
         work.sizingOptions = []

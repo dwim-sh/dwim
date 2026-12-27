@@ -85,16 +85,10 @@ final class Works {
         write()
     }
 
-    /// Runs `command` to see what it prints.
-    func run(_ command: String) {
-        let command = command.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !command.isEmpty else { return }
-        mapped = false
-        send(.run(command, of: shown.name))
-        if shown === next {
-            shown.open(command)
-            place()
-        }
+    /// Runs the program that is shown once more.
+    func runAgain() {
+        guard let name = shown.name else { return }
+        send(.again(name))
     }
 
     /// Has the agent make the program print what the user wrote.
@@ -106,8 +100,8 @@ final class Works {
     }
 
     /// The user has begun to write, so a copy is made ready.
-    func prepare(_ text: String? = nil) {
-        guard shown === next, !prepared, !(text ?? next.draft).isEmpty else { return }
+    func prepare() {
+        guard shown === next, !prepared, !next.draft.isEmpty else { return }
         prepared = true
         send(.prepare)
     }

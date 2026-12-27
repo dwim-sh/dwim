@@ -32,6 +32,11 @@ final class Work: Identifiable {
     /// What it said last, as it wrote it, and to be shown.
     private(set) var said = ""
     private(set) var blocks: [Block] = []
+    /// What it says, without the command to show that may end it.
+    var saying: String {
+        said.components(separatedBy: "```show")[0]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
     /// What the command it is about prints, if it is about one.
     private(set) var result: Result?
     /// What the user has made of that, until the agent is asked for it.
@@ -114,13 +119,6 @@ final class Work: Identifiable {
         begin()
         asked = ""
         edited = nil
-    }
-
-    /// The first thing done in it is to run a command.
-    func open(_ command: String) {
-        title = command
-        phase = .waiting
-        problem = nil
     }
 
     func stopping() { turn(to: "Stopping") }

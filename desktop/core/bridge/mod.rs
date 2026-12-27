@@ -45,14 +45,10 @@ pub enum Request {
         text: String,
         about: Option<String>,
     },
-    /// Run `command` in the copy that `work` is done in, or in a new one,
-    /// which is shown from then on, and show what it prints.
-    Run {
-        work: Option<String>,
-        command: String,
-    },
-    /// Have the agent change the project until the command that was run for
-    /// `work` prints `text`.
+    /// Run the command whose result is shown for `work` once more.
+    Again { work: String },
+    /// Have the agent change the project until the command whose
+    /// result is shown for `work` prints `text`.
     Want { work: String, text: String },
     /// Call the work something else.
     Rename { work: String, name: String },
@@ -108,8 +104,8 @@ pub enum Message<'a> {
     },
     /// What the agent said last, to be shown.
     Prose { work: &'a str, blocks: &'a [Block] },
-    /// What the command that was run for a work prints, next to what it
-    /// should.
+    /// What the command that the agent of a work chose to show prints, next
+    /// to what it should.
     Result {
         work: &'a str,
         command: &'a str,

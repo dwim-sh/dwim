@@ -12,7 +12,6 @@ public struct Request: Encodable, Sendable {
     /// The work it is about, by the name the core gave it.
     var work: String?
     var name: String?
-    var command: String?
 
     /// Show the project in `folder`, with what changed since a commit.
     public static func open(_ folder: URL, since: String) -> Request {
@@ -25,9 +24,9 @@ public struct Request: Encodable, Sendable {
     public static func ask(_ text: String, about: String?, of work: String?) -> Request {
         Request(type: "ask", text: text, about: about, work: work)
     }
-    /// Run a command for a work, or for a new one, and show what it prints.
-    public static func run(_ command: String, of work: String?) -> Request {
-        Request(type: "run", work: work, command: command)
+    /// Run the program that is shown for `work` once more.
+    public static func again(_ work: String) -> Request {
+        Request(type: "again", work: work)
     }
     /// Have the command of a work print `text`.
     public static func want(_ text: String, of work: String) -> Request {

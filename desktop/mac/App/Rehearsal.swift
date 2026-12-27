@@ -2,8 +2,8 @@ import AppKit
 import Client
 
 /// `Dwim --rehearse FOLDER TEXT PICTURES [keep]` asks the agent for `TEXT`
-/// as a user would, or with `$ COMMAND => OLD => NEW` runs a command and
-/// changes what it prints, for several things at once if ` || ` is between them,
+/// as a user would, or with `TEXT => OLD => NEW` then types over what is
+/// printed, for several things at once if ` || ` is between them,
 /// leaves a picture of the window every second in the folder for them, or
 /// none if that is `-`, keeps the changes or discards them, and quits.
 @MainActor
@@ -25,18 +25,14 @@ final class Rehearsal {
                 window, into: arguments[1] == "-" ? nil : URL(filePath: arguments[1]),
                 keep: arguments.dropFirst(2).first == "keep")
             running = rehearsal
-            if arguments[0].hasPrefix("$ ") {
-                rehearsal.edits = arguments[0].dropFirst(2).components(separatedBy: " => ")
-                rehearsal.look()
-                window.works.run(rehearsal.edits.removeFirst())
-            } else {
-                for text in arguments[0].components(separatedBy: " || ") {
+            for text in arguments[0].components(separatedBy: " || ") {
+                let parts = text.components(separatedBy: " => ")
+                rehearsal.edits = Array(parts.dropFirst())
                 window.works.new()
-                window.works.shown.draft = text
+                window.works.shown.draft = parts[0]
                 window.works.prepare()
                 rehearsal.look()
                 window.works.ask()
-                }
             }
             Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
                 MainActor.assumeIsolated { rehearsal.step() }

@@ -53,8 +53,8 @@ struct AskBox: View {
         .onTapGesture { writing = true }
         .background(Color(nsColor: theme.color(.part)), in: shape)
         .overlay(shape.strokeBorder(Color(nsColor: theme.color(.link)).opacity(0.5)))
-        .onChange(of: works.calls, initial: true) { old, new in
-            if new > 0, work.phase != .none { writing = true }
+        .onChange(of: works.calls, initial: true) { _, new in
+            if new > 0 || work.phase == .none { writing = true }
         }
     }
 
@@ -64,7 +64,7 @@ struct AskBox: View {
 
     private var prompt: String {
         switch work.phase {
-        case .none: "Or ask for a change, or a question"
+        case .none: "What do you want to change or see?"
         case .working: "Write what comes next"
         case .waiting: work.result == nil ? "Ask for more" : "Or say it in words"
         }

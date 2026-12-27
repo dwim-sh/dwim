@@ -252,6 +252,24 @@ fn align<'a>(
     lines
 }
 
+/// What the agent `said` for the user to read, and the command it wants
+/// them to see the result of, once it has named it.
+pub fn shown(said: &str) -> (String, Option<String>) {
+    let lines: Vec<&str> = said.lines().collect();
+    let Some(start) = lines.iter().rposition(|line| line.trim() == "```show") else {
+        return (said.to_string(), None);
+    };
+    let rest = &lines[start + 1..];
+    let end = rest.iter().position(|line| line.trim() == "```");
+    let command = end.map(|end| rest[..end].join("\n").trim().to_string());
+    let after = end.map_or(&[][..], |end| &rest[end + 1..]);
+    let text = [&lines[..start], after].concat().join("\n");
+    (
+        text.trim_end().to_string(),
+        command.filter(|command| !command.is_empty()),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,5 +321,17 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         assert!(run(shell("sleep 20 & wait"), &stop).is_err());
         assert!(since.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn the_command_to_show_is_taken_out_of_what_is_said() {
+        let said = "Here it is.\n\n```show\npython3 a.py\n```\n";
+        let command = Some("python3 a.py".to_string());
+        assert_eq!(shown(said), ("Here it is.".to_string(), command));
+        // While it is still being written, it is not shown either.
+        let partly = "Here it is.\n\n```show\npyth";
+        assert_eq!(shown(partly), ("Here it is.".to_string(), None));
+        let code = "Run:\n\n```sh\nls\n```";
+        assert_eq!(shown(code), (code.to_string(), None));
     }
 }
