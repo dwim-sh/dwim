@@ -218,7 +218,8 @@ extension Code.Mark {
 }
 
 extension Code.Kind {
-    fileprivate var role: Theme.Role {
+    /// The colour it has.
+    public var role: Theme.Role {
         switch self {
         case .text: .text
         case .comment: .comment

@@ -5,7 +5,11 @@ use std::{
     error::Error,
     io::{self, BufRead, Write},
     path::PathBuf,
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -14,10 +18,18 @@ use crate::{
     bridge::{Message, Request, maps::Maps},
     folder::Folder,
     project::{self, Source},
-    work::{self, Event, Kept, Kind, Work, steps::Steps},
+    prose,
+    work::{
+        self, Event, Kept, Kind, Work,
+        result::{self, Printed, Row, State as Is, Wanted},
+        steps::Steps,
+    },
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+/// How often what the agent is saying is shown.
+const PAINT: Duration = Duration::from_millis(100);
 
 /// How often the map is read again while a command runs that may be
 /// changing files.
@@ -31,6 +43,8 @@ enum Input {
     Did(String, Event),
     /// The copy for the work with this id is ready, or could not be made.
     Ready(String, std::result::Result<Work, String>),
+    /// The command of the work with this id has ended.
+    Printed(String, std::result::Result<Printed, String>),
     HungUp,
 }
 
@@ -47,13 +61,36 @@ struct Job {
     saying: bool,
     /// What it did since something was asked.
     steps: Steps,
+    /// When what it says was last shown.
+    painted: Instant,
+    /// The program whose result it is about, if it is about one.
+    program: Option<Program>,
 }
 
 enum State {
-    /// Its copy is being made, and what to ask once it is, if that has been
+    /// Its copy is being made, and what to do once it is, if that has been
     /// said.
-    Making(Option<String>),
-    Made(Work),
+    Making(Option<Asked>),
+    Made(Box<Work>),
+}
+
+/// What a work begins with.
+enum Asked {
+    Say(String),
+    Run(String),
+}
+
+/// A command that is run for a work, again whenever the agent has changed
+/// something.
+struct Program {
+    command: String,
+    /// What it printed last.
+    now: Printed,
+    problem: Option<String>,
+    /// Stops the run under way, if there is one.
+    running: Option<Arc<AtomicBool>>,
+    /// Whether to run it once more after that.
+    again: bool,
 }
 
 /// Reads requests from standard input and answers on standard output.
@@ -109,6 +146,7 @@ pub fn serve(works: PathBuf) -> Result<()> {
                     bridge.leave(&id);
                 }
             }
+            Input::Printed(id, printed) => bridge.printed(&id, printed),
             Input::HungUp => break,
         }
     }
@@ -137,6 +175,12 @@ impl Bridge {
             Request::Show { work } => {
                 self.shown = work.filter(|id| self.jobs.contains_key(id));
                 self.look(false);
+                if let Some(id) = self.shown.clone()
+                    && let Some(program) = self.jobs[&id].program.as_ref()
+                    && program.never_ran()
+                {
+                    self.check(&id);
+                }
             }
             Request::Reload => self.look(true),
             Request::Code { path } => {
@@ -153,9 +197,17 @@ impl Bridge {
                 let text = about.map_or(text.clone(), |place| work::about(&place, &text));
                 match work {
                     Some(id) => self.say(&id, &text)?,
-                    None => self.begin(text)?,
+                    None => self.begin(Asked::Say(text))?,
                 }
             }
+            Request::Run { work, command } => match work {
+                Some(id) => {
+                    self.work(&id)?;
+                    self.run(&id, command);
+                }
+                None => self.begin(Asked::Run(command))?,
+            },
+            Request::Want { work, text } => self.want(&work, text)?,
             Request::Rename { work, name } => self.work(&work)?.rename(&name)?,
             Request::Stop { work } => {
                 if let Some(State::Making(_)) = self.jobs.get(&work).map(|job| &job.state) {
@@ -167,7 +219,17 @@ impl Bridge {
                     });
                     self.leave(&work);
                 } else {
-                    self.work(&work)?.stop()?;
+                    let program = self.jobs.get(&work).and_then(|job| job.program.as_ref());
+                    let running = program.and_then(|program| program.running.as_ref());
+                    if let Some(stop) = running {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    let ran = running.is_some();
+                    let stopped = self.work(&work)?.stop();
+                    // There may have been only the command to stop.
+                    if !ran {
+                        stopped?;
+                    }
                 }
             }
             Request::Keep { work } => match self.work(&work)?.keep()? {
@@ -200,7 +262,10 @@ impl Bridge {
         self.look(true);
         for work in left {
             let id = work.id();
-            self.jobs.insert(id.clone(), Job::new(State::Made(work)));
+            let command = work.wanted().map(|wanted| wanted.command.clone());
+            let mut job = Job::new(State::Made(Box::new(work)));
+            job.program = command.map(Program::new);
+            self.jobs.insert(id.clone(), job);
             self.tell(&id, false);
             self.count(&id);
         }
@@ -208,7 +273,7 @@ impl Bridge {
     }
 
     /// Asks for something new, in a copy of the project as it is now.
-    fn begin(&mut self, text: String) -> Result<()> {
+    fn begin(&mut self, asked: Asked) -> Result<()> {
         let mut id = self.spare.take();
         if let Some(spare) = &id
             && let Some(State::Made(work)) = self.jobs.get(spare).map(|job| &job.state)
@@ -225,15 +290,21 @@ impl Bridge {
         self.shown = Some(id.clone());
         send(&Message::Work {
             work: &id,
-            name: work::without_place(&text),
-            asked: work::without_place(&text),
+            name: match &asked {
+                Asked::Say(text) => work::without_place(text),
+                Asked::Run(command) => command,
+            },
+            asked: match &asked {
+                Asked::Say(text) => work::without_place(text),
+                Asked::Run(_) => "",
+            },
             said: "",
-            working: true,
+            working: matches!(asked, Asked::Say(_)),
         });
         match self.jobs.get_mut(&id).map(|job| &mut job.state) {
-            Some(State::Making(asked)) => *asked = Some(text),
+            Some(State::Making(next)) => *next = Some(asked),
             _ => {
-                if let Err(e) = self.say(&id, &text) {
+                if let Err(e) = self.start(&id, asked) {
                     send(&Message::Failed {
                         to: "ask",
                         work: Some(&id),
@@ -244,6 +315,122 @@ impl Bridge {
             }
         }
         Ok(())
+    }
+
+    fn start(&mut self, id: &str, asked: Asked) -> Result<()> {
+        match asked {
+            Asked::Say(text) => self.say(id, &text)?,
+            Asked::Run(command) => self.run(id, command),
+        }
+        Ok(())
+    }
+
+    /// Has the agent make the program of a work print `text`.
+    fn want(&mut self, id: &str, text: String) -> Result<()> {
+        let program = self.jobs.get(id).and_then(|job| job.program.as_ref());
+        let program = program.ok_or("no command was run")?;
+        let wanted = Wanted {
+            command: program.command.clone(),
+            before: program.now.text.clone(),
+            wanted: text,
+        };
+        let (inputs, to) = (self.inputs.clone(), id.to_string());
+        self.work(id)?.want(wanted, move |event| {
+            let _ = inputs.send(Input::Did(to.clone(), event));
+        })?;
+        if let Some(job) = self.jobs.get_mut(id) {
+            job.steps = Steps::default();
+        }
+        self.tell(id, true);
+        self.tell_result(id);
+        Ok(())
+    }
+
+    /// Runs `command` for a work from now on.
+    fn run(&mut self, id: &str, command: String) {
+        if let Some(job) = self.jobs.get_mut(id) {
+            job.program = Some(Program::new(command));
+            self.check(id);
+        }
+    }
+
+    /// Runs the command of a work, on another thread, if it has one. If it
+    /// is running already, what it prints may be out of date: it is run
+    /// once more after that.
+    fn check(&mut self, id: &str) {
+        let Some(Job {
+            state: State::Made(work),
+            program: Some(program),
+            ..
+        }) = self.jobs.get_mut(id)
+        else {
+            return;
+        };
+        if program.running.is_some() {
+            program.again = true;
+            return;
+        }
+        match work.shell(&program.command) {
+            Ok(command) => {
+                let stop = Arc::new(AtomicBool::new(false));
+                program.running = Some(stop.clone());
+                let (inputs, to) = (self.inputs.clone(), id.to_string());
+                thread::spawn(move || {
+                    let _ = inputs.send(Input::Printed(to, result::run(command, &stop)));
+                });
+            }
+            Err(e) => program.problem = Some(e.to_string()),
+        }
+        self.tell_result(id);
+    }
+
+    fn printed(&mut self, id: &str, printed: std::result::Result<Printed, String>) {
+        let Some(program) = self.jobs.get_mut(id).and_then(|job| job.program.as_mut()) else {
+            return;
+        };
+        program.running = None;
+        match printed {
+            Ok(printed) => (program.now, program.problem) = (printed, None),
+            Err(reason) => program.problem = Some(reason),
+        }
+        let again = std::mem::take(&mut program.again);
+        self.tell_result(id);
+        if again {
+            self.check(id);
+        }
+    }
+
+    /// Says what the command of a work prints, next to what it should.
+    fn tell_result(&self, id: &str) {
+        let Some(Job {
+            state: State::Made(work),
+            program: Some(program),
+            ..
+        }) = self.jobs.get(id)
+        else {
+            return;
+        };
+        let wanted = work.wanted().filter(|w| w.command == program.command);
+        let rows = match wanted {
+            Some(wanted) => wanted.rows(&program.now.text),
+            None => {
+                let lines = program.now.text.lines();
+                let row = |line: &str| Row {
+                    state: Is::Same,
+                    text: line.to_string(),
+                };
+                lines.map(row).collect()
+            }
+        };
+        send(&Message::Result {
+            work: id,
+            command: &program.command,
+            running: program.running.is_some(),
+            ok: program.now.ok,
+            wanted: wanted.is_some(),
+            rows: &rows,
+            problem: program.problem.as_deref(),
+        });
     }
 
     fn say(&mut self, id: &str, text: &str) -> Result<()> {
@@ -289,9 +476,9 @@ impl Bridge {
         };
         match (made, asked) {
             (Ok(work), asked) => {
-                job.state = State::Made(work);
-                if let Some(text) = asked {
-                    self.say(id, &text)?;
+                job.state = State::Made(Box::new(work));
+                if let Some(asked) = asked {
+                    self.start(id, asked)?;
                     self.look_at(id);
                 }
                 Ok(())
@@ -323,6 +510,9 @@ impl Bridge {
             return;
         };
         send(&Message::Agent { work: id, event });
+        if job.saying && !matches!(event, Event::Said { .. }) {
+            job.paint(id);
+        }
         if let Some((at, step)) = job.steps.hear(event) {
             send(&Message::Step {
                 work: id,
@@ -332,15 +522,21 @@ impl Bridge {
             });
         }
         let changes = matches!(job.doing, Some(Kind::Run | Kind::Write | Kind::Other));
-        let mut look = false;
+        let (mut look, mut check) = (false, false);
         match event {
             Event::Said { text } => {
-                if !job.saying {
-                    job.said.clear();
+                // After more thought it goes on, in another paragraph.
+                if !job.saying && !job.said.is_empty() {
+                    job.said.push_str("\n\n");
                 }
                 job.said.push_str(text);
+                if job.painted.elapsed() > PAINT {
+                    job.paint(id);
+                }
             }
             Event::Doing { kind, .. } => {
+                // What it said was about this step, and not its answer.
+                job.said.clear();
                 // The step before it is done.
                 look = changes;
                 job.doing = Some(*kind);
@@ -352,11 +548,11 @@ impl Bridge {
             }
             Event::Did if changes => {
                 job.doing = None;
-                look = true;
+                (look, check) = (true, true);
             }
             Event::Over { .. } | Event::Failed { .. } => {
                 job.doing = None;
-                look = true;
+                (look, check) = (true, true);
                 if let State::Made(work) = &mut job.state {
                     let _ = work.heard(&job.said);
                 }
@@ -367,6 +563,9 @@ impl Bridge {
         job.saying = matches!(event, Event::Said { .. });
         if look {
             self.look_at(id);
+        }
+        if check {
+            self.check(id);
         }
     }
 
@@ -415,9 +614,14 @@ impl Bridge {
                 asked: work
                     .asked()
                     .last()
+                    .filter(|text| work.wanted().is_none_or(|w| w.request() != **text))
                     .map_or("", |text| work::without_place(text)),
                 said: work.said(),
                 working,
+            });
+            send(&Message::Prose {
+                work: id,
+                blocks: &prose::read(work.said()),
             });
         }
     }
@@ -469,6 +673,41 @@ impl Job {
             said: String::new(),
             saying: false,
             steps: Steps::default(),
+            painted: Instant::now(),
+            program: None,
+        }
+    }
+
+    /// Shows what the agent of the work has said.
+    fn paint(&mut self, id: &str) {
+        self.painted = Instant::now();
+        send(&Message::Prose {
+            work: id,
+            blocks: &prose::read(&self.said),
+        });
+    }
+}
+
+impl Program {
+    fn new(command: String) -> Self {
+        Self {
+            command,
+            now: Printed::default(),
+            problem: None,
+            running: None,
+            again: false,
+        }
+    }
+
+    fn never_ran(&self) -> bool {
+        self.running.is_none() && self.problem.is_none() && self.now == Printed::default()
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.running {
+            stop.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -484,6 +723,8 @@ impl Request {
             Request::Code { .. } => ("code", None),
             Request::Prepare => ("prepare", None),
             Request::Ask { work, .. } => ("ask", work.clone()),
+            Request::Run { work, .. } => ("run", work.clone()),
+            Request::Want { work, .. } => ("want", Some(work.clone())),
             Request::Rename { work, .. } => ("rename", Some(work.clone())),
             Request::Stop { work } => ("stop", Some(work.clone())),
             Request::Keep { work } => ("keep", Some(work.clone())),

@@ -1,19 +1,33 @@
 import Client
 import Code
 import SwiftUI
+import Theme
 
-/// A work, over all of the window: what the agent has done in a line each,
-/// what it does now in large, and the code it changes under that. Before
-/// anything is asked, it is only where to ask.
+/// A work, over all of the window. If it is about a program, that is what
+/// the program prints, for the user to change. Else, and behind that, it is
+/// what the agent has done in a line each, what it does now in large, and
+/// the code it changes under that. Before anything is asked, it is only
+/// where to begin.
 struct WorkView: View {
     let works: Works
     let card: CodeCard
+    let appearance: Appearance
+    /// The commands that were run in the project, the last one first.
+    let commands: Commands
     let discard: () -> Void
     let leave: () -> Void
     /// Whether all of the steps are shown.
     @State private var unfolded = false
 
+    /// Whether to show how the agent does it, in place of the result.
+    @State private var how = false
+    @State private var command = ""
+    @FocusState private var writing: Bool
+    /// The colours change with the Mac's appearance.
+    @Environment(\.colorScheme) private var scheme
+
     private var work: Work { works.shown }
+    private var theme: Theme { appearance.current }
     /// How many of the steps before this one are shown.
     private static let few = 3
 
@@ -22,6 +36,19 @@ struct WorkView: View {
             if work.phase == .none {
                 Spacer()
                 trouble.padding(.bottom, 12)
+                start.padding(.bottom, 26)
+            } else if let result = work.result, !how {
+                heading(result).padding(.bottom, 12)
+                ResultView(work: work, works: works).layoutPriority(1)
+                state(of: result).padding(.vertical, 14)
+                Spacer(minLength: 0)
+            } else if work.title != "", work.result == nil, work.steps.isEmpty, work.phase == .waiting,
+                work.asked.isEmpty
+            {
+                // Its copy is being made.
+                Spacer()
+                ProgressView().controlSize(.small).frame(maxWidth: .infinity)
+                Spacer()
             } else {
                 told
             }
@@ -31,25 +58,175 @@ struct WorkView: View {
         .frame(maxWidth: work.phase == .none ? 640 : 860)
         .padding(EdgeInsets(top: 20, leading: 28, bottom: 20, trailing: 28))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .windowBackgroundColor).ignoresSafeArea())
-        .onChange(of: ObjectIdentifier(work)) { unfolded = false }
+        .foregroundStyle(
+            Color(nsColor: theme.color(.text)), Color(nsColor: theme.color(.quiet)),
+            Color(nsColor: theme.color(.quiet)).opacity(0.7)
+        )
+        .background(Color(nsColor: page).ignoresSafeArea())
+        .environment(\.theme, theme)
+        .buttonStyle(ThemedButton(theme: theme))
+        .onChange(of: ObjectIdentifier(work)) { (unfolded, how) = (false, false) }
         .onChange(of: work.phase) { unfolded = false }
     }
 
+    /// The system's own window colour, unless the theme has one.
+    private var page: NSColor {
+        theme == .system ? .windowBackgroundColor : theme.color(.background)
+    }
+
+    // MARK: A program
+
+    /// Where to have a program run, with the commands from before.
+    private var start: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                TextField("Run a command to see what it prints", text: $command)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 16, design: .monospaced))
+                    .focused($writing)
+                    .onSubmit { run(command) }
+                    .onChange(of: command) { works.prepare(command) }
+                Button("Run", systemImage: "play.fill") { run(command) }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.plain)
+                    .disabled(command.isEmpty)
+            }
+            .padding(EdgeInsets(top: 16, leading: 18, bottom: 16, trailing: 18))
+            .background(
+                Color(nsColor: theme.color(.part)), in: RoundedRectangle(cornerRadius: 14)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14)
+                    .strokeBorder(Color(nsColor: theme.color(.link)).opacity(0.5)))
+            ForEach(commands.all.prefix(3), id: \.self) { line in
+                Button(line) { run(line) }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 13, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .padding(.leading, 18)
+            }
+        }
+        .onChange(of: works.calls, initial: true) { writing = true }
+    }
+
+    private func run(_ line: String) {
+        commands.add(line)
+        command = ""
+        works.run(line)
+    }
+
+    private func heading(_ result: Client.Result) -> some View {
+        HStack(spacing: 10) {
+            Text(result.command)
+                .font(.system(size: 13, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(result.command)
+            if result.running {
+                ProgressView().controlSize(.mini)
+            } else if work.phase != .working {
+                Button("Run Again", systemImage: "arrow.clockwise") { works.run(result.command) }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .help("Run it again")
+                    .disabled(work.isEdited)
+            }
+            Spacer(minLength: 12)
+            if !work.steps.isEmpty {
+                Button("Show How") { how = true }
+                    .help("What the agent did, and the code it changed")
+            }
+        }
+        .frame(height: 24)
+    }
+
+    /// Whether it prints what it should, and what can be done about that.
+    @ViewBuilder private func state(of result: Client.Result) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            trouble
+            if let problem = result.problem {
+                Label(problem, systemImage: "exclamationmark.triangle")
+                    .symbolRenderingMode(.multicolor)
+            }
+            if work.phase == .waiting, !work.blocks.isEmpty, !work.isEdited {
+                Prose(blocks: work.blocks).frame(maxHeight: 110)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 8) {
+                if work.phase == .working {
+                    ProgressView().controlSize(.small)
+                    Text(Prose.line(sentence, theme)).font(.system(size: 15)).lineLimit(2)
+                } else {
+                    Text(words(for: result)).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 12)
+                actions(for: result)
+            }
+            .frame(minHeight: 24)
+        }
+    }
+
+    @ViewBuilder private func actions(for result: Client.Result) -> some View {
+        if work.phase == .working {
+            Button("Stop", action: works.stop)
+        } else if work.isEdited {
+            Button("Undo Edits") { work.edited = nil }
+            Button("Make It Print This", action: works.want)
+                .buttonStyle(ThemedButton(theme: theme, main: true))
+                .help("Have the agent change the code until it does (⌘↩)")
+        } else {
+            if result.wanted, result.off > 0, !work.again {
+                Button("Edit Again") { work.again = true }
+            }
+            if work.changed.files > 0 {
+                Button("Discard", action: discard).help("Leave your project as it is")
+                Button("Keep", action: works.keep)
+                    .buttonStyle(ThemedButton(theme: theme, main: true))
+                    .help("Put the changes in your project (⌘S)")
+            } else {
+                Button("Done") { works.discard(work) }
+            }
+        }
+    }
+
+    private func words(for result: Client.Result) -> String {
+        if work.isEdited { return "" }
+        if result.running { return "Running" }
+        guard result.wanted, !work.again else {
+            return result.rows.isEmpty
+                ? "It prints nothing. Write what it should."
+                : "Change any line to what it should print."
+        }
+        let off = result.off == 1 ? "1 line is not right yet." : "\(result.off) lines are not right yet."
+        let others =
+            result.others == 1
+            ? " 1 other line changed with it." : " \(result.others) other lines changed with it."
+        return (result.off == 0 ? "It prints this now." : off) + (result.others > 0 ? others : "")
+    }
+
+    /// What the agent does now, in its own words if it has said it.
+    private var sentence: String {
+        if work.lastSaid { return work.said }
+        return work.steps.last?.text ?? work.now
+    }
+
+    // MARK: What was asked
+
     @ViewBuilder private var told: some View {
-        Text(work.asked)
-            .font(.callout)
-            .foregroundStyle(.secondary)
-            .lineLimit(2)
-            .fixedSize(horizontal: false, vertical: true)
-            .help(work.asked)
-            .padding(.bottom, 20)
+        if work.result != nil {
+            Button("Back to the Result", systemImage: "chevron.left") { how = false }
+                .padding(.bottom, 14)
+        }
+        if !work.asked.isEmpty { request }
         if work.phase == .working {
             steps(Array(work.steps.dropLast(work.lastSaid ? 0 : 1)))
             now.padding(.vertical, 14)
         } else {
             if !work.steps.isEmpty { done }
-            if !work.said.isEmpty { answer }
+            if !work.blocks.isEmpty { answer }
         }
         trouble.padding(.top, 8)
         if let file = work.file {
@@ -62,6 +239,16 @@ struct WorkView: View {
             Spacer(minLength: 0)
         }
         outcome.padding(.vertical, 14)
+    }
+
+    private var request: some View {
+        Text(work.asked)
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
+            .help(work.asked)
+            .padding(.bottom, 20)
     }
 
     // MARK: Steps
@@ -91,7 +278,7 @@ struct WorkView: View {
             ForEach(Array(steps.enumerated()), id: \.offset) { _, step in
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Mark(ok: step.ok).frame(width: 16)
-                    Text(Prose.read(step.text))
+                    Text(Prose.line(step.text, theme))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .help(step.text)
@@ -105,15 +292,15 @@ struct WorkView: View {
     /// What the agent does now: its own sentence, and one quiet line of
     /// what goes on meanwhile.
     private var now: some View {
-        let words = work.lastSaid ? work.said : work.steps.last?.text ?? ""
-        return VStack(alignment: .leading, spacing: 10) {
-            Text(Prose.read(words.isEmpty ? work.now : words))
-                .font(.system(size: words.count > 180 ? 16 : 25, weight: .semibold))
-                .lineLimit(words.count > 180 ? 12 : 4)
-                .truncationMode(.head)
-                .fixedSize(horizontal: false, vertical: true)
-                .contentTransition(.opacity)
-                .animation(.easeOut(duration: 0.2), value: work.steps.count)
+        VStack(alignment: .leading, spacing: 10) {
+            if work.lastSaid, sentence.count > 180 {
+                Prose(blocks: work.blocks, following: true)
+            } else {
+                Text(Prose.line(sentence, theme))
+                    .font(.system(size: 25, weight: .semibold))
+                    .lineLimit(4)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 if !work.lastSaid, work.steps.last?.ok == false {
                     Mark(ok: false)
@@ -160,16 +347,11 @@ struct WorkView: View {
     // MARK: What came of it
 
     private var answer: some View {
-        ScrollView {
-            Prose(text: work.said)
-                .font(.system(size: 16))
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .scrollBounceBehavior(.basedOnSize)
-        .frame(maxHeight: work.file == nil ? .infinity : 170)
-        .fixedSize(horizontal: false, vertical: work.file != nil)
-        .layoutPriority(work.file == nil ? 1 : 0)
-        .padding(.bottom, 14)
+        Prose(blocks: work.blocks)
+            .frame(maxHeight: work.file == nil ? .infinity : 240, alignment: .top)
+            .fixedSize(horizontal: false, vertical: work.file != nil)
+            .layoutPriority(work.file == nil ? 1 : 0)
+            .padding(.bottom, 14)
     }
 
     @ViewBuilder private var trouble: some View {
@@ -206,7 +388,7 @@ struct WorkView: View {
                 Button("Discard", action: discard)
                     .help("Leave your project as it is")
                 Button("Keep", action: works.keep)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(ThemedButton(theme: theme, main: true))
                     .help("Put the changes in your project (⌘S)")
             }
         }

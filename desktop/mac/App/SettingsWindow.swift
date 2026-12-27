@@ -29,7 +29,7 @@ private struct Settings: View {
                 picker("Light theme", $appearance.light, dark: false)
                 picker("Dark theme", $appearance.dark, dark: true)
             } footer: {
-                Text("The map uses the one that matches your Mac’s appearance.")
+                Text("Dwim uses the one that matches your Mac’s appearance.")
                     .foregroundStyle(.secondary)
             }
         }

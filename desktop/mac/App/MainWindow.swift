@@ -47,6 +47,9 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
         toolbar.displayMode = .iconOnly
         window.toolbar = toolbar
         window.toolbarStyle = .unified
+        // What is under it has the colours of the theme.
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
         window.center()
         window.setFrameAutosaveName("main")
         present(nil)

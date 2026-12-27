@@ -49,11 +49,13 @@ final class ProjectPane: NSObject, Identifiable {
         panel = NSHostingView(
             rootView: AnyView(
                 AskBox(works: works, leave: { map.window?.makeFirstResponder(map) })
+                    .modifier(ThemedColors(appearance: appearance))
                     .shadow(color: .black.opacity(0.16), radius: 14, y: 5)
                     .padding(EdgeInsets(top: 0, leading: 16, bottom: 16, trailing: 16))))
         work = NSHostingView(
             rootView: WorkView(
-                works: works, card: changed,
+                works: works, card: changed, appearance: appearance,
+                commands: Commands(folder),
                 discard: { NSApp.sendAction(#selector(MainWindow.discardWork(_:)), to: nil, from: nil) },
                 leave: { map.window?.makeFirstResponder(nil) }))
         work.sizingOptions = []

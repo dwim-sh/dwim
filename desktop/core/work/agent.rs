@@ -37,8 +37,9 @@ you make there, and chooses to keep or discard it all once you are done: there i
 commit. The user follows the work by what you say, not by your thoughts or your code. So each \
 time before you use a tool, first write one short sentence, of at most fifteen words, in plain \
 language: what you do now and why. How the step before it came out is shown to the user \
-already. Name what it means for the request rather than commands or line numbers. Files outside the copy cannot be written, but for temporary ones. `swift build` and \
-`swift test` need --disable-sandbox here.";
+already. Name what it means for the request rather than commands or line numbers. Files outside \
+the copy cannot be written, but for temporary ones. `swift build` and `swift test` need \
+--disable-sandbox here.";
 
 /// Longest a turn that is told to stop takes to: the model may be asked
 /// something and not answer. The process ends then, and with it the turn.
@@ -154,6 +155,10 @@ struct Teller<'a> {
     printed: Option<(Instant, String)>,
     /// The command that runs.
     command: String,
+    /// Whether it makes a note to itself.
+    noting: bool,
+    /// Whether it has made one since it last said something.
+    noted: bool,
 }
 
 impl<'a> Teller<'a> {
@@ -162,15 +167,22 @@ impl<'a> Teller<'a> {
             dir,
             printed: None,
             command: String::new(),
+            noting: false,
+            noted: false,
         }
     }
 
     fn tell(&mut self, event: harness::Event) {
         tell(&match event {
             harness::Event::Thought(text) => Event::Thought { text },
+            // What it says after a note does not go on in the same line.
+            harness::Event::Text(text) if std::mem::take(&mut self.noted) => Event::Said {
+                text: format!("\n\n{text}"),
+            },
             harness::Event::Text(text) => Event::Said { text },
             // Its notes to itself are not something it does.
             harness::Event::Call { name, .. } if ["plan", "done"].contains(&name.as_str()) => {
+                self.noting = true;
                 return;
             }
             // What its code does follows, a step at a time.
@@ -217,6 +229,10 @@ impl<'a> Teller<'a> {
                 Event::Printing {
                     line: progress.line,
                 }
+            }
+            harness::Event::Output(_) if std::mem::take(&mut self.noting) => {
+                self.noted = true;
+                return;
             }
             harness::Event::Output(_) => Event::Did,
             harness::Event::Compacting => Event::Loading {

@@ -119,6 +119,13 @@ pub fn code(source: &Source, path: &str) -> Result<Code> {
     })
 }
 
+/// Lines of code that are in no file, in the language of files that end in
+/// `ending`.
+pub fn paint(ending: &str, lines: &[&str]) -> Vec<Vec<(Kind, String)>> {
+    let mut reader = Reader::new(ending);
+    lines.iter().map(|line| reader.read(line)).collect()
+}
+
 /// How a family of languages is written.
 struct Style {
     /// The endings of the names of files written in it.

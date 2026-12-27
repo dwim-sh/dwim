@@ -17,7 +17,7 @@ use std::{
 
 use serde::Serialize;
 
-pub use crate::project::code::{Code, Kind, Line, Mark, code};
+pub use crate::project::code::{Code, Kind, Line, Mark, code, paint};
 use crate::project::{git::Git, languages::Links};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;

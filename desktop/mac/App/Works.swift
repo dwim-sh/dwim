@@ -85,9 +85,29 @@ final class Works {
         write()
     }
 
+    /// Runs `command` to see what it prints.
+    func run(_ command: String) {
+        let command = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !command.isEmpty else { return }
+        mapped = false
+        send(.run(command, of: shown.name))
+        if shown === next {
+            shown.open(command)
+            place()
+        }
+    }
+
+    /// Has the agent make the program print what the user wrote.
+    func want() {
+        guard shown.isEdited, shown.canEdit, let name = shown.name, let text = shown.edited
+        else { return }
+        send(.want(text, of: name))
+        shown.want()
+    }
+
     /// The user has begun to write, so a copy is made ready.
-    func prepare() {
-        guard shown === next, !prepared, !next.draft.isEmpty else { return }
+    func prepare(_ text: String? = nil) {
+        guard shown === next, !prepared, !(text ?? next.draft).isEmpty else { return }
         prepared = true
         send(.prepare)
     }
@@ -97,7 +117,11 @@ final class Works {
         send(.ask(shown.text, about: about, of: shown.name))
         shown.begin()
         (mapped, about) = (false, nil)
-        guard shown === next else { return }
+        if shown === next { place() }
+    }
+
+    /// What was to come is there now, and another is to come.
+    private func place() {
         all.insert(shown, at: 0)
         unnamed.append(shown)
         next = Work()
@@ -136,7 +160,7 @@ final class Works {
         case .work(let note):
             if let work = named(note.id) {
                 work.take(note)
-            } else if note.working, !unnamed.isEmpty {
+            } else if !unnamed.isEmpty {
                 unnamed.removeFirst().take(note)
             } else {
                 let work = Work()
@@ -155,6 +179,10 @@ final class Works {
             onDone?()
         case .step(let name, let at, let step):
             named(name)?.take(step, at: at)
+        case .prose(let name, let blocks):
+            named(name)?.take(blocks)
+        case .result(let name, let result):
+            named(name)?.take(result)
         case .closed(let name, _):
             remove(named(name))
         case .refused(let name, let files):

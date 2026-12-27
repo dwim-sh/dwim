@@ -1,10 +1,12 @@
 import SwiftUI
+import Theme
 
 /// Where the user says what they want.
 struct AskBox: View {
     let works: Works
     /// Gives the keyboard back to what is behind it.
     let leave: () -> Void
+    @Environment(\.theme) private var theme
     @FocusState private var writing: Bool
 
     private var work: Work { works.shown }
@@ -49,10 +51,10 @@ struct AskBox: View {
         .padding(EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 12))
         .contentShape(Rectangle())
         .onTapGesture { writing = true }
-        .background(.regularMaterial, in: shape)
-        .overlay(shape.strokeBorder(.separator))
+        .background(Color(nsColor: theme.color(.part)), in: shape)
+        .overlay(shape.strokeBorder(Color(nsColor: theme.color(.link)).opacity(0.5)))
         .onChange(of: works.calls, initial: true) { old, new in
-            if new > 0 { writing = true }
+            if new > 0, work.phase != .none { writing = true }
         }
     }
 
@@ -62,9 +64,9 @@ struct AskBox: View {
 
     private var prompt: String {
         switch work.phase {
-        case .none: "What do you want to change or know?"
+        case .none: "Or ask for a change, or a question"
         case .working: "Write what comes next"
-        case .waiting: "Ask for more"
+        case .waiting: work.result == nil ? "Ask for more" : "Or say it in words"
         }
     }
 }

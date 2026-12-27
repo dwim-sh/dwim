@@ -7,6 +7,7 @@
 
 pub mod agent;
 mod copy;
+pub mod result;
 pub mod steps;
 
 use std::{
@@ -15,7 +16,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Stdio},
+    process::{Child, ChildStdin, Command, Stdio},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -26,7 +27,10 @@ use serde::{Deserialize, Serialize};
 pub use crate::work::copy::Kept;
 use crate::{
     sys::{self, Writable},
-    work::copy::{Copy, GONE},
+    work::{
+        copy::{Copy, GONE},
+        result::Wanted,
+    },
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -95,6 +99,9 @@ struct Notes {
     /// What the agent said last.
     #[serde(default)]
     said: String,
+    /// What a program should print, if that is what was asked.
+    #[serde(default)]
+    wanted: Option<Wanted>,
     /// The process that has the work open.
     owner: u32,
 }
@@ -105,6 +112,7 @@ pub struct Work {
     name: Option<String>,
     asked: Vec<String>,
     said: String,
+    wanted: Option<Wanted>,
     agent: Option<Running>,
 }
 
@@ -139,6 +147,7 @@ impl Work {
                 name: None,
                 asked: Vec::new(),
                 said: String::new(),
+                wanted: None,
                 agent: None,
             };
             work.note()?;
@@ -183,6 +192,7 @@ impl Work {
                     name: notes.name,
                     asked: notes.asked,
                     said: notes.said,
+                    wanted: notes.wanted,
                     agent: None,
                 };
                 if work.note().is_ok() {
@@ -211,6 +221,31 @@ impl Work {
         let name = name.trim();
         self.name = (!name.is_empty()).then(|| name.to_string());
         self.note()
+    }
+
+    /// What a program is to print, if the user changed what it printed.
+    pub fn wanted(&self) -> Option<&Wanted> {
+        self.wanted.as_ref()
+    }
+
+    /// Asks the agent to have a program print what is `wanted`.
+    pub fn want(
+        &mut self,
+        wanted: Wanted,
+        on_event: impl FnMut(Event) + Send + 'static,
+    ) -> Result<()> {
+        let request = wanted.request();
+        self.name.get_or_insert_with(|| wanted.command.clone());
+        self.wanted = Some(wanted);
+        self.say(&request, on_event)
+    }
+
+    /// What runs `line` in the copy as the user's shell would, as confined
+    /// as the agent is.
+    pub fn shell(&self, line: &str) -> Result<Command> {
+        let mut command = self.confined(Path::new("/bin/sh"))?;
+        command.args(["-c", line]);
+        Ok(command)
     }
 
     /// What the agent said last.
@@ -307,7 +342,8 @@ impl Work {
         Ok(())
     }
 
-    fn start(&self, mut on_event: impl FnMut(Event) + Send + 'static) -> Result<Running> {
+    /// What runs `program` in the copy, able to write only there.
+    fn confined(&self, program: &Path) -> Result<Command> {
         let writable = Writable {
             allowed: vec![self.copy.dir(), self.copy.tmp()],
             denied: vec![
@@ -315,14 +351,20 @@ impl Work {
                 self.copy.home().to_path_buf(),
             ],
         };
-        let mut command = sys::confined(&env::current_exe()?, &writable)?;
+        let mut command = sys::confined(program, &writable)?;
         command
-            .arg("agent")
             .current_dir(self.copy.dir())
             .env("PWD", self.copy.dir())
             .env("TMPDIR", self.copy.tmp())
             // Python would leave its compiled files among the changes.
-            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("PYTHONDONTWRITEBYTECODE", "1");
+        Ok(command)
+    }
+
+    fn start(&self, mut on_event: impl FnMut(Event) + Send + 'static) -> Result<Running> {
+        let mut command = self.confined(&env::current_exe()?)?;
+        command
+            .arg("agent")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -377,6 +419,7 @@ impl Work {
             name: self.name.clone(),
             asked: self.asked.clone(),
             said: self.said.clone(),
+            wanted: self.wanted.clone(),
             ..Notes::new(self.copy.project(), self.copy.base())
         };
         note(self.copy.home(), &notes)
@@ -392,6 +435,7 @@ impl Notes {
             name: None,
             asked: Vec::new(),
             said: String::new(),
+            wanted: None,
             owner: std::process::id(),
         }
     }

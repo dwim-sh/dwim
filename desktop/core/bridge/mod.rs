@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize};
 pub use crate::bridge::serve::serve;
 use crate::{
     project::{Change, Code, Map},
+    prose::Block,
     themes::Theme,
-    work::Event,
+    work::{Event, result::Row},
 };
 
 /// What an app asks of the core. There can be several works in a project
@@ -44,6 +45,15 @@ pub enum Request {
         text: String,
         about: Option<String>,
     },
+    /// Run `command` in the copy that `work` is done in, or in a new one,
+    /// which is shown from then on, and show what it prints.
+    Run {
+        work: Option<String>,
+        command: String,
+    },
+    /// Have the agent change the project until the command that was run for
+    /// `work` prints `text`.
+    Want { work: String, text: String },
     /// Call the work something else.
     Rename { work: String, name: String },
     /// Stop what the agent is doing.
@@ -95,6 +105,24 @@ pub enum Message<'a> {
         text: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         ok: Option<bool>,
+    },
+    /// What the agent said last, to be shown.
+    Prose { work: &'a str, blocks: &'a [Block] },
+    /// What the command that was run for a work prints, next to what it
+    /// should.
+    Result {
+        work: &'a str,
+        command: &'a str,
+        /// Whether it is being run, and this is what it printed before.
+        running: bool,
+        /// Whether it ended as it should.
+        ok: bool,
+        /// Whether the user has said what it should print.
+        wanted: bool,
+        rows: &'a [Row],
+        /// Why it could not be run to its end.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        problem: Option<&'a str>,
     },
     /// The work is over: how many files of the project it changed, if it
     /// was kept.

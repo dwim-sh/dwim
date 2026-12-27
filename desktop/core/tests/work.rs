@@ -48,6 +48,31 @@ fn a_change_reaches_the_project_only_once_kept() {
 }
 
 #[test]
+fn a_result_the_user_changes_comes_true() {
+    let place = Place::new("result");
+    fs::write(place.project().join("say.sh"), "echo one\necho two\n").unwrap();
+    let mut core = Core::start(&place, vec![code("edit('say.sh', 'two', 'three')")]);
+    core.send(json!({"type": "open", "dir": place.project()}));
+    core.until("map");
+    core.send(json!({"type": "run", "command": "sh say.sh"}));
+    let printed = core.until_result();
+    let states = |result: &Value| -> Vec<(String, String)> {
+        let rows = result["rows"].as_array().unwrap().iter();
+        let text = |value: &Value| value.as_str().unwrap().to_string();
+        rows.map(|row| (text(&row["state"]), text(&row["text"])))
+            .collect()
+    };
+    let is = |state: &str, text: &str| (state.to_string(), text.to_string());
+    assert_eq!(states(&printed), [is("same", "one"), is("same", "two")]);
+    core.send(json!({"type": "want", "work": printed["work"], "text": "one\nthree"}));
+    let rows = [is("same", "one"), is("true", "three")];
+    let came_true = (0..8).any(|_| states(&core.until_result()) == rows);
+    assert!(came_true, "it never printed what was wanted");
+    let project = fs::read_to_string(place.project().join("say.sh"));
+    assert_eq!(project.unwrap(), "echo one\necho two\n");
+}
+
+#[test]
 fn a_folder_without_git_is_worked_in_and_left_without_git() {
     let place = Place::new("plain");
     let project = place.project();
@@ -279,6 +304,16 @@ impl Core {
         }
     }
 
+    /// What the command of a work printed, once it has ended.
+    fn until_result(&mut self) -> Value {
+        loop {
+            let result = self.until("result");
+            if result["running"] == false && result["rows"] != json!([]) {
+                return result;
+            }
+        }
+    }
+
     /// The next thing the agent does that is one of `kinds`.
     fn until_event(&mut self, kinds: &[&str]) -> Value {
         loop {
@@ -356,7 +391,10 @@ fn listing() -> String {
 /// that it is done.
 fn reply(body: &[u8], calls: &[Value]) -> String {
     let request: Value = serde_json::from_slice(body).unwrap_or_default();
-    let asked = request["messages"].to_string().contains("Make the file.");
+    let messages = request["messages"].to_string();
+    let asked = ["Make the file.", "sh say.sh"]
+        .iter()
+        .any(|text| messages.contains(text));
     let done = request["messages"].as_array().map_or(0, |messages| {
         messages.iter().filter(|m| m["role"] == "tool").count()
     });

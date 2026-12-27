@@ -29,8 +29,15 @@ final class Work: Identifiable {
     private(set) var thought = ""
     /// The last line that the command it runs has printed.
     private(set) var printed = ""
-    /// What it said last.
+    /// What it said last, as it wrote it, and to be shown.
     private(set) var said = ""
+    private(set) var blocks: [Block] = []
+    /// What the command it is about prints, if it is about one.
+    private(set) var result: Result?
+    /// What the user has made of that, until the agent is asked for it.
+    var edited: String?
+    /// Whether the user edits what is printed though not all has come true.
+    var again = false
     private(set) var stopped = false
     /// What went wrong, if something did.
     private(set) var problem: String?
@@ -53,6 +60,8 @@ final class Work: Identifiable {
     @ObservationIgnored private(set) var places: [String] = []
     /// Whether the last thing it did was to say something.
     private(set) var lastSaid = false
+    /// Whether it did something since it last said what.
+    @ObservationIgnored private var acted = false
     @ObservationIgnored private var thinking = ""
     @ObservationIgnored private var turned = Date.distantPast
     /// The file it changed last.
@@ -85,8 +94,33 @@ final class Work: Identifiable {
         phase = .working
         seen = true
         (said, problem, stopped, lastSaid) = ("", nil, false, false)
+        acted = false
         (steps, thought, thinking, chosen, written) = ([], "", "", nil, nil)
+        (blocks, again) = ([], false)
         turn(to: "Getting ready")
+    }
+
+    /// Whether what is printed can be edited.
+    var canEdit: Bool {
+        guard let result, phase != .working, !result.running else { return false }
+        return again || result.off == 0
+    }
+
+    /// Whether the user has changed what is printed.
+    var isEdited: Bool { edited != nil && edited != result?.printed }
+
+    /// The agent is asked for what the user made of the result.
+    func want() {
+        begin()
+        asked = ""
+        edited = nil
+    }
+
+    /// The first thing done in it is to run a command.
+    func open(_ command: String) {
+        title = command
+        phase = .waiting
+        problem = nil
     }
 
     func stopping() { turn(to: "Stopping") }
@@ -125,6 +159,15 @@ final class Work: Identifiable {
         revision += 1
     }
 
+    func take(_ blocks: [Block]) { self.blocks = blocks }
+
+    func take(_ result: Result) {
+        // What the user has written is about what was printed then.
+        if result.printed != self.result?.printed, !isEdited { edited = nil }
+        self.result = result
+        if result.wanted, phase == .waiting, result.off == 0 { again = false }
+    }
+
     func take(_ step: Taken, at: Int) {
         if at < steps.count { steps[at] = step } else { steps.append(step) }
     }
@@ -143,7 +186,9 @@ final class Work: Identifiable {
     func hear(_ event: AgentEvent) {
         if case .said(let text) = event {
             // What it says before a step is not part of what it says after.
-            if !lastSaid { said = "" }
+            if acted { (said, acted) = ("", false) }
+            // After more thought it goes on, in another paragraph.
+            if !lastSaid, !said.isEmpty { said += "\n\n" }
             said += text
             lastSaid = true
             turn(to: "Writing")
@@ -157,6 +202,7 @@ final class Work: Identifiable {
             turn(to: "Thinking")
             think(text)
         case .doing(let step):
+            acted = true
             turn(to: Self.words(for: step))
             go(to: step.file)
             if step.kind == .write { written = step.file }

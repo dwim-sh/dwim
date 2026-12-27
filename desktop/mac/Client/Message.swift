@@ -12,6 +12,7 @@ public struct Request: Encodable, Sendable {
     /// The work it is about, by the name the core gave it.
     var work: String?
     var name: String?
+    var command: String?
 
     /// Show the project in `folder`, with what changed since a commit.
     public static func open(_ folder: URL, since: String) -> Request {
@@ -23,6 +24,14 @@ public struct Request: Encodable, Sendable {
     /// or file if one is given.
     public static func ask(_ text: String, about: String?, of work: String?) -> Request {
         Request(type: "ask", text: text, about: about, work: work)
+    }
+    /// Run a command for a work, or for a new one, and show what it prints.
+    public static func run(_ command: String, of work: String?) -> Request {
+        Request(type: "run", work: work, command: command)
+    }
+    /// Have the command of a work print `text`.
+    public static func want(_ text: String, of work: String) -> Request {
+        Request(type: "want", text: text, work: work)
     }
     public static func rename(_ work: String, _ name: String) -> Request {
         Request(type: "rename", work: work, name: name)
@@ -52,6 +61,10 @@ public enum Message: Sendable {
     /// A step the agent takes, by its place among those since something was
     /// asked.
     case step(work: String, at: Int, Taken)
+    /// What the agent said last, to be shown.
+    case prose(work: String, [Block])
+    /// What the command of a work prints.
+    case result(work: String, Result)
     /// The work is over: in how many files, if it was kept.
     case closed(work: String, kept: Int?)
     /// The work was not kept: these files changed in the project as well.
@@ -81,6 +94,46 @@ public enum AgentEvent: Sendable, Equatable {
     case did
     case over(stopped: Bool)
     case failed(String)
+}
+
+/// What a command prints, next to what it should.
+public struct Result: Decodable, Sendable, Equatable {
+    public enum State: String, Decodable, Sendable {
+        /// As it was; asked for and printed; asked for and not printed yet;
+        /// still printed; printed though nobody asked for it; and not
+        /// printed any more though nobody asked for that.
+        case same, `true`, wanted, old, new, gone
+    }
+
+    public struct Row: Decodable, Sendable, Equatable {
+        public let state: State
+        public let text: String
+    }
+
+    public let command: String
+    /// Whether it is being run, and these are the rows from before.
+    public let running: Bool
+    /// Whether it ended as it should.
+    public let ok: Bool
+    /// Whether the user has said what it should print.
+    public let wanted: Bool
+    public let rows: [Row]
+    public let problem: String?
+
+    /// What it prints.
+    public var printed: String {
+        shown.map(\.text).joined(separator: "\n")
+    }
+
+    /// The rows that are printed.
+    public var shown: [Row] { rows.filter { $0.state != .wanted && $0.state != .gone } }
+
+    /// How many lines are not as they should be.
+    public var off: Int { rows.count { $0.state == .wanted || $0.state == .old } }
+    /// How many changed that nobody changed.
+    public var others: Int {
+        max(rows.count { $0.state == .new }, rows.count { $0.state == .gone })
+    }
 }
 
 /// A step the agent takes: what it is, in a sentence, and how the last
@@ -113,6 +166,18 @@ extension Message {
     public init?(line: Data) {
         let decoder = JSONDecoder()
         guard let kind = try? decoder.decode(Kind.self, from: line) else { return nil }
+        if kind.type == "prose" {
+            guard let prose = try? decoder.decode(Prose.self, from: line) else { return nil }
+            self = .prose(work: prose.work, prose.blocks)
+            return
+        }
+        if kind.type == "result" {
+            guard let result = try? decoder.decode(Result.self, from: line),
+                let about = try? decoder.decode(About.self, from: line)
+            else { return nil }
+            self = .result(work: about.work, result)
+            return
+        }
         if kind.type == "changed" {
             guard let changes = try? decoder.decode(Changes.self, from: line) else { return nil }
             self = .changed(work: changes.work, files: changes.files)
@@ -152,6 +217,11 @@ extension Message {
     }
 
     private struct Kind: Decodable { let type: String }
+    private struct About: Decodable { let work: String }
+    private struct Prose: Decodable {
+        let work: String
+        let blocks: [Block]
+    }
 
     /// Its files are not the list that others have.
     private struct Changes: Decodable {
