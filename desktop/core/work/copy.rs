@@ -25,7 +25,7 @@ use std::{
 
 use dwim::sys::process;
 
-use crate::{sys, work::Result};
+use crate::{folder::Folder, sys, work::Result};
 
 /// A copy of a project, in a directory with what is kept about it.
 pub struct Copy {
@@ -68,8 +68,8 @@ const RUNS: &str = "100755";
 const FOLDER: &str = "160000";
 
 impl Copy {
-    /// Copies `project`, the top of a git project, into `home`, which is
-    /// made for it.
+    /// Copies `project`, the top of a git project or a folder in none, into
+    /// `home`, which is made for it.
     pub fn make(project: &Path, home: &Path) -> Result<Self> {
         let project = project.canonicalize()?;
         fs::create_dir_all(home.join("copy"))?;
@@ -80,9 +80,14 @@ impl Copy {
             home: home.canonicalize()?,
             base: String::new(),
         };
-        sys::clone_dir(&copy.project, &copy.dir())?;
-        copy.own_git()?;
-        copy.open_ledger()?;
+        match Folder::open(&copy.project)? {
+            Some(folder) => copy.copy_folder(&folder)?,
+            None => {
+                sys::clone_dir(&copy.project, &copy.dir())?;
+                copy.own_git()?;
+                copy.open_ledger()?;
+            }
+        }
         copy.base = copy.record(&copy.dir(), "index")?;
         Ok(copy)
     }
@@ -176,6 +181,59 @@ impl Copy {
         let gone = self.home.with_file_name(gone);
         fs::rename(&self.home, &gone)?;
         delete(&gone)
+    }
+
+    /// Copies a folder that is not in git, and makes the ledger from what
+    /// is recorded of it. The folders at its top that are hidden and passed
+    /// over can have a million files, so the copy has links to them: the
+    /// agent can read what is there, and cannot write it.
+    fn copy_folder(&self, folder: &Folder) -> Result<()> {
+        let recorded = folder.record()?;
+        let mut passed_over = fs::read(folder.git().join("info/exclude"))?;
+        fs::create_dir(self.dir())?;
+        for entry in fs::read_dir(&self.project)? {
+            let entry = entry?;
+            let (name, kind) = (entry.file_name(), entry.file_type()?);
+            let to = self.dir().join(&name);
+            let hidden = name.as_bytes().starts_with(b".");
+            if kind.is_symlink() {
+                symlink(fs::read_link(entry.path())?, to)?;
+            } else if kind.is_dir() && hidden && folder.passes_over(&name)? {
+                symlink(entry.path(), to)?;
+                // A rule for a folder is not one for a link.
+                passed_over.push(b'/');
+                for &byte in name.as_bytes() {
+                    if b"*?[\\ ".contains(&byte) {
+                        passed_over.push(b'\\');
+                    }
+                    passed_over.push(byte);
+                }
+                passed_over.push(b'\n');
+            } else if kind.is_dir() || kind.is_file() {
+                sys::clone_dir(&entry.path(), &to)?;
+            }
+        }
+
+        let ledger = self.ledger();
+        run(Command::new("git")
+            .args(["init", "-q", "--bare", "--template="])
+            .arg(&ledger))?;
+        // A file of the copy is another one on the disk, but has the time
+        // and size of the one that was recorded, and is not read again.
+        for (key, value) in [("core.checkStat", "minimal"), ("core.trustctime", "false")] {
+            run(self.git(&self.dir(), "index").args(["config", key, value]))?;
+        }
+        fs::create_dir_all(ledger.join("info"))?;
+        fs::write(ledger.join("info/exclude"), passed_over)?;
+        let mut objects = folder
+            .git()
+            .join("objects")
+            .into_os_string()
+            .into_encoded_bytes();
+        objects.push(b'\n');
+        fs::write(ledger.join("objects/info/alternates"), objects)?;
+        fs::copy(recorded, ledger.join("index"))?;
+        Ok(())
     }
 
     /// Gives the copy a git directory that is only its own. A worktree's

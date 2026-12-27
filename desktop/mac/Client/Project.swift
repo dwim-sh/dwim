@@ -6,13 +6,16 @@ public struct Project: Decodable, Sendable {
     public let name: String
     public let parts: [Part]
     public let links: [Link]
+    /// Whether it is in git, so that what changed since a commit is known.
+    public let tracked: Bool?
     /// How many files git has that are gone from the disk.
     public let missing: Int
 
-    public init(name: String, parts: [Part], links: [Link], missing: Int = 0) {
+    public init(name: String, parts: [Part], links: [Link], tracked: Bool? = nil, missing: Int = 0) {
         self.name = name
         self.parts = parts
         self.links = links
+        self.tracked = tracked
         self.missing = missing
     }
 

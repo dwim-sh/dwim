@@ -121,7 +121,7 @@ impl Work {
         format!("{:x}", now.unwrap_or_default().as_micros())
     }
 
-    /// Copies `project`, the top of a git project, for a work in it, called
+    /// Copies `project`, the top of a git project or a folder in none, for a work in it, called
     /// `id`. Works are kept in `works`.
     pub fn new(project: &Path, works: &Path, id: &str) -> Result<Self> {
         let home = works.join(id);
@@ -259,9 +259,14 @@ impl Work {
             .is_none_or(|agent| !matches!(agent.child.try_wait(), Ok(None)))
         {
             if !self.asked.is_empty() {
+                let look = if self.dir().join(".git").exists() {
+                    "`git status` and `git diff` show what the files have now."
+                } else {
+                    "Look at the files for what they have now."
+                };
                 message = format!(
                     "Work was begun here on what is below, in a conversation that is gone. \
-                     `git status` and `git diff` show what the files have now.\n\n{}\n\n\
+                     {look}\n\n{}\n\n\
                      Now the user asks:\n\n{text}",
                     self.asked.join("\n\n")
                 );

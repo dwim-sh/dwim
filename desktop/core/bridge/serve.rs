@@ -12,6 +12,7 @@ use std::{
 
 use crate::{
     bridge::{Message, Request, maps::Maps},
+    folder::Folder,
     project::{self, Source},
     work::{self, Event, Kept, Kind, Work},
 };
@@ -186,6 +187,11 @@ impl Bridge {
             ledger: None,
         };
         source.dir = source.root()?;
+        if let Some(folder) = Folder::open(&source.dir)? {
+            // For the first copy not to wait for it. One that needs it says
+            // why it failed.
+            thread::spawn(move || folder.record().map_err(|e| e.to_string()));
+        }
         self.forget();
         let left = Work::unfinished(&source.dir, &self.works);
         self.source = Some(source);

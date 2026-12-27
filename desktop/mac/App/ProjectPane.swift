@@ -194,6 +194,7 @@ final class ProjectPane: NSObject, Identifiable {
 
     private static func summary(_ project: Project) -> String {
         let (files, change) = project.change
+        if project.tracked == false { return "Not in git" }
         let missing = project.missing > 0 ? " · \(project.missing) files missing from disk" : ""
         if files == 0 { return "No changes" + missing }
         let count = files == 1 ? "1 file changed" : "\(files) files changed"

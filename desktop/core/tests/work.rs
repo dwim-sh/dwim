@@ -48,6 +48,39 @@ fn a_change_reaches_the_project_only_once_kept() {
 }
 
 #[test]
+fn a_folder_without_git_is_worked_in_and_left_without_git() {
+    let place = Place::new("plain");
+    let project = place.project();
+    fs::remove_dir_all(project.join(".git")).unwrap();
+    fs::create_dir(project.join(".runs")).unwrap();
+    fs::write(project.join(".runs/log"), "a run\n").unwrap();
+    let mut core = Core::start(
+        &place,
+        vec![
+            code("write('made.txt', read('.runs/log'))"),
+            code("open('.runs/log', 'w')"),
+        ],
+    );
+    core.send(json!({"type": "open", "dir": project}));
+    let map = core.until("map");
+    assert_eq!(map["tracked"], false);
+    assert_eq!(changed(&map), [""; 0]);
+    core.send(json!({"type": "ask", "text": "Make the file."}));
+    let over = core.until_event(&["over", "failed"]);
+    assert_eq!(over["type"], "over", "{over}");
+    let map = core.until("map");
+    assert_eq!(changed(&map), ["made.txt"], "{map}");
+    core.send(json!({"type": "keep", "work": map["work"]}));
+    assert_eq!(core.until("closed")["kept"], 1);
+    assert!(project.join("made.txt").exists());
+    assert_eq!(
+        fs::read_to_string(project.join(".runs/log")).unwrap(),
+        "a run\n"
+    );
+    assert!(!project.join(".git").exists());
+}
+
+#[test]
 fn work_is_there_after_the_app_was_quit_and_gone_once_discarded() {
     let place = Place::new("left");
     let calls = || {

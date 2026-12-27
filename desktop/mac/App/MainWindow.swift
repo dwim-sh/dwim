@@ -177,7 +177,7 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
             rootView: ContentUnavailableView {
                 Label("Open a Project", systemImage: "folder")
             } description: {
-                Text("Choose a folder that is in git.")
+                Text("Choose the folder with your code.")
             } actions: {
                 Button("Open…") {
                     NSApp.sendAction(#selector(AppDelegate.openProject(_:)), to: nil, from: nil)

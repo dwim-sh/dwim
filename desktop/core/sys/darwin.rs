@@ -38,7 +38,7 @@ const DOWNLOADS: &[&str] = &[
 pub const NETWORK_HINT: &str = ". If it is running, see that Dwim is allowed in \
     System Settings › Privacy & Security › Local Network";
 
-/// Copies the directory `from` to `to`, which is on the same disk, at once
+/// Copies the directory or file `from` to `to`, which is on the same disk, at once
 /// and taking no room: the two share their blocks until one is written.
 /// On another disk it is copied in full.
 pub fn clone_dir(from: &Path, to: &Path) -> io::Result<()> {

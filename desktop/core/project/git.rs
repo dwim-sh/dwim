@@ -10,25 +10,37 @@ use std::{
     thread,
 };
 
-use crate::project::{Change, Result, languages};
+use crate::{
+    folder::Folder,
+    project::{Change, Result, languages},
+};
 
-/// A project in git.
+/// A project, as git sees it.
 pub struct Git {
     root: PathBuf,
     /// The git directory that knows the project, where that is not its own.
     ledger: Option<PathBuf>,
+    /// Whether the project is in git. One that is not has files, and
+    /// nothing they were before.
+    has_history: bool,
 }
 
 impl Git {
-    /// The project `dir` is in.
+    /// The project `dir` is in, or `dir` itself if that is not in git.
     pub fn open(dir: &Path) -> Result<Self> {
+        if let Some(folder) = Folder::open(dir)? {
+            return Ok(Self {
+                root: folder.dir().to_path_buf(),
+                ledger: Some(folder.git().to_path_buf()),
+                has_history: false,
+            });
+        }
         let mut git = Self {
             root: dir.to_path_buf(),
             ledger: None,
+            has_history: true,
         };
-        let root = git
-            .run(&["rev-parse", "--show-toplevel"])
-            .map_err(|_| format!("{} is not in a git project", dir.display()))?;
+        let root = git.run(&["rev-parse", "--show-toplevel"])?;
         git.root = PathBuf::from(root.trim_end_matches('\n'));
         Ok(git)
     }
@@ -39,7 +51,13 @@ impl Git {
         Self {
             root: root.to_path_buf(),
             ledger: Some(ledger.to_path_buf()),
+            has_history: true,
         }
+    }
+
+    /// Whether there is anything to compare the files with.
+    pub fn has_history(&self) -> bool {
+        self.has_history
     }
 
     /// The project's directory.
@@ -80,6 +98,9 @@ impl Git {
         since: &str,
         files: &BTreeMap<String, String>,
     ) -> Result<BTreeMap<String, Change>> {
+        if !self.has_history {
+            return Ok(BTreeMap::new());
+        }
         let listed = self.run(&["diff", "--numstat", "-z", "-M", since, "--"])?;
         let mut changes = BTreeMap::new();
         let mut fields = listed.split('\0');
@@ -120,6 +141,9 @@ impl Git {
     /// each line after a `+`, a `-` or a space. Nothing if git sees no
     /// change in it.
     pub fn diff(&self, since: &str, path: &str) -> Result<Option<String>> {
+        if !self.has_history {
+            return Ok(None);
+        }
         let whole = format!("-U{}", u32::MAX / 4);
         let args = ["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
         let mut args = args.to_vec();
@@ -132,9 +156,9 @@ impl Git {
             .map(|(_, lines)| lines.to_string()))
     }
 
-    /// Whether git has the file at `path`.
+    /// Whether the file at `path` is not a new one.
     pub fn has(&self, path: &str) -> Result<bool> {
-        Ok(!self.run(&["ls-files", "-z", "--", path])?.is_empty())
+        Ok(!self.has_history || !self.run(&["ls-files", "-z", "--", path])?.is_empty())
     }
 
     /// The files of the commit `at` whose paths are `wanted`.
@@ -206,6 +230,11 @@ impl Git {
             command
                 .env("GIT_DIR", ledger)
                 .env("GIT_WORK_TREE", &self.root);
+            if !self.has_history {
+                // There is no such file: what was recorded for copies is
+                // not what the folder has now.
+                command.env("GIT_INDEX_FILE", ledger.join("no-index"));
+            }
         }
         command
             .args(["--no-optional-locks", "--literal-pathspecs"])

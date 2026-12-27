@@ -29,6 +29,8 @@ pub struct Map {
     pub name: String,
     pub parts: Vec<Part>,
     pub links: Vec<Link>,
+    /// Whether it is in git, so that what changed since a commit is known.
+    pub tracked: bool,
     /// How many files git has that are gone from the disk.
     pub missing: usize,
 }
@@ -122,19 +124,27 @@ pub fn map(source: &Source, last: Option<&Map>) -> Result<Map> {
     // Files that git has and the disk has not, though no one told git.
     let mut gone = BTreeSet::new();
     for path in git.files()? {
-        match fs::read(git.root().join(&path)) {
-            Ok(bytes) => {
-                if languages::is_code(&path) {
-                    files.insert(path, String::from_utf8_lossy(&bytes).into_owned());
-                }
-            }
+        let full = git.root().join(&path);
+        let there = if languages::is_code(&path) {
+            fs::read(full).map(|bytes| {
+                files.insert(path.clone(), String::from_utf8_lossy(&bytes).into_owned());
+            })
+        } else {
+            fs::metadata(full).map(drop)
+        };
+        match there {
+            Ok(()) => {}
             // In a copy it is the agent that removed them: a change.
             Err(_) if source.ledger.is_some() => {}
             Err(_) => drop(gone.insert(path)),
         }
     }
     let changes = git.changes(since, &files)?;
-    let before = git.read(since, languages::has_links)?;
+    let before = if git.has_history() {
+        git.read(since, languages::has_links)?
+    } else {
+        BTreeMap::new()
+    };
 
     let lines = |text: &str| text.lines().count();
     let sizes: BTreeMap<&str, usize> = files
@@ -159,7 +169,7 @@ pub fn map(source: &Source, last: Option<&Map>) -> Result<Map> {
     let links: Vec<Link> = languages::links(&files, &folders)
         .into_iter()
         .map(|(from, to)| Link {
-            new: !old.contains(&(from.clone(), to.clone())),
+            new: git.has_history() && !old.contains(&(from.clone(), to.clone())),
             from,
             to,
         })
@@ -207,6 +217,7 @@ pub fn map(source: &Source, last: Option<&Map>) -> Result<Map> {
             .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
         parts,
         links,
+        tracked: git.has_history(),
         missing: gone.len(),
     })
 }
