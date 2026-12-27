@@ -21,9 +21,12 @@ final class Work: Identifiable {
     var title = ""
     private(set) var phase = Phase.none
     private(set) var asked = ""
-    /// What the agent does now, in a few words, and since when it is at it.
+    /// What the agent does now, in a few words.
     private(set) var now = ""
-    private(set) var since = Date.now
+    /// The steps it has taken since it was asked. The last one goes on.
+    private(set) var steps: [Taken] = []
+    /// A sentence of what it thinks, which stays long enough to be read.
+    private(set) var thought = ""
     /// The last line that the command it runs has printed.
     private(set) var printed = ""
     /// What it said last.
@@ -33,6 +36,10 @@ final class Work: Identifiable {
     private(set) var problem: String?
     /// What changed, by the paths of the files.
     private(set) var changes: [String: Change] = [:]
+    /// Goes up when what is in the files may have changed.
+    private(set) var revision = 0
+    /// The changed file the user chose to look at.
+    var chosen: String?
     /// Whether the user has seen it since the agent was done.
     var seen = true
 
@@ -44,10 +51,24 @@ final class Work: Identifiable {
     /// The file or folder the agent is at, and those it was at.
     @ObservationIgnored private(set) var place: String?
     @ObservationIgnored private(set) var places: [String] = []
-    @ObservationIgnored private var lastSaid = false
+    /// Whether the last thing it did was to say something.
+    private(set) var lastSaid = false
+    @ObservationIgnored private var thinking = ""
+    @ObservationIgnored private var turned = Date.distantPast
+    /// The file it changed last.
+    private var written: String?
 
     var changed: (files: Int, change: Change) {
         (changes.count, changes.values.reduce(Change(added: 0, removed: 0), +))
+    }
+
+    /// The changed file to show: the one the user chose, or the agent
+    /// changed last, or where most is changed.
+    var file: String? {
+        for path in [chosen, written] {
+            if let path, changes[path] != nil { return path }
+        }
+        return changes.max { ($0.value.added, $1.key) < ($1.value.added, $0.key) }?.key
     }
 
     var canAsk: Bool {
@@ -64,6 +85,7 @@ final class Work: Identifiable {
         phase = .working
         seen = true
         (said, problem, stopped, lastSaid) = ("", nil, false, false)
+        (steps, thought, thinking, chosen, written) = ([], "", "", nil, nil)
         turn(to: "Getting ready")
     }
 
@@ -95,9 +117,17 @@ final class Work: Identifiable {
         self.map = map
         // The files that differ in the project itself are not a work's.
         changes = map.parts.flatMap(\.files).reduce(into: [:]) { $0[$1.id] = $1.change }
+        revision += 1
     }
 
-    func take(_ changes: [String: Change]) { self.changes = changes }
+    func take(_ changes: [String: Change]) {
+        self.changes = changes
+        revision += 1
+    }
+
+    func take(_ step: Taken, at: Int) {
+        if at < steps.count { steps[at] = step } else { steps.append(step) }
+    }
 
     func refuse(_ files: [String]) {
         problem =
@@ -122,10 +152,14 @@ final class Work: Identifiable {
         lastSaid = false
         switch event {
         case .loading(let text): turn(to: text)
-        case .ready, .did, .thought: turn(to: "Thinking")
+        case .ready, .did: turn(to: "Thinking")
+        case .thought(let text):
+            turn(to: "Thinking")
+            think(text)
         case .doing(let step):
             turn(to: Self.words(for: step))
             go(to: step.file)
+            if step.kind == .write { written = step.file }
         case .printing(let line): printed = line
         case .over(let stopped):
             self.stopped = stopped
@@ -151,8 +185,27 @@ final class Work: Identifiable {
     private func turn(to words: String) {
         guard now != words else { return }
         now = words
-        since = .now
-        printed = ""
+        (printed, thought, thinking) = ("", "", "")
+    }
+
+    /// Shows the last whole sentence of what it thinks, and the next one
+    /// only when there was time to read it.
+    private func think(_ text: String) {
+        thinking = String((thinking + text).suffix(600))
+        guard turned.timeIntervalSinceNow < -3 else { return }
+        let ends = thinking.indices.filter { at in
+            let after = thinking.index(after: at)
+            return thinking[at].isNewline
+                || (".?!".contains(thinking[at]) && after < thinking.endIndex
+                    && thinking[after].isWhitespace)
+        }
+        guard ends.count > 1 else { return }
+        let sentence = thinking[thinking.index(after: ends[ends.count - 2])...ends[ends.count - 1]]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // Neither a piece of code nor the number of a list.
+        guard sentence.count > 40, sentence.last == "." else { return }
+        thought = sentence
+        turned = .now
     }
 
     static func words(for step: Step) -> String {

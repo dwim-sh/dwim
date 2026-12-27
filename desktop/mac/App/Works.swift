@@ -15,8 +15,8 @@ final class Works {
     private(set) var next: Work
     /// The part, file or lines selected, which what is asked is about.
     var about: String?
-    /// Whether what is in a file is being read.
-    var reading = false
+    /// Whether the map is shown, and not the work.
+    var mapped = false
     /// Goes up when the user wants to write.
     private(set) var calls = 0
 
@@ -80,6 +80,7 @@ final class Works {
 
     /// Goes to where something new is asked for.
     func new() {
+        mapped = false
         show(nil)
         write()
     }
@@ -95,6 +96,7 @@ final class Works {
         guard shown.canAsk else { return }
         send(.ask(shown.text, about: about, of: shown.name))
         shown.begin()
+        (mapped, about) = (false, nil)
         guard shown === next else { return }
         all.insert(shown, at: 0)
         unnamed.append(shown)
@@ -151,6 +153,8 @@ final class Works {
             guard work.phase == .waiting, !work.seen else { return }
             if work === shown { work.seen = true }
             onDone?()
+        case .step(let name, let at, let step):
+            named(name)?.take(step, at: at)
         case .closed(let name, _):
             remove(named(name))
         case .refused(let name, let files):

@@ -87,6 +87,15 @@ pub enum Message<'a> {
     },
     /// What the agent of a work does.
     Agent { work: &'a str, event: &'a Event },
+    /// A step the agent takes, by its place among those since something
+    /// was asked: what it is, and how the last command of it ended.
+    Step {
+        work: &'a str,
+        at: usize,
+        text: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ok: Option<bool>,
+    },
     /// The work is over: how many files of the project it changed, if it
     /// was kept.
     Closed { work: &'a str, kept: Option<usize> },

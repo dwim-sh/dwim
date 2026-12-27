@@ -1,8 +1,18 @@
 import AppKit
 import Client
+import Code
 import Map
 import Observation
 import Theme
+
+/// What can be drawn in any theme.
+@MainActor
+protocol Themed: AnyObject {
+    func use(_ theme: Theme)
+}
+
+extension MapView: Themed {}
+extension CodeCard: Themed {}
 
 /// The themes, and which one is used when the Mac is light and dark.
 @MainActor @Observable
@@ -14,10 +24,10 @@ final class Appearance {
     var dark: String {
         didSet { keep(dark, "darkTheme") }
     }
-    @ObservationIgnored private var maps: [Weak] = []
+    @ObservationIgnored private var views: [Weak] = []
     @ObservationIgnored private var watch: NSKeyValueObservation?
 
-    private struct Weak { weak var map: MapView? }
+    private struct Weak { weak var view: (any Themed)? }
 
     init(core: Core) {
         let kept = UserDefaults.standard
@@ -37,11 +47,11 @@ final class Appearance {
         themes.filter { $0.dark == nil || $0.dark == dark }
     }
 
-    /// Keeps `map` in the theme that is chosen.
-    func follow(_ map: MapView) {
-        maps.removeAll { $0.map == nil }
-        maps.append(Weak(map: map))
-        map.use(current)
+    /// Keeps `view` in the theme that is chosen.
+    func follow(_ view: any Themed) {
+        views.removeAll { $0.view == nil }
+        views.append(Weak(view: view))
+        view.use(current)
     }
 
     private var current: Theme {
@@ -51,7 +61,7 @@ final class Appearance {
     }
 
     private func apply() {
-        maps.forEach { $0.map?.use(current) }
+        views.forEach { $0.view?.use(current) }
     }
 
     private func keep(_ name: String, _ key: String) {

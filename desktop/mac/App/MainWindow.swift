@@ -127,12 +127,16 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
     /// Puts the map of `pane` in the window, or how to open a project.
     private func present(_ pane: ProjectPane?) {
         projects.shown = pane
-        let view = pane?.map ?? empty
+        let view = pane?.view ?? empty
         middle.subviews.forEach { $0.removeFromSuperview() }
         view.frame = middle.bounds
         view.autoresizingMask = [.width, .height]
         middle.addSubview(view)
-        window.makeFirstResponder(pane?.map)
+        if pane?.works.mapped == true {
+            window.makeFirstResponder(pane?.map)
+        } else {
+            pane?.works.write()
+        }
         title()
     }
 
@@ -191,6 +195,7 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
     private var works: Works? { projects.shown?.works }
 
     @objc func reload(_ sender: Any?) { projects.shown?.look(again: true) }
+    @objc func toggleMap(_ sender: Any?) { works?.mapped.toggle() }
     @objc func showAll(_ sender: Any?) { projects.shown?.map.showAll(sender) }
     @objc func write(_ sender: Any?) { works?.write() }
     @objc func newWork(_ sender: Any?) { works?.new() }
@@ -229,6 +234,7 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
         return switch item.action {
         case #selector(goToProject(_:)):
             projects.all.indices.contains(item.tag)
+        case #selector(showAll(_:)): pane.works.mapped
         case #selector(stopWork(_:)): work.phase == .working
         case #selector(keepWork(_:)): work.phase == .waiting && work.changed.files > 0
         case #selector(discardWork(_:)): work.phase == .waiting
@@ -239,11 +245,11 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
 
     // MARK: Toolbar
 
-    private static let fit = NSToolbarItem.Identifier("fit")
+    private static let map = NSToolbarItem.Identifier("map")
     private static let add = NSToolbarItem.Identifier("add")
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.toggleSidebar, .flexibleSpace, Self.add, .sidebarTrackingSeparator, .flexibleSpace, Self.fit]
+        [.toggleSidebar, .flexibleSpace, Self.add, .sidebarTrackingSeparator, .flexibleSpace, Self.map]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -272,13 +278,13 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
         }
         let item = NSToolbarItem(itemIdentifier: id)
         item.isBordered = true
-        item.label = "Show All"
-        item.toolTip = "Show all of the project (⌘0)"
+        item.label = "Map"
+        item.toolTip = "Show or hide the map (⇧⌘M)"
         item.image = NSImage(
-            systemSymbolName: "arrow.up.left.and.down.right.and.arrow.up.right.and.down.left",
+            systemSymbolName: "map",
             accessibilityDescription: item.label)
         item.target = self
-        item.action = #selector(showAll(_:))
+        item.action = #selector(toggleMap(_:))
         return item
     }
 }

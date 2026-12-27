@@ -53,6 +53,9 @@ enum MainMenu {
                     [.command, .control]),
                 item("Reload", #selector(MainWindow.reload(_:)), "r"),
                 .separator(),
+                item(
+                    "Show or Hide Map", #selector(MainWindow.toggleMap(_:)), "M",
+                    [.command, .shift]),
                 item("Show All", #selector(MainWindow.showAll(_:)), "0"),
                 item("Zoom In", #selector(MapView.zoomIn(_:)), "+"),
                 item("Zoom Out", #selector(MapView.zoomOut(_:)), "-"),

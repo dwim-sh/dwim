@@ -23,6 +23,7 @@ final class Measure {
 
     static func run(in window: ProjectPane, into pictures: String?) {
         _ = started
+        window.works.mapped = true
         window.onShown = { project in
             let shown = CACurrentMediaTime() - started
             print(String(format: "map on screen after %.2f s", shown))

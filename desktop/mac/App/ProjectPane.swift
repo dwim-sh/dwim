@@ -8,6 +8,8 @@ import SwiftUI
 /// answers for it. It goes on while another project is shown.
 @MainActor
 final class ProjectPane: NSObject, Identifiable {
+    /// The map and the work, of which one is seen.
+    let view = NSView()
     let map: MapView
     let works: Works
     let look: ProjectLook
@@ -15,8 +17,11 @@ final class ProjectPane: NSObject, Identifiable {
     private let agent = AgentLayer()
     private let shared = SharedLayer()
     private let code = CodeCard()
+    /// The code in the work, where that on the map is another.
+    private let changed = CodeCard()
     private let connection: Connection
-    private let panel: NSHostingView<WorkPanel>
+    private let panel: NSHostingView<AnyView>
+    private let work: NSHostingView<WorkView>
     /// Told when the project is on the screen.
     var onShown: ((Project) -> Void)?
 
@@ -27,6 +32,8 @@ final class ProjectPane: NSObject, Identifiable {
     /// What is shown of it, in a line.
     private(set) var subtitle = ""
     private var isOpen = true
+    /// The room at the bottom of the map that is for asking.
+    private static let room: CGFloat = 76
 
     init(_ folder: URL, core: Core, appearance: Appearance) {
         self.folder = folder
@@ -40,22 +47,38 @@ final class ProjectPane: NSObject, Identifiable {
         self.works = works
         let map = map
         panel = NSHostingView(
-            rootView: WorkPanel(
-                works: works,
+            rootView: AnyView(
+                AskBox(works: works, leave: { map.window?.makeFirstResponder(map) })
+                    .shadow(color: .black.opacity(0.16), radius: 14, y: 5)
+                    .padding(EdgeInsets(top: 0, leading: 16, bottom: 16, trailing: 16))))
+        work = NSHostingView(
+            rootView: WorkView(
+                works: works, card: changed,
                 discard: { NSApp.sendAction(#selector(MainWindow.discardWork(_:)), to: nil, from: nil) },
-                leave: { map.window?.makeFirstResponder(map) }))
+                leave: { map.window?.makeFirstResponder(nil) }))
+        work.sizingOptions = []
         super.init()
         lay(panel)
-        makeRoom()
+        map.covered = Self.room
+        for view in [map, work] {
+            view.frame = self.view.bounds
+            view.autoresizingMask = [.width, .height]
+            self.view.addSubview(view)
+        }
+        turn()
         works.onShow = { [weak self] in self?.showWork() }
         works.onDone = { NSApp.requestUserAttention(.informationalRequest) }
         watch()
         map.onSelect = { [weak self] _ in self?.select() }
         map.content = code
         code.onNeed = { connection.send(.code($0)) }
-        code.onOpen = { [weak self] in self?.works.reading = $0 }
+        changed.onNeed = { connection.send(.code($0)) }
+        changed.onSelect = { [weak self] file, lines in
+            self?.works.about = lines.map { Self.place($0, of: file) }
+        }
         code.onSelect = { [weak self] file, lines in self?.select(lines, of: file) }
         appearance.follow(map)
+        appearance.follow(changed)
         Task { [weak self] in
             for await message in connection.messages { self?.hear(message) }
             // A project that is closed has hung up itself.
@@ -87,36 +110,42 @@ final class ProjectPane: NSObject, Identifiable {
         map.refresh()
     }
 
-    /// Leaves the panel the room it needs, which is more once something was
-    /// asked, and moves the map out of it if all of the map is shown.
-    private func makeRoom() {
-        let room = withObservationTracking {
-            works.shown.phase == .none ? WorkPanel.height : WorkPanel.told
+    /// Shows the map, or the work, whichever is to be seen.
+    private func turn() {
+        let mapped = withObservationTracking {
+            works.mapped
         } onChange: { [weak self] in
-            Task { @MainActor in self?.makeRoom() }
+            Task { @MainActor in self?.turn() }
         }
-        guard room != map.covered else { return }
-        map.covered = room
-        if map.fitted { map.showAll(nil) }
+        work.isHidden = mapped
+        map.isHidden = !mapped
+        if mapped { map.window?.makeFirstResponder(map) } else { works.write() }
+        name()
     }
 
     /// Shows the map of another work: the one it had at once, and the one
     /// it has now when the core has read it.
     private func showWork() {
         if let project = works.shown.map { show(project) }
-        if works.shown.phase != .none {
-            subtitle = works.shown.title
-            onTitle?()
-        }
+        name()
         follow()
         select()
     }
 
+    /// Says beside the project's name what is not said in the window.
+    private func name() {
+        let work = works.shown
+        if work.phase == .none {
+            subtitle = work.map.map(Self.summary) ?? ""
+        } else {
+            subtitle = works.mapped ? work.title : ""
+        }
+        onTitle?()
+    }
+
     private func show(_ project: Project) {
         map.show(project)
-        let work = works.shown
-        subtitle = work.phase == .none ? Self.summary(project) : work.title
-        onTitle?()
+        name()
     }
 
     /// Puts the panel at the bottom of the map, as tall as it needs to be.
@@ -138,7 +167,7 @@ final class ProjectPane: NSObject, Identifiable {
             wide,
             panel.widthAnchor.constraint(
                 lessThanOrEqualTo: map.safeAreaLayoutGuide.widthAnchor),
-            panel.widthAnchor.constraint(lessThanOrEqualToConstant: WorkPanel.width + 32),
+            panel.widthAnchor.constraint(lessThanOrEqualToConstant: 700 + 32),
             panel.centerXAnchor.constraint(equalTo: map.safeAreaLayoutGuide.centerXAnchor),
             panel.bottomAnchor.constraint(equalTo: map.bottomAnchor),
             panel.topAnchor.constraint(
@@ -163,6 +192,7 @@ final class ProjectPane: NSObject, Identifiable {
             onShown = nil
         case .code(let code):
             self.code.show(code)
+            changed.show(code)
         case .agent(let work, .doing), .agent(let work, .over), .agent(let work, .failed):
             if work == works.shown.name { follow() }
         case .failed("open", _, let reason):
@@ -187,8 +217,11 @@ final class ProjectPane: NSObject, Identifiable {
     /// and else about what is selected on the map.
     private func select(_ lines: ClosedRange<Int>?, of file: String) {
         guard let lines else { return select() }
-        works.about =
-            lines.count == 1
+        works.about = Self.place(lines, of: file)
+    }
+
+    private static func place(_ lines: ClosedRange<Int>, of file: String) -> String {
+        lines.count == 1
             ? "\(file):\(lines.lowerBound)" : "\(file):\(lines.lowerBound)-\(lines.upperBound)"
     }
 
@@ -202,8 +235,10 @@ final class ProjectPane: NSObject, Identifiable {
     }
 
     /// Whether what is in a file is shown, and going between its changes.
-    var isReading: Bool { !code.isHidden }
-    func goToChange(forward: Bool) { code.goToChange(forward: forward) }
+    var isReading: Bool { works.mapped ? !code.isHidden : works.shown.file != nil }
+    func goToChange(forward: Bool) {
+        (works.mapped ? code : changed).goToChange(forward: forward)
+    }
 }
 
 /// What the app was started with.

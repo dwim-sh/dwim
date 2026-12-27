@@ -49,6 +49,9 @@ public enum Message: Sendable {
     /// There is a work that is neither kept nor discarded.
     case work(WorkNote)
     case agent(work: String, AgentEvent)
+    /// A step the agent takes, by its place among those since something was
+    /// asked.
+    case step(work: String, at: Int, Taken)
     /// The work is over: in how many files, if it was kept.
     case closed(work: String, kept: Int?)
     /// The work was not kept: these files changed in the project as well.
@@ -78,6 +81,13 @@ public enum AgentEvent: Sendable, Equatable {
     case did
     case over(stopped: Bool)
     case failed(String)
+}
+
+/// A step the agent takes: what it is, in a sentence, and how the last
+/// command of it ended, if one did.
+public struct Taken: Sendable, Equatable {
+    public let text: String
+    public let ok: Bool?
 }
 
 /// Something the agent does with a tool.
@@ -126,6 +136,10 @@ extension Message {
         case "agent":
             guard let event = fields.event?.event else { return nil }
             self = .agent(work: fields.work ?? "", event)
+        case "step":
+            self = .step(
+                work: fields.work ?? "", at: fields.at ?? 0,
+                Taken(text: fields.text ?? "", ok: fields.ok))
         case "closed":
             self = .closed(work: fields.work ?? "", kept: fields.kept)
         case "refused":
@@ -154,6 +168,9 @@ extension Message {
         let said: String?
         let working: Bool?
         let event: Event?
+        let at: Int?
+        let text: String?
+        let ok: Bool?
         let kept: Int?
         let files: [String]?
         let to: String?

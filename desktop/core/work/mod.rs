@@ -7,6 +7,7 @@
 
 pub mod agent;
 mod copy;
+pub mod steps;
 
 use std::{
     env,
@@ -51,6 +52,9 @@ pub enum Event {
     },
     /// The last line that the command it runs has printed.
     Printing { line: String },
+    /// The command it ran has ended, and whether as it should. Not told of
+    /// one that only looks at something or for it.
+    Ran { ok: bool },
     /// It is done with what it started on.
     Did,
     /// It is done with what it was asked, or was stopped.

@@ -46,10 +46,9 @@ final class Rehearsal {
         guard !window.works.isWorking else { return }
         switch window.works.shown.phase {
         case .working: break
-        // Looks into what changed most first.
         case .waiting where looked < 4:
             looked += 1
-            if looked == 1 { enter() }
+            window.works.mapped = looked == 2 || looked == 3
         case .waiting where !closing:
             closing = true
             if keep { window.works.keep() } else { window.works.discard(window.works.shown) }
@@ -57,26 +56,20 @@ final class Rehearsal {
         case .waiting where window.works.shown.problem == nil: break
         case .none where !window.works.all.isEmpty:
             (looked, closing) = (0, false)
-            window.map.showAll(nil)
             window.works.show(window.works.all[0])
         case .waiting, .none:
             NSApp.terminate(nil)
         }
     }
 
-    private func enter() {
-        let files = window.map.project?.parts.flatMap(\.files) ?? []
-        let most = files.max { $0.change?.added ?? -1 < $1.change?.added ?? -1 }
-        if let most, most.change != nil { window.map.go(to: most.id) }
-    }
-
     private func look() {
         if let pictures {
-            Picture.take(of: window.map, to: pictures.appending(path: "\(100 + count).png"))
+            Picture.take(of: window.view, to: pictures.appending(path: "\(100 + count).png"))
         }
         count += 1
         for work in window.works.all {
-            print(count, work.phase, work.now, work.changed.files, work.problem ?? "")
+            print(count, work.phase, work.now, work.changed.files, work.problem ?? "",
+                work.steps.map { "\($0.ok.map { $0 ? "+" : "x" } ?? ".") \($0.text)" })
         }
     }
 }

@@ -34,7 +34,10 @@ use crate::{
 /// What the agent is told of where it works.
 const WHERE: &str = "You work in a copy of the user's project. The user sees every change \
 you make there, and chooses to keep or discard it all once you are done: there is no need to \
-commit. Files outside the copy cannot be written, but for temporary ones. `swift build` and \
+commit. The user follows the work by what you say, not by your thoughts or your code. So each \
+time before you use a tool, first write one short sentence, of at most fifteen words, in plain \
+language: what you do now and why. How the step before it came out is shown to the user \
+already. Name what it means for the request rather than commands or line numbers. Files outside the copy cannot be written, but for temporary ones. `swift build` and \
 `swift test` need --disable-sandbox here.";
 
 /// Longest a turn that is told to stop takes to: the model may be asked
@@ -149,11 +152,17 @@ struct Teller<'a> {
     dir: &'a Path,
     /// The last line of a command that was told, and when.
     printed: Option<(Instant, String)>,
+    /// The command that runs.
+    command: String,
 }
 
 impl<'a> Teller<'a> {
     fn new(dir: &'a Path) -> Self {
-        Self { dir, printed: None }
+        Self {
+            dir,
+            printed: None,
+            command: String::new(),
+        }
     }
 
     fn tell(&mut self, event: harness::Event) {
@@ -179,11 +188,24 @@ impl<'a> Teller<'a> {
                 name,
                 detail,
                 arguments,
-            } => Event::Doing {
-                kind: kind(&name),
-                what: detail,
-                file: self.file(&arguments),
-            },
+            } => {
+                self.command = arguments["command"].as_str().unwrap_or_default().into();
+                Event::Doing {
+                    kind: kind(&name),
+                    what: self.shorter(&detail),
+                    file: self.file(&arguments),
+                }
+            }
+            harness::Event::Stepped { name, output } => {
+                let ended = output.trim_end().rsplit_once("[exit code ");
+                let Some((_, code)) = ended.filter(|_| name == "bash") else {
+                    return;
+                };
+                if only_looks(&self.command) {
+                    return;
+                }
+                Event::Ran { ok: code == "0]" }
+            }
             harness::Event::Progress(progress) => {
                 let told = self.printed.as_ref().is_some_and(|(when, line)| {
                     when.elapsed() < PRINTING || *line == progress.line
@@ -204,6 +226,13 @@ impl<'a> Teller<'a> {
         });
     }
 
+    /// `text` with the paths in it as they are in the project.
+    fn shorter(&self, text: &str) -> String {
+        let dir = self.dir.to_string_lossy();
+        text.replace(&format!("{dir}/"), "")
+            .replace(&format!(" in {dir}"), "")
+    }
+
     /// The file or folder a call is about, by its path in the project.
     fn file(&self, arguments: &Value) -> Option<String> {
         let path = self.dir.join(arguments.get("path")?.as_str()?);
@@ -211,6 +240,23 @@ impl<'a> Teller<'a> {
         let inside = inside.trim_start_matches("./").trim_end_matches('/');
         (!inside.is_empty() && inside != ".").then(|| inside.to_string())
     }
+}
+
+/// Whether how `command` ends says nothing of the work: it only reads, or a
+/// part of it looks for something, which fails when there is nothing to
+/// find.
+fn only_looks(command: &str) -> bool {
+    const LOOK: [&str; 7] = ["grep", "rg", "diff", "test", "[", "find", "which"];
+    const READ: [&str; 9] = [
+        "cat", "head", "tail", "ls", "sed", "wc", "sort", "echo", "cd",
+    ];
+    let parts: Vec<&str> = command.split(['|', ';', '&', '\n']).collect();
+    let mut names = parts
+        .iter()
+        .filter_map(|part| part.split_whitespace().next())
+        .filter(|name| !name.starts_with(|c: char| c.is_ascii_digit()));
+    names.clone().any(|name| LOOK.contains(&name))
+        || names.all(|name| READ.contains(&name) || name == "git")
 }
 
 fn kind(tool: &str) -> Kind {
@@ -247,4 +293,23 @@ fn end() {
     // SAFETY: raise only sends this process a signal, whose handler, if a
     // command has run, stops what the command started.
     unsafe { libc::raise(libc::SIGTERM) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_search_that_finds_nothing_is_not_told_as_failed_work() {
+        for command in [
+            "git status | head; grep -rn folders . 2>/dev/null | head",
+            "cargo test 2>&1 | grep FAILED",
+            "git diff --stat; cat a.rs",
+        ] {
+            assert!(only_looks(command), "{command}");
+        }
+        for command in ["cargo test 2>&1 | tail -20", "cargo fmt --check && make"] {
+            assert!(!only_looks(command), "{command}");
+        }
+    }
 }

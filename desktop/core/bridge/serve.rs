@@ -14,7 +14,7 @@ use crate::{
     bridge::{Message, Request, maps::Maps},
     folder::Folder,
     project::{self, Source},
-    work::{self, Event, Kept, Kind, Work},
+    work::{self, Event, Kept, Kind, Work, steps::Steps},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -45,6 +45,8 @@ struct Job {
     said: String,
     /// Whether what it did last was to say something.
     saying: bool,
+    /// What it did since something was asked.
+    steps: Steps,
 }
 
 enum State {
@@ -249,6 +251,9 @@ impl Bridge {
         self.work(id)?.say(text, move |event| {
             let _ = inputs.send(Input::Did(to.clone(), event));
         })?;
+        if let Some(job) = self.jobs.get_mut(id) {
+            job.steps = Steps::default();
+        }
         self.tell(id, true);
         Ok(())
     }
@@ -318,6 +323,14 @@ impl Bridge {
             return;
         };
         send(&Message::Agent { work: id, event });
+        if let Some((at, step)) = job.steps.hear(event) {
+            send(&Message::Step {
+                work: id,
+                at,
+                text: step.text.trim(),
+                ok: step.ok,
+            });
+        }
         let changes = matches!(job.doing, Some(Kind::Run | Kind::Write | Kind::Other));
         let mut look = false;
         match event {
@@ -455,6 +468,7 @@ impl Job {
             looked: Instant::now(),
             said: String::new(),
             saying: false,
+            steps: Steps::default(),
         }
     }
 }
