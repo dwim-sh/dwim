@@ -54,8 +54,8 @@ final class Rehearsal {
         look()
         let work = window.works.shown
         if edits.count > 1 {
-            guard work.canEdit, let printed = work.result?.printed else { return }
-            work.edited = printed.replacingOccurrences(of: edits[0], with: edits[1])
+            guard work.canEdit else { return }
+            type(edits[1], over: edits[0])
             edits = []
             return
         }
@@ -77,6 +77,22 @@ final class Rehearsal {
         case .waiting, .none:
             NSApp.terminate(nil)
         }
+    }
+
+    /// Types in the result as the keyboard does, a letter at a time.
+    private func type(_ new: String, over old: String) {
+        func texts(in view: NSView) -> [NSTextView] {
+            ((view as? NSTextView).map { [$0] } ?? []) + view.subviews.flatMap(texts)
+        }
+        let found = texts(in: window.view).first { $0.isEditable && $0.string.contains(old) }
+        guard let found else { return print("nowhere to type") }
+        found.window?.makeFirstResponder(found)
+        found.setSelectedRange((found.string as NSString).range(of: old))
+        for letter in new {
+            found.insertText(String(letter), replacementRange: found.selectedRange())
+            RunLoop.main.run(until: .now + 0.03)
+        }
+        print("typed, and the cursor is at", found.selectedRange().location)
     }
 
     private func look() {
