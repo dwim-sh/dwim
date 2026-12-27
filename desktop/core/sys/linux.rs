@@ -4,6 +4,9 @@ use std::{io, path::Path, process::Command};
 
 use crate::sys::Writable;
 
+/// Nothing here keeps a program from the network without saying so.
+pub const NETWORK_HINT: &str = "";
+
 /// Copies the directory `from` to `to`, sharing what the file system can.
 pub fn clone_dir(from: &Path, to: &Path) -> io::Result<()> {
     let status = Command::new("cp")

@@ -21,7 +21,7 @@ final class Measure {
     private var path: [Camera] = []
     private static let leg = 1.2
 
-    static func run(in window: ProjectWindow, into pictures: String?) {
+    static func run(in window: ProjectPane, into pictures: String?) {
         _ = started
         window.onShown = { project in
             let shown = CACurrentMediaTime() - started

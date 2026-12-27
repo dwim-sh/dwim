@@ -28,10 +28,13 @@ enum MainMenu {
         add(
             "File", to: menu,
             [
-                item("New", #selector(ProjectWindow.newWork(_:)), "n"),
+                item("New Request", #selector(MainWindow.newWork(_:)), "n"),
                 item("Open…", #selector(AppDelegate.openProject(_:)), "o", target: delegate),
                 .separator(),
-                item("Close", #selector(NSWindow.performClose(_:)), "w"),
+                item(
+                    "Close Project", #selector(MainWindow.closeProject(_:)), "W",
+                    [.command, .shift]),
+                item("Close Window", #selector(NSWindow.performClose(_:)), "w"),
             ])
         add(
             "Edit", to: menu,
@@ -48,14 +51,14 @@ enum MainMenu {
                     "Show or Hide Sidebar",
                     #selector(NSSplitViewController.toggleSidebar(_:)), "s",
                     [.command, .control]),
-                item("Reload", #selector(ProjectWindow.reload(_:)), "r"),
+                item("Reload", #selector(MainWindow.reload(_:)), "r"),
                 .separator(),
-                item("Show All", #selector(MapView.showAll(_:)), "0"),
+                item("Show All", #selector(MainWindow.showAll(_:)), "0"),
                 item("Zoom In", #selector(MapView.zoomIn(_:)), "+"),
                 item("Zoom Out", #selector(MapView.zoomOut(_:)), "-"),
                 .separator(),
-                item("Next Change", #selector(ProjectWindow.nextChange(_:)), "]"),
-                item("Previous Change", #selector(ProjectWindow.previousChange(_:)), "["),
+                item("Next Change", #selector(MainWindow.nextChange(_:)), "]"),
+                item("Previous Change", #selector(MainWindow.previousChange(_:)), "["),
                 .separator(),
                 item(
                     "Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f",
@@ -64,25 +67,32 @@ enum MainMenu {
         add(
             "Work", to: menu,
             [
-                item("Ask", #selector(ProjectWindow.write(_:)), "k"),
+                item("Ask", #selector(MainWindow.write(_:)), "k"),
                 item(
-                    "Next", #selector(ProjectWindow.nextWork(_:)), "\u{F701}",
+                    "Next", #selector(MainWindow.nextWork(_:)), "\u{F701}",
                     [.command, .option]),
                 item(
-                    "Previous", #selector(ProjectWindow.previousWork(_:)), "\u{F700}",
+                    "Previous", #selector(MainWindow.previousWork(_:)), "\u{F700}",
                     [.command, .option]),
                 .separator(),
-                item("Stop", #selector(ProjectWindow.stopWork(_:)), "."),
+                item("Stop", #selector(MainWindow.stopWork(_:)), "."),
                 .separator(),
-                item("Keep Changes", #selector(ProjectWindow.keepWork(_:)), "s"),
-                item("Discard Changes…", #selector(ProjectWindow.discardWork(_:)), "\u{8}"),
+                item("Keep Changes", #selector(MainWindow.keepWork(_:)), "s"),
+                item("Discard Changes…", #selector(MainWindow.discardWork(_:)), "\u{8}"),
             ])
         NSApp.windowsMenu = add(
             "Window", to: menu,
             [
                 item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"),
                 item("Zoom", #selector(NSWindow.performZoom(_:))),
-            ])
+                .separator(),
+            ]
+                + (0..<9).map { at in
+                    let item = item(
+                        "Project \(at + 1)", #selector(MainWindow.goToProject(_:)), "\(at + 1)")
+                    item.tag = at
+                    return item
+                })
         return menu
     }
 

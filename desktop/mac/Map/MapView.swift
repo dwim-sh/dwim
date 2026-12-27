@@ -114,18 +114,26 @@ public final class MapView: NSView {
     /// The camera that shows all of the project.
     private var whole: Camera {
         guard let project, !project.parts.isEmpty else { return Camera(center: .zero, scale: 1) }
-        return camera(showing: Geometry.bounds(of: project), margin: 36, most: 2)
+        return camera(showing: Geometry.bounds(of: project), margin: 28, most: 2)
     }
 
     /// The camera that shows `rect` in the middle of what the toolbar
     /// leaves, no larger than `most`.
     public func camera(showing rect: CGRect, margin: CGFloat, most: CGFloat = 40) -> Camera {
-        let top = safeAreaInsets.top
-        let size = CGSize(width: bounds.width, height: bounds.height - top - covered)
-        var camera = Camera(showing: rect, in: size, margin: margin)
+        var camera = Camera(showing: rect, in: room.size, margin: margin)
         camera.scale = min(camera.scale, most)
-        camera.center.y -= (top - covered) / 2 / camera.scale
+        camera.center.x -= (room.midX - bounds.midX) / camera.scale
+        camera.center.y -= (room.midY - bounds.midY) / camera.scale
         return camera
+    }
+
+    /// What nothing is over: the toolbar, the sidebar or the panel.
+    private var room: CGRect {
+        let insets = safeAreaInsets
+        return CGRect(
+            x: insets.left, y: insets.top,
+            width: max(bounds.width - insets.left - insets.right, 1),
+            height: max(bounds.height - insets.top - covered, 1))
     }
 
     private var scales: ClosedRange<CGFloat> { whole.scale * 0.5...max(whole.scale * 0.5, 40) }
@@ -220,7 +228,8 @@ public final class MapView: NSView {
         labels.begin()
         labels.pixels = window?.backingScaleFactor ?? 2
         let view = Viewport(
-            camera: camera, size: bounds.size, top: safeAreaInsets.top, labels: labels)
+            camera: camera, size: bounds.size, top: safeAreaInsets.top, left: safeAreaInsets.left,
+            labels: labels)
         let transform = camera.transform(in: bounds.size)
         without {
             for layer in layers {
@@ -252,9 +261,7 @@ public final class MapView: NSView {
     /// view: over the file, and wide enough to read.
     private func showContent() {
         guard let content, let project else { return }
-        let room = CGRect(
-            x: 0, y: safeAreaInsets.top, width: bounds.width,
-            height: bounds.height - safeAreaInsets.top - covered)
+        let room = room
         let toward = journey?.to ?? camera
         let middle = toward.world(CGPoint(x: room.midX, y: room.midY), in: bounds.size)
         var tile = CGRect.null
@@ -278,7 +285,7 @@ public final class MapView: NSView {
         var frame = tile.intersection(room.insetBy(dx: 16, dy: 12))
         let width = min(max(frame.width, 820), room.width - 32)
         let height = min(max(frame.height, 420), room.height - 24)
-        frame.origin.x = min(max(frame.midX - width / 2, 16), room.maxX - 16 - width)
+        frame.origin.x = min(max(frame.midX - width / 2, room.minX + 16), room.maxX - 16 - width)
         frame.origin.y = min(max(frame.midY - height / 2, room.minY + 12), room.maxY - 12 - height)
         frame.size = CGSize(width: width, height: height)
         content.frame = frame.integral

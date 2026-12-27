@@ -54,6 +54,11 @@ final class Works {
 
     // MARK: Asked by the user
 
+    /// Has the map of what is shown read again.
+    func reread() {
+        if shown === next || shown.name != nil { send(.show(shown.name)) }
+    }
+
     func write() { calls += 1 }
 
     /// Shows `work`, or the project.

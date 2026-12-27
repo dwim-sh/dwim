@@ -71,8 +71,9 @@ public final class PartsLayer: MapLayer {
     /// The part's name, above it; at the top of the view while the part
     /// goes past it.
     private func title(_ at: Int, _ place: CGRect, _ view: Viewport) {
-        let room = place.width + 34 * view.camera.scale
-        let whole = view.labels.width(parts[at].name, .title) <= room
+        let room = place.width + 24 * view.camera.scale
+        // The room between two parts, which the larger name is not to leave.
+        let whole = 30 * view.camera.scale >= 20 && view.labels.width(parts[at].name, .title) <= room
         let style = whole ? Labels.Style.title : .smallTitle
         guard let name = view.labels.cut(parts[at].name, style, to: room) else {
             titles[at].isHidden = true
@@ -81,7 +82,7 @@ public final class PartsLayer: MapLayer {
         let above = place.minY - (style == .title ? 20 : 15)
         view.labels.put(
             name, style, text, in: titles[at],
-            at: CGPoint(x: max(place.minX + 1, 12), y: min(max(above, view.top + 4), place.maxY)))
+            at: CGPoint(x: max(place.minX + 1, view.left + 12), y: min(max(above, view.top + 4), place.maxY)))
     }
 
     /// The names of the files that have the room for them.

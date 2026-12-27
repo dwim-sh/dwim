@@ -5,11 +5,15 @@ use std::cmp::Reverse;
 
 use crate::project::{File, Link, Part};
 
-/// Least room between two parts.
-const GAP: f64 = 44.0;
+/// Least room between two parts, which has the name of the lower one.
+const GAP: f64 = 30.0;
+
+/// How much further apart two parts are for being one over the other. What
+/// a window has left for the map is about twice as wide as it is tall.
+const TALL: f64 = 2.2;
 
 /// How finely places for a part are tried.
-const STEP: f64 = 22.0;
+const STEP: f64 = 15.0;
 
 /// Places the `parts` and the files in them. A part or a file that is in
 /// `last` stays where it was.
@@ -68,9 +72,9 @@ fn stay(files: &mut [File], last: &[File]) {
     }
 }
 
-/// Gives each part that does not stay `still` a place, the largest first: of the places clear of the
-/// parts before it, the one closest to the parts it is linked to and to
-/// the middle.
+/// Gives each part that does not stay `still` a place, the largest first:
+/// of the places clear of the parts before it, the one closest to the
+/// parts it is linked to and to the middle.
 fn place(parts: &mut [Part], links: &[Link], still: impl Fn(&Part) -> bool) {
     let (stay, mut order): (Vec<usize>, Vec<usize>) =
         (0..parts.len()).partition(|&at| still(&parts[at]));
@@ -101,8 +105,7 @@ fn place(parts: &mut [Part], links: &[Link], still: impl Fn(&Part) -> bool) {
             for column in -steps..=steps {
                 let (x, y) = (column as f64 * STEP, row as f64 * STEP);
                 let frame = [x - w / 2.0, y - h / 2.0, w, h];
-                // A window is wider than it is tall, and so is the map.
-                let away = |(u, v): (f64, f64)| (x - u).hypot((y - v) * 1.4);
+                let away = |(u, v): (f64, f64)| (x - u).hypot((y - v) * TALL);
                 let cost = away((0.0, 0.0)) + friends.iter().map(|f| away(*f)).sum::<f64>() * 0.4;
                 if best.is_none_or(|(least, _)| cost < least)
                     && placed.iter().all(|(_, other)| clear(&frame, other))

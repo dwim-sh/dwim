@@ -2,20 +2,20 @@ import AppKit
 import Client
 
 /// `Dwim --rehearse FOLDER TEXT PICTURES [keep]` asks the agent for `TEXT`
-/// as a user would, for several things at once if ` || ` is between them, leaves a picture of the window every second in the
-/// folder for them, or none if that is `-`, keeps the changes or discards
-/// them, and quits. Pictures take more time than all the rest.
+/// as a user would, for several things at once if ` || ` is between them,
+/// leaves a picture of the window every second in the folder for them, or
+/// none if that is `-`, keeps the changes or discards them, and quits.
 @MainActor
 final class Rehearsal {
     private static var running: Rehearsal?
-    private let window: ProjectWindow
+    private let window: ProjectPane
     private let pictures: URL?
     private let keep: Bool
     private var count = 0
     private var closing = false
     private var looked = 0
 
-    static func run(in window: ProjectWindow, _ arguments: [String]) {
+    static func run(in window: ProjectPane, _ arguments: [String]) {
         guard arguments.count > 1 else { return }
         window.onShown = { _ in
             let rehearsal = Rehearsal(
@@ -35,7 +35,7 @@ final class Rehearsal {
         }
     }
 
-    private init(_ window: ProjectWindow, into pictures: URL?, keep: Bool) {
+    private init(_ window: ProjectPane, into pictures: URL?, keep: Bool) {
         self.window = window
         self.pictures = pictures
         self.keep = keep
@@ -72,7 +72,7 @@ final class Rehearsal {
 
     private func look() {
         if let pictures {
-            Picture.take(of: window.map, with: window.list.flatMap(Picture.table), to: pictures.appending(path: "\(100 + count).png"))
+            Picture.take(of: window.map, to: pictures.appending(path: "\(100 + count).png"))
         }
         count += 1
         for work in window.works.all {
@@ -81,39 +81,29 @@ final class Rehearsal {
     }
 }
 
-/// A picture of the window a view is in.
+/// A picture of the window a view is in, as it is on the screen. An app may
+/// take one of its own windows without being allowed to record the screen.
 @MainActor
 enum Picture {
-    /// The table in `view`, which is what of a list can be drawn.
-    static func table(in view: NSView) -> NSView? {
-        view as? NSTableView ?? view.subviews.lazy.compactMap(table).first
-    }
+    private typealias Take = @convention(c) (CGRect, UInt32, UInt32, UInt32) ->
+        Unmanaged<CGImage>?
 
-    /// The glass that a sidebar is on comes out white, so it is drawn again
-    /// from `side` alone.
-    static func take(of view: NSView, with side: NSView? = nil, to file: URL) {
-        guard let frame = view.window?.contentView?.superview,
-            let bitmap = frame.bitmapImageRepForCachingDisplay(in: frame.bounds)
+    /// Swift no longer knows the function, which is there all the same: what
+    /// has come in its place asks to record all of the screen.
+    private static let take: Take? = {
+        let all = UnsafeMutableRawPointer(bitPattern: -2)
+        return dlsym(all, "CGWindowListCreateImage").map { unsafeBitCast($0, to: Take.self) }
+    }()
+
+    static func take(of view: NSView, to file: URL) {
+        guard let window = view.window else { return }
+        let only = CGWindowListOption.optionIncludingWindow.rawValue
+        let sharp = CGWindowImageOption([.boundsIgnoreFraming, .bestResolution]).rawValue
+        guard
+            let image = take?(.null, only, UInt32(window.windowNumber), sharp)?
+                .takeRetainedValue()
         else { return }
-        frame.cacheDisplay(in: frame.bounds, to: bitmap)
-        if let side, side.window != nil,
-            let list = side.bitmapImageRepForCachingDisplay(in: side.bounds)
-        {
-            side.effectiveAppearance.performAsCurrentDrawingAppearance {
-                side.cacheDisplay(in: side.bounds, to: list)
-            }
-            NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
-            var place = side.convert(side.bounds, to: frame)
-            if frame.isFlipped { place.origin.y = frame.bounds.height - place.maxY }
-            side.effectiveAppearance.performAsCurrentDrawingAppearance {
-                NSColor.windowBackgroundColor.setFill()
-                place.fill()
-            }
-            list.draw(in: place, from: .zero, operation: .sourceOver, fraction: 1,
-                respectFlipped: false, hints: nil)
-            NSGraphicsContext.restoreGraphicsState()
-        }
+        let bitmap = NSBitmapImageRep(cgImage: image)
         try? bitmap.representation(using: .png, properties: [:])?.write(to: file)
     }
 }

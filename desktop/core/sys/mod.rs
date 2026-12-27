@@ -1,6 +1,6 @@
 //! What is asked of the operating system: a directory copied without
 //! copying what is in it, and a program kept from writing outside the
-//! directories it is given. A module for each system, with the same
+//! directories it is given; and what may keep it from the network. A module for each system, with the same
 //! functions.
 
 #[cfg(target_vendor = "apple")]
@@ -9,9 +9,9 @@ mod darwin;
 mod linux;
 
 #[cfg(target_vendor = "apple")]
-pub use darwin::{clone_dir, confined};
+pub use darwin::{NETWORK_HINT, clone_dir, confined};
 #[cfg(not(target_vendor = "apple"))]
-pub use linux::{clone_dir, confined};
+pub use linux::{NETWORK_HINT, clone_dir, confined};
 
 use std::path::PathBuf;
 

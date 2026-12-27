@@ -26,7 +26,10 @@ use dwim::{
 };
 use serde_json::Value;
 
-use crate::work::{Event, Kind, Order};
+use crate::{
+    sys,
+    work::{Event, Kind, Order},
+};
 
 /// What the agent is told of where it works.
 const WHERE: &str = "You work in a copy of the user's project. The user sees every change \
@@ -103,7 +106,14 @@ fn open(dir: &Path) -> Result<dwim::agent::Agent, Box<dyn Error>> {
     settings.instructions = Some(WHERE.to_string());
     session::follow_server(&mut settings);
     if let Some(served) = settings.served.as_ref().filter(|served| !served.answered) {
-        return Err(format!("the model’s server at {} does not answer", served.base).into());
+        let base = &served.base;
+        let near = ["://localhost", "://127.", "://[::1]"];
+        let hint = if near.iter().any(|host| base.contains(host)) {
+            ""
+        } else {
+            sys::NETWORK_HINT
+        };
+        return Err(format!("the model’s server at {base} does not answer{hint}").into());
     }
     let last = Mutex::new(String::new());
     session::load(&settings, Transcript::none(), move |status| {

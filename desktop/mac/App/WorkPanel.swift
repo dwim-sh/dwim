@@ -18,13 +18,14 @@ struct WorkPanel: View {
     /// The room it takes when there is nothing to tell.
     static let height: CGFloat = 76
     /// The room it takes at most, unless all of an answer is unfolded.
-    static let told: CGFloat = 236
+    static let told: CGFloat = 200
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if work.phase != .none || work.problem != nil {
                 VStack(alignment: .leading, spacing: 10) {
-                    if work.phase != .none { request }
+                    // The window and the list have what was asked first.
+                    if work.phase != .none, work.asked != work.title { request }
                     if !work.said.isEmpty {
                         if work.phase == .waiting, !unfolded { folded } else { reply }
                     }
@@ -62,7 +63,7 @@ struct WorkPanel: View {
     private var request: some View {
         Text(work.asked)
             .font(.headline)
-            .lineLimit(2)
+            .lineLimit(1)
             .help(work.asked)
     }
 

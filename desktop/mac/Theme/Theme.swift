@@ -30,9 +30,9 @@ public struct Theme: Sendable, Equatable {
 
     private static func systemColor(_ role: Role) -> NSColor {
         switch role {
-        case .background: gray(light: 0.89, dark: 0.11)
-        case .part: gray(light: 1, dark: 0.17)
-        case .file: gray(light: 0.94, dark: 0.25)
+        case .background: gray(light: 0.87, dark: 0.10)
+        case .part: gray(light: 1, dark: 0.19)
+        case .file: gray(light: 0.91, dark: 0.31)
         case .text: .labelColor
         case .quiet: .secondaryLabelColor
         case .link: .tertiaryLabelColor

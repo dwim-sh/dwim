@@ -23,20 +23,24 @@ enum Projects {
     /// The colour of the project in `folder`, by its place in the list: one
     /// that the fewest others have, unless the user chose it.
     static func color(of folder: URL) -> Int {
-        var all = kept.dictionary(forKey: "projectColors") as? [String: Int] ?? [:]
+        var all = colorsKept
         if let color = all[path(folder)], colors.indices.contains(color) { return color }
         let color = colors.indices.min { one, other in
             all.values.count { $0 == one } < all.values.count { $0 == other }
         }
         all[path(folder)] = color
-        if remembers { kept.set(all, forKey: "projectColors") }
+        colorsKept = all
         return color ?? 0
     }
 
+    private static var colorsKept =
+        kept.dictionary(forKey: "projectColors") as? [String: Int] ?? [:]
+    {
+        didSet { if remembers { kept.set(colorsKept, forKey: "projectColors") } }
+    }
+
     static func setColor(_ color: Int, of folder: URL) {
-        var all = kept.dictionary(forKey: "projectColors") as? [String: Int] ?? [:]
-        all[path(folder)] = color
-        kept.set(all, forKey: "projectColors")
+        colorsKept[path(folder)] = color
     }
 
     static func path(_ folder: URL) -> String {

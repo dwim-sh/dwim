@@ -32,6 +32,12 @@ const DOWNLOADS: &[&str] = &[
     "Library/pnpm/store",
 ];
 
+/// What to look at when another computer does not answer: the system asks
+/// the user once whether an app may reach them, and fails without saying
+/// that this is why.
+pub const NETWORK_HINT: &str = ". If it is running, see that Dwim is allowed in \
+    System Settings › Privacy & Security › Local Network";
+
 /// Copies the directory `from` to `to`, which is on the same disk, at once
 /// and taking no room: the two share their blocks until one is written.
 /// On another disk it is copied in full.

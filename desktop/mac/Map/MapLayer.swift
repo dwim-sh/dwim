@@ -55,6 +55,8 @@ public struct Viewport {
     public let size: CGSize
     /// The room at the top that the toolbar is over.
     public let top: CGFloat
+    /// The room at the left that the sidebar is over.
+    public let left: CGFloat
     public let labels: Labels
 
     public func screen(_ rect: CGRect) -> CGRect {
@@ -69,7 +71,7 @@ public struct Viewport {
     /// How much the files of a part that is `width` wide in the view show:
     /// 0 when it is too small for them, 1 when they are plain to see.
     public static func files(inWidth width: CGFloat) -> CGFloat {
-        min(max((width - 50) / 60, 0), 1)
+        min(max((width - 30) / 30, 0), 1)
     }
 }
 

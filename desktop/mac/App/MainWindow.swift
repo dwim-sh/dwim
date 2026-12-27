@@ -1,0 +1,284 @@
+import AppKit
+import Client
+import Map
+import Observation
+import SwiftUI
+
+/// The projects that are open, and the one that is shown.
+@MainActor @Observable
+final class OpenProjects {
+    var all: [ProjectPane] = []
+    var shown: ProjectPane?
+}
+
+/// The window: all the projects and their works on the left, and the map
+/// of the one that is shown, which goes on under them.
+@MainActor
+final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuItemValidation {
+    private let projects = OpenProjects()
+    private let core: Core
+    private let appearance: Appearance
+    private let window: NSWindow
+    private let middle = NSView()
+    private var side: NSSplitViewItem?
+    /// Whether the list was hidden because the window became small.
+    private var tucked = false
+    private var isSmall = false
+    /// The width of a window that has room for the list and the map.
+    private static let roomy: CGFloat = 760
+    private lazy var empty = invitation()
+
+    init(core: Core, appearance: Appearance) {
+        self.core = core
+        self.appearance = appearance
+        window = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: 1180, height: 760),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered, defer: false)
+        super.init()
+        window.isReleasedWhenClosed = false
+        window.tabbingMode = .disallowed
+        window.minSize = CGSize(width: 560, height: 400)
+        window.contentViewController = split()
+        window.setContentSize(CGSize(width: 1180, height: 760))
+        window.delegate = self
+        let toolbar = NSToolbar(identifier: "main")
+        toolbar.delegate = self
+        toolbar.displayMode = .iconOnly
+        window.toolbar = toolbar
+        window.toolbarStyle = .unified
+        window.center()
+        window.setFrameAutosaveName("main")
+        present(nil)
+        fitList()
+    }
+
+    private func split() -> NSSplitViewController {
+        let split = NSSplitViewController()
+        let list = NSHostingController(
+            rootView: Sidebar(
+                projects: projects,
+                show: { [weak self] in self?.show($0, $1) },
+                discard: { [weak self] in self?.discard($0, in: $1) },
+                close: { [weak self] in self?.close($0) },
+                moved: { [weak self] in self?.remember() }))
+        list.sizingOptions = []
+        let side = NSSplitViewItem(sidebarWithViewController: list)
+        self.side = side
+        side.minimumThickness = 200
+        side.maximumThickness = 320
+        side.preferredThicknessFraction = 0.18
+        let controller = NSViewController()
+        controller.view = middle
+        let item = NSSplitViewItem(viewController: controller)
+        if #available(macOS 26.0, *) { item.automaticallyAdjustsSafeAreaInsets = true }
+        split.addSplitViewItem(side)
+        split.addSplitViewItem(item)
+        split.splitView.autosaveName = "main"
+        return split
+    }
+
+    // MARK: Projects
+
+    func show() { window.makeKeyAndOrderFront(nil) }
+
+    /// Opens the project in `folder`, or goes to it if it is open.
+    @discardableResult
+    func open(_ folder: URL) -> ProjectPane {
+        let path = Projects.path(folder)
+        if let pane = projects.all.first(where: { Projects.path($0.folder) == path }) {
+            show(pane, nil)
+            return pane
+        }
+        let pane = ProjectPane(folder, core: core, appearance: appearance)
+        pane.onTitle = { [weak self, weak pane] in
+            if let self, pane === projects.shown { title() }
+        }
+        pane.onRefused = { [weak self, weak pane] reason in
+            guard let self, let pane else { return }
+            close(pane)
+            let alert = NSAlert()
+            alert.messageText = "“\(folder.lastPathComponent)” can’t be opened"
+            alert.informativeText = reason
+            alert.beginSheetModal(for: window)
+        }
+        projects.all.append(pane)
+        present(pane)
+        remember()
+        return pane
+    }
+
+    /// Shows a project, or one of its works.
+    private func show(_ pane: ProjectPane, _ work: Work?) {
+        pane.works.show(work)
+        if pane !== projects.shown { present(pane) }
+    }
+
+    private func close(_ pane: ProjectPane) {
+        guard let at = projects.all.firstIndex(where: { $0 === pane }) else { return }
+        pane.close()
+        projects.all.remove(at: at)
+        if pane === projects.shown {
+            present(projects.all.isEmpty ? nil : projects.all[min(at, projects.all.count - 1)])
+        }
+        remember()
+    }
+
+    /// Puts the map of `pane` in the window, or how to open a project.
+    private func present(_ pane: ProjectPane?) {
+        projects.shown = pane
+        let view = pane?.map ?? empty
+        middle.subviews.forEach { $0.removeFromSuperview() }
+        view.frame = middle.bounds
+        view.autoresizingMask = [.width, .height]
+        middle.addSubview(view)
+        window.makeFirstResponder(pane?.map)
+        title()
+    }
+
+    private func title() {
+        window.title = projects.shown?.look.name ?? "Dwim"
+        window.subtitle = projects.shown?.subtitle ?? ""
+        window.representedURL = projects.shown?.folder
+    }
+
+    private func remember() {
+        if Projects.remembers { Projects.open = projects.all.map(\.folder) }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        projects.all.forEach { $0.close() }
+    }
+
+    func windowDidResize(_ notification: Notification) { fitList() }
+
+    /// Hides the list when the window becomes too small for it, and brings
+    /// it back with the room. The user can still show it in between.
+    private func fitList() {
+        guard let side else { return }
+        let small = window.frame.width < Self.roomy
+        guard small != isSmall else { return }
+        isSmall = small
+        if small {
+            // A list that the user has hidden is not to come back by itself.
+            tucked = !side.isCollapsed
+            side.isCollapsed = true
+        } else if tucked {
+            side.isCollapsed = false
+        }
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        projects.shown?.look()
+    }
+
+    private func invitation() -> NSView {
+        NSHostingView(
+            rootView: ContentUnavailableView {
+                Label("Open a Project", systemImage: "folder")
+            } description: {
+                Text("Choose a folder that is in git.")
+            } actions: {
+                Button("Open…") {
+                    NSApp.sendAction(#selector(AppDelegate.openProject(_:)), to: nil, from: nil)
+                }
+                .buttonStyle(.borderedProminent)
+            })
+    }
+
+    // MARK: Menu
+
+    private var works: Works? { projects.shown?.works }
+
+    @objc func reload(_ sender: Any?) { projects.shown?.look(again: true) }
+    @objc func showAll(_ sender: Any?) { projects.shown?.map.showAll(sender) }
+    @objc func write(_ sender: Any?) { works?.write() }
+    @objc func newWork(_ sender: Any?) { works?.new() }
+    @objc func nextWork(_ sender: Any?) { works?.step(1) }
+    @objc func previousWork(_ sender: Any?) { works?.step(-1) }
+    @objc func nextChange(_ sender: Any?) { projects.shown?.goToChange(forward: true) }
+    @objc func previousChange(_ sender: Any?) { projects.shown?.goToChange(forward: false) }
+    @objc func stopWork(_ sender: Any?) { works?.stop() }
+    @objc func keepWork(_ sender: Any?) { works?.keep() }
+    @objc func closeProject(_ sender: Any?) { projects.shown.map(close) }
+    @objc func goToProject(_ sender: NSMenuItem) { present(projects.all[sender.tag]) }
+
+    @objc func discardWork(_ sender: Any?) {
+        if let pane = projects.shown { discard(pane.works.shown, in: pane) }
+    }
+
+    /// Discards what the agent did once the user has said so again: it
+    /// cannot be brought back.
+    private func discard(_ work: Work, in pane: ProjectPane) {
+        let files = work.changed.files
+        guard files > 0 else { return pane.works.discard(work) }
+        let alert = NSAlert()
+        alert.messageText =
+            files == 1 ? "Discard the changes to 1 file?" : "Discard the changes to \(files) files?"
+        alert.informativeText = "Your project stays as it is. You can’t undo this."
+        alert.addButton(withTitle: "Discard").hasDestructiveAction = true
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { answer in
+            if answer == .alertFirstButtonReturn { pane.works.discard(work) }
+        }
+    }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        guard let pane = projects.shown else { return false }
+        let work = pane.works.shown
+        return switch item.action {
+        case #selector(goToProject(_:)):
+            projects.all.indices.contains(item.tag)
+        case #selector(stopWork(_:)): work.phase == .working
+        case #selector(keepWork(_:)): work.phase == .waiting && work.changed.files > 0
+        case #selector(discardWork(_:)): work.phase == .waiting
+        case #selector(nextChange(_:)), #selector(previousChange(_:)): pane.isReading
+        default: true
+        }
+    }
+
+    // MARK: Toolbar
+
+    private static let fit = NSToolbarItem.Identifier("fit")
+    private static let add = NSToolbarItem.Identifier("add")
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        [.toggleSidebar, .flexibleSpace, Self.add, .sidebarTrackingSeparator, .flexibleSpace, Self.fit]
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarDefaultItemIdentifiers(toolbar)
+    }
+
+    func toolbar(
+        _ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
+        willBeInsertedIntoToolbar flag: Bool
+    ) -> NSToolbarItem? {
+        if id == Self.add {
+            let item = NSMenuToolbarItem(itemIdentifier: id)
+            item.label = "Add"
+            item.toolTip = "Open a project, or ask for something new"
+            item.image = NSImage(systemSymbolName: "plus", accessibilityDescription: item.label)
+            item.showsIndicator = false
+            let menu = NSMenu()
+            menu.addItem(
+                withTitle: "New Request", action: #selector(newWork(_:)), keyEquivalent: ""
+            ).target = self
+            menu.addItem(
+                withTitle: "Open Project…", action: #selector(AppDelegate.openProject(_:)),
+                keyEquivalent: "")
+            item.menu = menu
+            return item
+        }
+        let item = NSToolbarItem(itemIdentifier: id)
+        item.isBordered = true
+        item.label = "Show All"
+        item.toolTip = "Show all of the project (⌘0)"
+        item.image = NSImage(
+            systemSymbolName: "arrow.up.left.and.down.right.and.arrow.up.right.and.down.left",
+            accessibilityDescription: item.label)
+        item.target = self
+        item.action = #selector(showAll(_:))
+        return item
+    }
+}
