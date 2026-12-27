@@ -49,6 +49,9 @@ enum MainMenu {
                 item("Zoom In", #selector(MapView.zoomIn(_:)), "+"),
                 item("Zoom Out", #selector(MapView.zoomOut(_:)), "-"),
                 .separator(),
+                item("Next Change", #selector(ProjectWindow.nextChange(_:)), "]"),
+                item("Previous Change", #selector(ProjectWindow.previousChange(_:)), "["),
+                .separator(),
                 item(
                     "Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f",
                     [.command, .control]),

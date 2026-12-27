@@ -1,5 +1,6 @@
 import AppKit
 import Client
+import Code
 import Map
 import SwiftUI
 
@@ -9,6 +10,7 @@ final class ProjectWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenu
     let map: MapView
     let work: Work
     private let agent = AgentLayer()
+    private let code = CodeCard()
     private let connection: Connection
     private let panel: NSHostingView<WorkPanel>
     private let window: NSWindow
@@ -44,6 +46,10 @@ final class ProjectWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenu
         window.delegate = self
         lay(panel)
         map.onSelect = { [weak self] _ in self?.select() }
+        map.content = code
+        code.onNeed = { connection.send(.code($0)) }
+        code.onOpen = { [weak self] in self?.work.reading = $0 }
+        code.onSelect = { [weak self] file, lines in self?.select(lines, of: file) }
         window.tabbingMode = .preferred
         window.tabbingIdentifier = "project"
         let toolbar = NSToolbar(identifier: "project")
@@ -66,6 +72,10 @@ final class ProjectWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenu
     private func lay(_ panel: NSView) {
         map.covered = WorkPanel.height
         map.addSubview(panel)
+        panel.postsFrameChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(panelResized), name: NSView.frameDidChangeNotification,
+            object: panel)
         panel.isHidden = true
         panel.translatesAutoresizingMaskIntoConstraints = false
         let wide = panel.widthAnchor.constraint(equalTo: map.widthAnchor)
@@ -79,6 +89,8 @@ final class ProjectWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenu
                 greaterThanOrEqualTo: map.safeAreaLayoutGuide.topAnchor, constant: 8),
         ])
     }
+
+    @objc private func panelResized() { map.contentCovered = panel.frame.height }
 
     func windowWillClose(_ notification: Notification) {
         connection.close()
@@ -114,6 +126,8 @@ final class ProjectWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenu
             if let folder { NSDocumentController.shared.noteNewRecentDocumentURL(folder) }
             onShown?(project)
             onShown = nil
+        case .code(let code):
+            self.code.show(code)
         case .agent(.doing(let step)):
             follow(step.file)
         case .agent(.over), .agent(.failed):
@@ -136,6 +150,15 @@ final class ProjectWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenu
     private func select() {
         let id = map.id(of: map.selected)
         work.about = id == "" ? nil : id
+    }
+
+    /// What is asked next is about the lines that are selected, if any are,
+    /// and else about what is selected on the map.
+    private func select(_ lines: ClosedRange<Int>?, of file: String) {
+        guard let lines else { return select() }
+        work.about =
+            lines.count == 1
+            ? "\(file):\(lines.lowerBound)" : "\(file):\(lines.lowerBound)-\(lines.upperBound)"
     }
 
     /// Says why the folder cannot be opened, and asks for another.
@@ -163,6 +186,8 @@ final class ProjectWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenu
 
     @objc func reload(_ sender: Any?) { connection.send(.reload) }
     @objc func write(_ sender: Any?) { work.write() }
+    @objc func nextChange(_ sender: Any?) { code.goToChange(forward: true) }
+    @objc func previousChange(_ sender: Any?) { code.goToChange(forward: false) }
     @objc func stopWork(_ sender: Any?) { work.stop() }
     @objc func keepWork(_ sender: Any?) { work.keep() }
 
@@ -187,6 +212,7 @@ final class ProjectWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenu
         case #selector(stopWork(_:)): work.phase == .working
         case #selector(keepWork(_:)): work.phase == .waiting && work.changed.files > 0
         case #selector(discardWork(_:)): work.phase == .waiting
+        case #selector(nextChange(_:)), #selector(previousChange(_:)): !code.isHidden
         default: folder != nil
         }
     }

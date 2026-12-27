@@ -12,7 +12,11 @@ mod serve;
 use serde::{Deserialize, Serialize};
 
 pub use crate::bridge::serve::serve;
-use crate::{project::Map, themes::Theme, work::Event};
+use crate::{
+    project::{Code, Map},
+    themes::Theme,
+    work::Event,
+};
 
 /// What an app asks of the core.
 #[derive(Deserialize)]
@@ -22,6 +26,8 @@ pub enum Request {
     Open { dir: String, since: Option<String> },
     /// Read the project's files again.
     Reload,
+    /// Show what is in the file at `path`.
+    Code { path: String },
     /// The user is about to ask for something: a copy of the project is
     /// made ready, which can take some seconds.
     Prepare,
@@ -43,6 +49,8 @@ pub enum Message<'a> {
     /// What a project is made of: the project itself or, while there is
     /// work in it, the copy that is done in, with what the agent changed.
     Map(&'a Map),
+    /// What is in a file, with what changed in it.
+    Code(&'a Code),
     /// The colour themes to choose from.
     Themes { themes: &'a [Theme] },
     /// There is work in the project, neither kept nor discarded, and what

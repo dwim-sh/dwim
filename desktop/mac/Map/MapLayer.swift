@@ -32,6 +32,22 @@ open class MapLayer {
     open func attend(to place: Place?, selected: Place?) {}
 }
 
+/// Shows what is in a file, where the file is on the map. The map knows
+/// where that is, and nothing of what is shown.
+@MainActor
+public protocol FileContent: NSView {
+    /// Shows the file at `path`, which it may show already but has changed.
+    func open(_ path: String)
+    /// No file is looked at any more.
+    func close()
+    func use(_ theme: Theme)
+    /// Draws something once, before there is a file to show: the first time
+    /// takes longer than a frame.
+    func warm()
+    /// The room at its bottom that something else is over.
+    var covered: CGFloat { get set }
+}
+
 /// What is seen of the map in a frame.
 @MainActor
 public struct Viewport {

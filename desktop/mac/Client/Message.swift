@@ -5,6 +5,7 @@ import Theme
 public struct Request: Encodable, Sendable {
     let type: String
     var dir: String?
+    var path: String?
     var since: String?
     var text: String?
     var about: String?
@@ -17,6 +18,8 @@ public struct Request: Encodable, Sendable {
     public static func ask(_ text: String, about: String?) -> Request {
         Request(type: "ask", text: text, about: about)
     }
+    /// Show what is in the file at `path`.
+    public static func code(_ path: String) -> Request { Request(type: "code", path: path) }
     /// Read the project's files again.
     public static let reload = Request(type: "reload")
     /// Get ready for something to be asked.
@@ -29,6 +32,7 @@ public struct Request: Encodable, Sendable {
 /// What the core says.
 public enum Message: Sendable {
     case map(Project)
+    case code(Code)
     case themes([Theme])
     /// There is work that is neither kept nor discarded, and what was asked.
     case work(asked: String)
@@ -80,6 +84,9 @@ extension Message {
         case "map":
             guard let project = try? decoder.decode(Project.self, from: line) else { return nil }
             self = .map(project)
+        case "code":
+            guard let code = try? decoder.decode(Code.self, from: line) else { return nil }
+            self = .code(code)
         case "themes":
             self = .themes((fields.themes ?? []).map(\.theme))
         case "work":

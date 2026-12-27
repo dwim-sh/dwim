@@ -9,6 +9,8 @@ struct WorkPanel: View {
     /// Gives the keyboard back to the map.
     let leave: () -> Void
     @FocusState private var writing: Bool
+    /// Whether all of the reply is shown though a file is being read.
+    @State private var unfolded = false
 
     static let width: CGFloat = 700
     /// The room it takes when there is nothing to tell.
@@ -19,7 +21,9 @@ struct WorkPanel: View {
             if work.phase != .none || work.problem != nil {
                 VStack(alignment: .leading, spacing: 10) {
                     if work.phase != .none { request }
-                    if !work.said.isEmpty { reply }
+                    if !work.said.isEmpty {
+                        if work.reading, work.phase == .waiting, !unfolded { folded } else { reply }
+                    }
                     if let problem = work.problem {
                         Label(problem, systemImage: "exclamationmark.triangle")
                             .foregroundStyle(.primary)
@@ -40,6 +44,7 @@ struct WorkPanel: View {
         .frame(maxWidth: Self.width)
         .padding(EdgeInsets(top: 0, leading: 16, bottom: 16, trailing: 16))
         .onChange(of: work.calls) { writing = true }
+        .onChange(of: work.reading) { unfolded = false }
     }
 
     private var shape: some InsettableShape {
@@ -64,6 +69,24 @@ struct WorkPanel: View {
         .scrollBounceBehavior(.basedOnSize)
         .frame(maxHeight: work.phase == .working ? 60 : 220)
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// The start of the reply, which leaves the room to the file.
+    private var folded: some View {
+        Button {
+            unfolded = true
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(Prose.read(work.said.split(whereSeparator: \.isNewline).joined(separator: " ")))
+                    .lineLimit(1)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.up").foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Show all of the answer")
     }
 
     private var progress: some View {
@@ -95,17 +118,7 @@ struct WorkPanel: View {
 
     private var outcome: some View {
         HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 1) {
-                summary
-                if !work.elsewhere.isEmpty {
-                    Text(Self.list(work.elsewhere))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .help(work.elsewhere.map(\.id).joined(separator: "\n"))
-                }
-            }
+            summary
             Spacer(minLength: 12)
             if work.changed.files == 0 {
                 Button("Done", action: work.discard)
@@ -125,12 +138,6 @@ struct WorkPanel: View {
         if files == 0 { return start + Text("No files changed") }
         return start + Text("\(files) \(files == 1 ? "file" : "files") changed")
             + Text("  +\(change.added)  −\(change.removed)").foregroundStyle(.secondary)
-    }
-
-    private static func list(_ files: [Elsewhere]) -> String {
-        let named = files.prefix(4).map { $0.gone ? "\($0.id) (deleted)" : $0.id }
-        let more = files.count > 4 ? " and \(files.count - 4) more" : ""
-        return "Not on the map: " + named.joined(separator: ", ") + more
     }
 
     private var ask: some View {
@@ -188,11 +195,15 @@ struct WorkPanel: View {
 private struct Prose: View {
     let text: String
 
-    var body: some View {
+    static func read(_ text: String) -> AttributedString {
         let whole = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        Text((try? AttributedString(markdown: whole, options: options)) ?? AttributedString(whole))
+        return (try? AttributedString(markdown: whole, options: options)) ?? AttributedString(whole)
+    }
+
+    var body: some View {
+        Text(Self.read(text))
             .textSelection(.enabled)
             .lineSpacing(2)
     }

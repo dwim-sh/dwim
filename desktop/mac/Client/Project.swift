@@ -8,37 +8,18 @@ public struct Project: Decodable, Sendable {
     public let links: [Link]
     /// How many files git has that are gone from the disk.
     public let missing: Int
-    /// What changed in files that are not on the map.
-    public let elsewhere: [Elsewhere]
 
-    public init(
-        name: String, parts: [Part], links: [Link], missing: Int = 0, elsewhere: [Elsewhere] = []
-    ) {
+    public init(name: String, parts: [Part], links: [Link], missing: Int = 0) {
         self.name = name
         self.parts = parts
         self.links = links
         self.missing = missing
-        self.elsewhere = elsewhere
     }
 
     /// The lines added and removed in all of it, and in how many files.
     public var change: (files: Int, change: Change) {
-        let changes = parts.flatMap(\.files).compactMap(\.change) + elsewhere.map(\.change)
+        let changes = parts.flatMap(\.files).compactMap(\.change)
         return (changes.count, changes.reduce(Change(added: 0, removed: 0), +))
-    }
-}
-
-/// A change in a file that is not on the map: one that is gone, or that is
-/// not code.
-public struct Elsewhere: Decodable, Sendable {
-    public let id: String
-    public let change: Change
-    public let gone: Bool
-
-    public init(id: String, change: Change, gone: Bool) {
-        self.id = id
-        self.change = change
-        self.gone = gone
     }
 }
 
@@ -65,18 +46,21 @@ public struct File: Decodable, Sendable {
     public let lines: Int
     public let about: String?
     public let change: Change?
+    /// Whether the change is that the file is there no more.
+    public let gone: Bool
     /// Where it is in its part, which is 1 by 1.
     public let frame: Frame
 
     public init(
         id: String, name: String, lines: Int, about: String? = nil, change: Change? = nil,
-        frame: Frame
+        gone: Bool = false, frame: Frame
     ) {
         self.id = id
         self.name = name
         self.lines = lines
         self.about = about
         self.change = change
+        self.gone = gone
         self.frame = frame
     }
 }

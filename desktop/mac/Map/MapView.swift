@@ -8,7 +8,7 @@ import Theme
 public final class MapView: NSView {
     private let layers: [MapLayer]
     private let labels = Labels()
-    private var project: Project?
+    public private(set) var project: Project?
     private var theme = Theme.system
     private var link: CADisplayLink?
     private var dirty = false
@@ -19,9 +19,25 @@ public final class MapView: NSView {
     private var pointed: Place?
     private var dragged = false
 
+    /// What shows what is in a file, over the file's place.
+    public var content: FileContent? {
+        didSet {
+            oldValue?.removeFromSuperview()
+            guard let content else { return }
+            content.isHidden = true
+            addSubview(content, positioned: .below, relativeTo: subviews.first)
+            content.use(theme)
+        }
+    }
+    /// The file whose content is shown, or will be once it is reached.
+    private var entered: String?
     /// The room at the bottom that something else is over.
     public var covered: CGFloat = 0 {
         didSet { if covered != oldValue { needsLayout = true } }
+    }
+    /// The room at the bottom that the content of a file stays clear of.
+    public var contentCovered: CGFloat = 0 {
+        didSet { if contentCovered != oldValue { needsLayout = true } }
     }
     public private(set) var camera = Camera(center: .zero, scale: 1)
     public private(set) var selected: Place? {
@@ -59,6 +75,7 @@ public final class MapView: NSView {
     public func show(_ project: Project) {
         let again = self.project?.name == project.name
         let (wasPointed, wasSelected) = (id(of: pointed), id(of: selected))
+        if self.project == nil { warm() }
         self.project = project
         // What was a place in the last map may be another in this one.
         pointed = again ? wasPointed.flatMap(Geometry.places(project)) : nil
@@ -70,6 +87,8 @@ public final class MapView: NSView {
         if fitted { camera = whole }
         describe()
         draw()
+        // What is in the file may have changed too.
+        if let entered { content?.open(entered) }
     }
 
     /// What the part or file at `place` is called in the project.
@@ -86,6 +105,7 @@ public final class MapView: NSView {
 
     public func use(_ theme: Theme) {
         self.theme = theme
+        content?.use(theme)
         paint()
     }
 
@@ -119,13 +139,21 @@ public final class MapView: NSView {
     @objc public func zoomIn(_ sender: Any?) { zoom(by: 1.6) }
     @objc public func zoomOut(_ sender: Any?) { zoom(by: 1 / 1.6) }
 
+    /// Goes to the part or file called `id`.
+    public func go(to id: String) {
+        guard let place = project.flatMap({ Geometry.places($0)(id) }) else { return }
+        selected = place
+        attend()
+        go(to: place)
+    }
+
     /// Goes to `place`, so that it fills most of the view.
     public func go(to place: Place) {
         guard let project else { return }
         let part = project.parts[place.part]
         let frame =
             place.file.map { Geometry.frame(of: part.files[$0], in: part) } ?? part.frame.rect
-        go(to: camera(showing: frame, margin: place.file == nil ? 44 : 120))
+        go(to: camera(showing: frame, margin: place.file == nil ? 44 : 28))
     }
 
     /// Goes to `end`, smoothly unless the user has asked for less motion.
@@ -200,12 +228,63 @@ public final class MapView: NSView {
                 layer.move(view)
             }
         }
+        showContent()
         if onFrame != nil {
             // What is sent to the display is part of the time a frame takes.
             CATransaction.flush()
             onFrame?(CACurrentMediaTime() - start)
         }
         if labels.waiting { run() }
+    }
+
+    /// Lets the content draw once where it is not seen.
+    private func warm() {
+        guard let content else { return }
+        content.frame = CGRect(x: 0, y: 0, width: 820, height: 420)
+        content.alphaValue = 0
+        content.isHidden = false
+        content.warm()
+        content.isHidden = true
+        content.alphaValue = 1
+    }
+
+    /// Shows what is in the file in the middle, once it fills most of the
+    /// view: over the file, and wide enough to read.
+    private func showContent() {
+        guard let content, let project else { return }
+        let room = CGRect(
+            x: 0, y: safeAreaInsets.top, width: bounds.width,
+            height: bounds.height - safeAreaInsets.top - covered)
+        let toward = journey?.to ?? camera
+        let middle = toward.world(CGPoint(x: room.midX, y: room.midY), in: bounds.size)
+        var tile = CGRect.null
+        var file: String?
+        if let place = Geometry.place(at: middle, in: project), let at = place.file {
+            let part = project.parts[place.part]
+            tile = toward.screen(Geometry.frame(of: part.files[at], in: part), in: bounds.size)
+            if tile.width > room.width * 0.45 || tile.height > room.height * 0.6 {
+                file = part.files[at].id
+            }
+        }
+        if file != entered {
+            entered = file
+            // Asked for on the way there, to be there on arrival.
+            if let file { content.open(file) } else { content.close() }
+        }
+        guard file != nil, journey == nil else {
+            content.isHidden = true
+            return
+        }
+        var frame = tile.intersection(room.insetBy(dx: 16, dy: 12))
+        let width = min(max(frame.width, 820), room.width - 32)
+        let height = min(max(frame.height, 420), room.height - 24)
+        frame.origin.x = min(max(frame.midX - width / 2, 16), room.maxX - 16 - width)
+        frame.origin.y = min(max(frame.midY - height / 2, room.minY + 12), room.maxY - 12 - height)
+        frame.size = CGSize(width: width, height: height)
+        content.frame = frame.integral
+        // It goes on behind what is over it, to be scrolled out from there.
+        content.covered = max(frame.maxY - (bounds.height - contentCovered), 0)
+        content.isHidden = false
     }
 
     private func paint() {

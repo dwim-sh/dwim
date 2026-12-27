@@ -2,6 +2,7 @@
 //! the files in them, which part uses which, and what changed since a
 //! commit. All of it is fact; nothing is guessed.
 
+mod code;
 mod git;
 mod languages;
 mod layout;
@@ -16,6 +17,7 @@ use std::{
 
 use serde::Serialize;
 
+pub use crate::project::code::{Code, Kind, Line, Mark, code};
 use crate::project::{git::Git, languages::Links};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -29,19 +31,6 @@ pub struct Map {
     pub links: Vec<Link>,
     /// How many files git has that are gone from the disk.
     pub missing: usize,
-    /// What changed in files that are not on the map: the ones that are
-    /// gone, and the ones that are not code.
-    pub elsewhere: Vec<Elsewhere>,
-}
-
-/// A change in a file that is not on the map.
-#[derive(Serialize)]
-pub struct Elsewhere {
-    /// The file's path in the project.
-    pub id: String,
-    pub change: Change,
-    /// Whether the file is gone.
-    pub gone: bool,
 }
 
 /// Where a project is read from, and since when its changes are told.
@@ -93,9 +82,12 @@ pub struct File {
     /// What the file says it is for, if it does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub about: Option<String>,
-    /// What changed in it, if anything did.
+    /// What changed in it, if anything did. A file that is not code is on
+    /// the map only then.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub change: Option<Change>,
+    /// Whether the change is that it is there no more.
+    pub gone: bool,
     /// Its left, top, width and height in the part, which is 1 by 1.
     pub frame: [f64; 4],
 }
@@ -122,7 +114,8 @@ pub fn map(source: &Source, last: Option<&Map>) -> Result<Map> {
     let git = source.git()?;
     let since = source.since.as_str();
     let mut files = BTreeMap::new();
-    let mut missing = 0;
+    // Files that git has and the disk has not, though no one told git.
+    let mut gone = BTreeSet::new();
     for path in git.files()? {
         match fs::read(git.root().join(&path)) {
             Ok(bytes) => {
@@ -130,7 +123,9 @@ pub fn map(source: &Source, last: Option<&Map>) -> Result<Map> {
                     files.insert(path, String::from_utf8_lossy(&bytes).into_owned());
                 }
             }
-            Err(_) => missing += 1,
+            // In a copy it is the agent that removed them: a change.
+            Err(_) if source.ledger.is_some() => {}
+            Err(_) => drop(gone.insert(path)),
         }
     }
     let changes = git.changes(since, &files)?;
@@ -148,6 +143,13 @@ pub fn map(source: &Source, last: Option<&Map>) -> Result<Map> {
         }
         None => parts::folders(&sizes, &git.manifests()?),
     };
+    // What changed is all on the map, code or not, to be looked at.
+    let others: BTreeMap<&str, usize> = changes
+        .iter()
+        .filter(|(path, _)| !files.contains_key(*path) && !gone.contains(*path))
+        .map(|(path, change)| (path.as_str(), change.added.max(change.removed)))
+        .collect();
+    let folders = parts::more_folders(folders, &others);
     let old: Links = languages::links(&before, &folders);
     let links: Vec<Link> = languages::links(&files, &folders)
         .into_iter()
@@ -168,18 +170,21 @@ pub fn map(source: &Source, last: Option<&Map>) -> Result<Map> {
             files: Vec::new(),
         })
         .collect();
-    for (path, text) in &files {
+    for (&path, &lines) in sizes.iter().chain(&others) {
         let folder = parts::folder(path, &folders);
         let Some(part) = parts.iter_mut().find(|part| part.id == folder) else {
             continue;
         };
-        part.lines += sizes[path.as_str()];
+        part.lines += lines;
         part.files.push(File {
-            id: path.clone(),
+            id: path.to_string(),
             name: path[folder.len()..].trim_start_matches('/').to_string(),
-            lines: sizes[path.as_str()],
-            about: languages::about(path, text),
+            lines,
+            about: files
+                .get(path)
+                .and_then(|text| languages::about(path, text)),
             change: changes.get(path).copied(),
+            gone: fs::symlink_metadata(git.root().join(path)).is_err(),
             frame: [0.0; 4],
         });
     }
@@ -190,15 +195,6 @@ pub fn map(source: &Source, last: Option<&Map>) -> Result<Map> {
         .filter(|link| there.contains(link.from.as_str()) && there.contains(link.to.as_str()))
         .collect();
     layout::lay_out(&mut parts, &links, last.map_or(&[], |last| &last.parts));
-    let elsewhere = changes
-        .into_iter()
-        .filter(|(path, _)| !files.contains_key(path))
-        .map(|(path, change)| Elsewhere {
-            gone: !git.root().join(&path).exists(),
-            id: path,
-            change,
-        })
-        .collect();
     Ok(Map {
         name: git
             .root()
@@ -206,7 +202,6 @@ pub fn map(source: &Source, last: Option<&Map>) -> Result<Map> {
             .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
         parts,
         links,
-        missing,
-        elsewhere,
+        missing: gone.len(),
     })
 }

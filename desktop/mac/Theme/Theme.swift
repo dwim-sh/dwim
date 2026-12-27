@@ -5,6 +5,7 @@ public struct Theme: Sendable, Equatable {
     /// What a colour is for.
     public enum Role: String, CaseIterable, Sendable {
         case background, part, file, text, quiet, link, selected, changed, added, removed, agent
+        case comment, string, keyword, number
         case newLink = "new_link"
     }
 
@@ -38,6 +39,10 @@ public struct Theme: Sendable, Equatable {
         case .newLink: .systemPurple
         case .selected: .controlAccentColor
         case .agent: .systemOrange
+        case .comment: .secondaryLabelColor
+        case .string: .systemRed.blended(light: 0.2)
+        case .keyword: .systemPink.blended(light: 0.25)
+        case .number: .systemBlue.blended(light: 0.15)
         case .changed: .systemBlue.withAlphaComponent(0.36)
         case .added: .systemGreen.blended(light: 0.45)
         case .removed: .systemRed.blended(light: 0.2)

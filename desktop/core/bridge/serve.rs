@@ -11,7 +11,7 @@ use std::{
 
 use crate::{
     bridge::{Message, Request, maps::Maps},
-    project::Source,
+    project::{self, Source},
     work::{Event, Kept, Kind, Work},
 };
 
@@ -145,6 +145,10 @@ impl Bridge {
                 self.look(true);
             }
             Request::Reload => self.look(true),
+            Request::Code { path } => {
+                let source = self.shown().ok_or("no project is open")?;
+                send(&Message::Code(&project::code(&source, &path)?));
+            }
             Request::Prepare => self.prepare()?,
             Request::Ask { text, about } => self.ask(match about {
                 Some(about) => format!("About `{about}`: {text}"),
@@ -295,21 +299,24 @@ impl Bridge {
             .ok_or_else(|| "nothing is under way".into())
     }
 
-    /// Asks for the map of the project, or of the copy if there is work.
+    /// Asks for the map of what is shown.
     fn look(&self, afresh: bool) {
-        let Some(source) = &self.source else { return };
-        let source = match &self.work {
-            Some(work) => {
-                let (ledger, since) = work.before();
-                Source {
-                    dir: work.dir(),
-                    since: since.to_string(),
-                    ledger: Some(ledger),
-                }
-            }
-            None => source.clone(),
+        if let Some(source) = self.shown() {
+            self.maps.ask(source, afresh);
+        }
+    }
+
+    /// The project, or its copy if there is work.
+    fn shown(&self) -> Option<Source> {
+        let Some(work) = &self.work else {
+            return self.source.clone();
         };
-        self.maps.ask(source, afresh);
+        let (ledger, since) = work.before();
+        Some(Source {
+            dir: work.dir(),
+            since: since.to_string(),
+            ledger: Some(ledger),
+        })
     }
 }
 
@@ -319,6 +326,7 @@ impl Request {
         match self {
             Request::Open { .. } => "open",
             Request::Reload => "reload",
+            Request::Code { .. } => "code",
             Request::Prepare => "prepare",
             Request::Ask { .. } => "ask",
             Request::Stop => "stop",

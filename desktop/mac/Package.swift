@@ -11,7 +11,9 @@ let package = Package(
         .target(name: "Theme", path: "Theme"),
         .target(name: "Client", dependencies: ["Theme"], path: "Client"),
         .target(name: "Map", dependencies: ["Client", "Theme"], path: "Map"),
-        .executableTarget(name: "Dwim", dependencies: ["Client", "Map", "Theme"], path: "App"),
-        .testTarget(name: "Tests", dependencies: ["Client", "Map", "Theme"], path: "Tests"),
+        .target(name: "Code", dependencies: ["Client", "Map", "Theme"], path: "Code"),
+        .executableTarget(
+            name: "Dwim", dependencies: ["Client", "Code", "Map", "Theme"], path: "App"),
+        .testTarget(name: "Tests", dependencies: ["Client", "Code", "Map", "Theme"], path: "Tests"),
     ]
 )

@@ -13,6 +13,7 @@ final class Rehearsal {
     private let keep: Bool
     private var count = 0
     private var closing = false
+    private var looked = 0
 
     static func run(in window: ProjectWindow, _ arguments: [String]) {
         guard arguments.count > 1 else { return }
@@ -41,12 +42,22 @@ final class Rehearsal {
         look()
         switch window.work.phase {
         case .working: break
+        // Looks into what changed most first.
+        case .waiting where looked < 4:
+            looked += 1
+            if looked == 1 { enter() }
         case .waiting where !closing:
             closing = true
             if keep { window.work.keep() } else { window.work.discard() }
         case .waiting, .none:
             NSApp.terminate(nil)
         }
+    }
+
+    private func enter() {
+        let files = window.map.project?.parts.flatMap(\.files) ?? []
+        let most = files.max { $0.change?.added ?? -1 < $1.change?.added ?? -1 }
+        if let most, most.change != nil { window.map.go(to: most.id) }
     }
 
     private func look() {

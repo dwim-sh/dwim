@@ -27,12 +27,13 @@ final class Work {
     private(set) var stopped = false
     /// What went wrong, if something did.
     private(set) var problem: String?
-    /// How much changed, in files on the map and off it.
+    /// How much changed.
     private(set) var changed = (files: 0, change: Change(added: 0, removed: 0))
-    private(set) var elsewhere: [Elsewhere] = []
 
     /// What the user is writing.
     var draft = ""
+    /// Whether what is in a file is being read.
+    var reading = false
     /// The part or file selected on the map, which what is asked is about.
     var about: String?
     /// Goes up when the user wants to write.
@@ -97,7 +98,6 @@ final class Work {
             phase = .waiting
         case .map(let project):
             changed = project.change
-            elsewhere = project.elsewhere
         case .agent(let event):
             hear(event)
         case .closed:
@@ -115,7 +115,7 @@ final class Work {
             problem = reason
         case .failed(_, let reason):
             problem = reason
-        case .themes:
+        case .themes, .code:
             break
         }
     }

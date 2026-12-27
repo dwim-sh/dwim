@@ -37,7 +37,7 @@ fn a_change_reaches_the_project_only_once_kept() {
     let over = core.until_event(&["over", "failed"]);
     assert_eq!(over["type"], "over", "{over}");
     let map = core.until("map");
-    assert_eq!(map["elsewhere"][0]["id"], "made.txt", "{map}");
+    assert_eq!(changed(&map), ["made.txt"], "{map}");
     assert!(!place.project().join("made.txt").exists());
     assert!(!outside.exists(), "the agent wrote outside its copy");
 
@@ -70,10 +70,10 @@ fn work_is_there_after_the_app_was_quit_and_gone_once_discarded() {
     let mut core = Core::start(&place, calls());
     core.send(json!({"type": "open", "dir": place.project()}));
     assert_eq!(core.until("work")["asked"], "Make the file.");
-    assert_eq!(core.until("map")["elsewhere"][0]["id"], "made.txt");
+    assert_eq!(changed(&core.until("map")), ["made.txt"]);
     core.send(json!({"type": "discard"}));
     assert_eq!(core.until("closed")["kept"], Value::Null);
-    assert_eq!(core.until("map")["elsewhere"], json!([]));
+    assert_eq!(changed(&core.until("map")), [""; 0]);
     assert!(!place.project().join("made.txt").exists());
 }
 
@@ -258,4 +258,15 @@ fn reply(body: &[u8], calls: &[Value]) -> String {
         "usage": {"prompt_tokens": 10, "completion_tokens": 5},
     });
     format!("data: {part}\n\ndata: {last}\n\ndata: [DONE]\n\n")
+}
+
+/// The files that `map` says have changed.
+fn changed(map: &Value) -> Vec<&str> {
+    let parts = map["parts"].as_array().unwrap();
+    parts
+        .iter()
+        .flat_map(|part| part["files"].as_array().unwrap())
+        .filter(|file| file["change"].is_object())
+        .map(|file| file["id"].as_str().unwrap())
+        .collect()
 }

@@ -185,6 +185,7 @@ mod tests {
                     lines,
                     about: None,
                     change: None,
+                    gone: false,
                     frame: [0.0; 4],
                 })
                 .collect(),

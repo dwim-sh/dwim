@@ -10,6 +10,7 @@ public final class ChangesLayer: MapLayer {
         let name: String
         let change: Change
         let isPart: Bool
+        let gone: Bool
         let layer: CALayer?
     }
 
@@ -32,14 +33,14 @@ public final class ChangesLayer: MapLayer {
                 changed.append(
                     Changed(
                         frame: layer.frame, name: file.name, change: change, isPart: false,
-                        layer: layer))
+                        gone: file.gone, layer: layer))
                 total = (total ?? Change(added: 0, removed: 0)) + change
             }
             if let total {
                 changed.append(
                     Changed(
                         frame: part.frame.rect, name: part.name, change: total, isPart: true,
-                        layer: nil))
+                        gone: false, layer: nil))
             }
         }
     }
@@ -48,7 +49,8 @@ public final class ChangesLayer: MapLayer {
         added = color(.added)
         removed = color(.removed)
         let fill = color(.changed)
-        changed.forEach { $0.layer?.backgroundColor = fill }
+        let gone = color(.removed).copy(alpha: 0.4)
+        changed.forEach { $0.layer?.backgroundColor = $0.gone ? gone : fill }
     }
 
     public override func move(_ view: Viewport) {

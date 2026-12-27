@@ -116,6 +116,27 @@ impl Git {
         Ok(changes)
     }
 
+    /// The file at `path` with what changed in it since the commit `since`:
+    /// each line after a `+`, a `-` or a space. Nothing if git sees no
+    /// change in it.
+    pub fn diff(&self, since: &str, path: &str) -> Result<Option<String>> {
+        let whole = format!("-U{}", u32::MAX / 4);
+        let args = ["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
+        let mut args = args.to_vec();
+        args.extend([whole.as_str(), since, "--", path]);
+        let text = self.run(&args)?;
+        // The lines come after a line on where they are in the file.
+        Ok(text
+            .split_once("\n@@")
+            .and_then(|(_, rest)| rest.split_once('\n'))
+            .map(|(_, lines)| lines.to_string()))
+    }
+
+    /// Whether git has the file at `path`.
+    pub fn has(&self, path: &str) -> Result<bool> {
+        Ok(!self.run(&["ls-files", "-z", "--", path])?.is_empty())
+    }
+
     /// The files of the commit `at` whose paths are `wanted`.
     pub fn read(&self, at: &str, wanted: fn(&str) -> bool) -> Result<BTreeMap<String, String>> {
         let listed = self.run(&["ls-tree", "-r", "-z", "--name-only", at])?;
@@ -187,7 +208,7 @@ impl Git {
                 .env("GIT_WORK_TREE", &self.root);
         }
         command
-            .arg("--no-optional-locks")
+            .args(["--no-optional-locks", "--literal-pathspecs"])
             .arg("-C")
             .arg(&self.root)
             .args(args);

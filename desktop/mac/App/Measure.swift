@@ -47,7 +47,7 @@ final class Measure {
             path.append(map.camera(showing: part.frame.rect, margin: 44))
             if let file = part.files.dropFirst(part.files.count / 2).first {
                 path.append(
-                    map.camera(showing: Geometry.frame(of: file, in: part), margin: 120))
+                    map.camera(showing: Geometry.frame(of: file, in: part), margin: 28))
             }
             path.append(all)
         }
@@ -100,7 +100,7 @@ final class Measure {
                 views.append(
                     (
                         "file",
-                        map.camera(showing: Geometry.frame(of: file, in: part), margin: 120)
+                        map.camera(showing: Geometry.frame(of: file, in: part), margin: 28)
                     ))
             }
         }

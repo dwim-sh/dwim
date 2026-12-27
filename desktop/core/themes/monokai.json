@@ -1,3 +1,4 @@
 {"name": "Monokai", "dark": true, "colors": {
   "background": "#1b1c18", "part": "#272822", "file": "#3a3b33", "text": "#f8f8f2", "quiet": "#b5b29d",
-  "link": "#8f8b76", "new_link": "#ae81ff", "selected": "#66d9ef", "changed": "#5c5523", "added": "#a6e22e", "removed": "#ff6f9f", "agent": "#fd971f"}}
+  "link": "#8f8b76", "new_link": "#ae81ff", "selected": "#66d9ef", "changed": "#5c5523", "added": "#a6e22e", "removed": "#ff6f9f", "agent": "#fd971f",
+  "comment": "#a59f85", "string": "#e6db74", "keyword": "#ff6f9f", "number": "#ae81ff"}}
