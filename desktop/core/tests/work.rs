@@ -22,16 +22,18 @@ fn a_change_reaches_the_project_only_once_kept() {
     let mut core = Core::start(
         &place,
         vec![
-            call("write", json!({"path": "made.txt", "content": "made\n"})),
-            call(
-                "bash",
-                json!({"command": format!("echo no > '{}'", outside.display())}),
-            ),
+            code("read('main.rs'); write('made.txt', 'made\\n')"),
+            // By Python itself, and by a command.
+            code(&format!("open({outside:?}, 'w')")),
+            code(&format!("sh(\"echo no > '{}'\")", outside.display())),
         ],
     );
     core.send(json!({"type": "open", "dir": place.project()}));
     core.until("map");
     core.send(json!({"type": "ask", "text": "Make the file."}));
+    let read = core.until_event(&["doing"]);
+    assert_eq!(read["what"], "Running code");
+    assert_eq!(core.until_event(&["doing"])["file"], "main.rs");
     let over = core.until_event(&["over", "failed"]);
     assert_eq!(over["type"], "over", "{over}");
     let map = core.until("map");
@@ -50,8 +52,8 @@ fn work_is_there_after_the_app_was_quit_and_gone_once_discarded() {
     let place = Place::new("left");
     let calls = || {
         vec![
-            call("write", json!({"path": "made.txt", "content": "made\n"})),
-            call("bash", json!({"command": "sleep 600"})),
+            code("write('made.txt', 'made\\n')"),
+            code("sh('sleep 600')"),
         ]
     };
     let mut core = Core::start(&place, calls());
@@ -184,8 +186,9 @@ impl Drop for Core {
     }
 }
 
-/// A call of the tool `name`, as a model's host sends it.
-fn call(name: &str, arguments: Value) -> Value {
+/// A call of the `python` tool with `code`, as a model's host sends it.
+fn code(code: &str) -> Value {
+    let (name, arguments) = ("python", json!({"code": code}));
     json!({"tool_calls": [{
         "index": 0, "id": name, "type": "function",
         "function": {"name": name, "arguments": arguments.to_string()},

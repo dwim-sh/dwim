@@ -257,6 +257,10 @@ impl Bridge {
         let changes = matches!(self.doing, Some(Kind::Run | Kind::Write | Kind::Other));
         match event {
             Event::Doing { kind, .. } => {
+                // The step before it is done.
+                if changes {
+                    self.look(false);
+                }
                 self.doing = Some(*kind);
                 self.looked = Instant::now();
             }

@@ -21,6 +21,7 @@ use std::{
 use dwim::{
     agent::{Settings, Status},
     harness::{self, Transcript},
+    tools::Toolset,
     ui::{config::Config, session},
 };
 use serde_json::Value;
@@ -98,6 +99,7 @@ fn open(dir: &Path) -> Result<dwim::agent::Agent, Box<dyn Error>> {
     settings.provider = kept.map(|(kind, _)| kind);
     settings.model_given = false;
     settings.steering = config.steering();
+    settings.tools = Toolset::Python;
     settings.instructions = Some(WHERE.to_string());
     session::follow_server(&mut settings);
     if let Some(served) = settings.served.as_ref().filter(|served| !served.answered) {
@@ -135,7 +137,8 @@ fn loading(status: &Status) -> String {
 /// Puts what the harness reports in the words of a work.
 struct Teller<'a> {
     dir: &'a Path,
-    printed: Option<Instant>,
+    /// The last line of a command that was told, and when.
+    printed: Option<(Instant, String)>,
 }
 
 impl<'a> Teller<'a> {
@@ -151,7 +154,18 @@ impl<'a> Teller<'a> {
             harness::Event::Call { name, .. } if ["plan", "done"].contains(&name.as_str()) => {
                 return;
             }
+            // What its code does follows, a step at a time.
+            harness::Event::Call { name, .. } if name == "python" => Event::Doing {
+                kind: Kind::Other,
+                what: "Running code".to_string(),
+                file: None,
+            },
             harness::Event::Call {
+                name,
+                detail,
+                arguments,
+            }
+            | harness::Event::Step {
                 name,
                 detail,
                 arguments,
@@ -161,10 +175,13 @@ impl<'a> Teller<'a> {
                 file: self.file(&arguments),
             },
             harness::Event::Progress(progress) => {
-                if self.printed.is_some_and(|last| last.elapsed() < PRINTING) {
+                let told = self.printed.as_ref().is_some_and(|(when, line)| {
+                    when.elapsed() < PRINTING || *line == progress.line
+                });
+                if told || progress.line.is_empty() {
                     return;
                 }
-                self.printed = Some(Instant::now());
+                self.printed = Some((Instant::now(), progress.line.clone()));
                 Event::Printing {
                     line: progress.line,
                 }
@@ -190,7 +207,7 @@ fn kind(tool: &str) -> Kind {
     match tool {
         "read" => Kind::Read,
         "grep" | "glob" => Kind::Search,
-        "bash" | "job" | "python" => Kind::Run,
+        "bash" | "job" => Kind::Run,
         "edit" | "write" => Kind::Write,
         _ => Kind::Other,
     }
