@@ -171,26 +171,30 @@ Gaps:
 
 ### 4. Another user of the machine
 
-The server listens at `$XDG_RUNTIME_DIR/dwim-<uid>.sock`, which is
-yours alone, or in the temporary directory where there is no runtime
-directory (`server/mod.rs`). The protocol has no authentication: who
-can connect can read with your model, ask for replies, and retire the
-server.
+A session runs the tool calls of whatever answers at the server's
+socket, and the protocol has no authentication: who can connect can
+read with your model, ask for replies, and retire the server; who can
+listen there is the model. So the socket is only ever in a directory
+that is yours alone, owned by you with mode `0700`
+(`socket_path_in` in `server/mod.rs`): the runtime directory, or the
+temporary directory where there is none and it is yours, as on macOS,
+and otherwise `dwim-server-<uid>/` in it, which `dwim` makes `0700`
+and refuses to use if it is there and is not yours alone.
+
+Who is at the other end of the socket is not checked. A socket you
+mount into a container, as Terminal-Bench's runs do, is used by the
+container's user.
 
 Transcripts are `0600` in `0700` directories. A command's kept output
 is in a directory made `0700`.
 
 Gaps:
 
-- **The socket's path in a shared `/tmp`.** On Linux without
-  `XDG_RUNTIME_DIR`, such as under `su`, in some containers and cron,
-  the path is `/tmp/dwim-<uid>.sock`, which anyone can create first.
-  The client connects to whatever is there and does not check who
-  owns the other end, so another user can answer as the model: they get
-  the conversation, and their replies are run as tool calls, as you. On
-  macOS the temporary directory is per user, and this does not arise.
-- **The socket's mode is the umask's.** With a umask that leaves
-  group or other write, others can connect.
+- **Another user can stop `dwim` in a shared `/tmp`.** On Linux
+  without `XDG_RUNTIME_DIR`, such as under `su`, in some containers and
+  cron, anyone can make `/tmp/dwim-server-<uid>/` first. `dwim` then
+  refuses to start a session on the model on this machine, and says
+  why. It does not connect.
 - **Predictable names in the temporary directory.**
   `$TMPDIR/dwim-<pid>-<n>/` is made `0700` if it is not there, and used
   as it is if it is: in a shared `/tmp`, another user can make it first
@@ -206,14 +210,16 @@ Gaps:
 
 The weights come from Hugging Face at a pinned revision, a commit hash,
 over HTTPS, into the Hugging Face cache, which other tools share
-(`inference/fetch.rs`, `model/hub.rs`). A blob is named by its digest.
+(`inference/fetch.rs`, `model/hub.rs`). A blob is named by its digest,
+and a download is taken only if its content has it: what does not is
+removed.
 
 Gaps:
 
-- **The digest is not checked.** A download is taken for complete by
-  its length, and a blob that is already in the cache is used as it is
-  found. What stands between you and other weights is TLS, the
-  revision, and the cache's permissions.
+- **A blob that is already in the cache is used as it is found**, its
+  digest not checked: one another tool put there, or one changed since
+  it was downloaded. What stands between you and other weights there is
+  the cache's permissions.
 - `HF_ENDPOINT` sends the download to any server, and `HF_HUB_CACHE`
   and `HF_HOME` point at any directory. These are yours to set, and
   whoever sets your environment already runs as you.
@@ -232,10 +238,13 @@ the clipboard.
 
 - The shell drops control characters from everything it draws
   (`sanitize` in `ui/tui/screen.rs`).
-- **A one-shot prompt does not**: `dwim "..."` prints the reply to
-  standard output and the rest to standard error as they come
-  (`cli/cmd/once.rs`), so that the reply can be piped. On a terminal,
-  escape sequences in them are obeyed.
+- A one-shot prompt, `dwim "..."`, drops them from what it prints to
+  a terminal, and leaves them in what goes to a file or a pipe, so that
+  the reply can be redirected whole (`cli/cmd/once.rs`). What reads
+  that file is given them.
+
+Neither drops characters that are not control characters but change
+how text reads, such as the bidirectional overrides.
 
 ### 7. The binary is not the one built
 
@@ -276,16 +285,14 @@ can send one, save for threat 4.
 ## Known gaps, in order
 
 1. No sandbox, by design. The mitigation is where you run `dwim`.
-2. The socket, and the output directory, at predictable paths in a
-   shared `/tmp` when there is no `XDG_RUNTIME_DIR`; the client does
-   not check the server's owner.
-3. Downloaded weights are not checked against their digests.
-4. Provider keys are readable by the model, from the environment and
+2. A command's output directory is at a predictable path in a shared
+   `/tmp`, and is used as it is found.
+3. Provider keys are readable by the model, from the environment and
    from their files.
-5. A plain `http` endpoint carries the key and the tool calls in the
+4. A plain `http` endpoint carries the key and the tool calls in the
    clear.
-6. One-shot output is not stripped of escape sequences.
-7. Releases are not signed.
+5. Weights already in the cache are not checked against their digests.
+6. Releases are not signed.
 
 ## Reporting
 

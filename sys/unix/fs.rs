@@ -7,6 +7,8 @@ use std::{
     path::Path,
 };
 
+use crate::sys::unix::user;
+
 /// Opens `path` for writing, truncating it. If the file is created, its
 /// mode is `0600`.
 pub fn create_private(path: &Path) -> io::Result<File> {
@@ -22,6 +24,15 @@ pub fn create_private(path: &Path) -> io::Result<File> {
 /// that already exist are left as they are.
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(path)
+}
+
+/// Whether `path` is a directory that is the user's alone: theirs, with no
+/// permission for their group or for others, and not a symbolic link to
+/// one. Nobody else can make, replace or open a file in such a directory.
+pub fn is_private_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| {
+        metadata.is_dir() && metadata.uid() == user::id() && metadata.mode() & 0o077 == 0
+    })
 }
 
 /// Creates a symbolic link at `path` pointing to `target`, which need not
@@ -49,7 +60,7 @@ pub fn set_readable(path: &Path, readable: bool) -> io::Result<()> {
 }
 
 /// Sets the mode of `path` to `mode`.
-fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 

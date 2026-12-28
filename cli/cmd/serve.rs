@@ -21,7 +21,7 @@ use crate::{
 
 /// Runs the server with the model as `settings` have it, until it exits.
 pub fn run(settings: &Settings) -> Result<(), Box<dyn Error>> {
-    let path = server::socket_path();
+    let path = server::socket_path()?;
     let sessions = settings.sessions.unwrap_or(Loaded::SESSIONS);
     if sessions == 0 {
         return Err("a server needs room for one session at least".into());
