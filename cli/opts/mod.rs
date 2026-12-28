@@ -30,10 +30,11 @@ pub struct Opts {
     /// where the model runs: local, on this machine, openrouter, with the
     /// key in OPENROUTER_API_KEY, vercel, Vercel's AI Gateway, with the
     /// key in AI_GATEWAY_API_KEY, cerebras, with the key in
-    /// CEREBRAS_API_KEY, or endpoint, your own server, whose address
-    /// /login takes (default: where /model last picked, else endpoint
-    /// where its address is kept, else local where the model runs here,
-    /// and a host there is a key to where it does not)
+    /// CEREBRAS_API_KEY, or endpoint, your own server, such as
+    /// llama.cpp's or vLLM's, whose address /login takes (default: where
+    /// /model last picked, else endpoint where its address is kept, else
+    /// local where the model runs here, and a host there is a key to
+    /// where it does not)
     #[argh(option)]
     pub provider: Option<Kind>,
 

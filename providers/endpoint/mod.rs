@@ -106,7 +106,9 @@ impl Dialect for Endpoint {
 }
 
 pub fn nowhere() -> String {
-    "there is no server to ask: /login takes its address, as http://localhost:8080".to_string()
+    "there is no server to ask: /login takes the address of your llama.cpp or vLLM server, \
+     as http://localhost:8080"
+        .to_string()
 }
 
 /// Opens a client at the server `served` describes, without probing it again.
