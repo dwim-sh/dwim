@@ -88,6 +88,8 @@ are the binaries.
   tokenizer, GGUF header, Hugging Face cache, and a directory for each
   model family
 - `tools/` - the tools, one file each; `call` parses a call
+- `skills/` - project skills under `.agents/skills/`: `SKILL.md` files
+  found, parsed, and loaded
 - `gpu/` - the `Device` trait: `cpu` is the reference, beside `cuda`,
   `vulkan` (WGSL kernels, compiled by `build.rs`) and `metal`
 - `sys/` - what is asked of the operating system: `darwin/`, `linux/`,

@@ -192,6 +192,7 @@ impl Opts {
             tools: self.tools,
             time_limit: self.time_limit.map(Duration::from_secs),
             served: None,
+            skills: Vec::new(),
         }
     }
 
