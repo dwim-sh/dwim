@@ -253,50 +253,21 @@ impl Screen {
         None
     }
 
-    /// Starts selecting text in the conversation or work under the mouse.
+    /// Starts selecting text in the conversation, work, or prompt under the mouse.
     pub fn press(&mut self, row: usize, column: usize) {
-        self.clear_selection();
         self.dragged = false;
-        for history in self
-            .renderer
-            .work
-            .iter_mut()
-            .chain([&mut self.renderer.history])
-        {
-            history.press(row, column);
-        }
+        self.renderer.press(row, column);
     }
 
     /// Extends a selection, scrolling its area at the top or bottom edge.
     pub fn drag(&mut self, row: usize, column: usize) {
         self.dragged = true;
-        for history in self
-            .renderer
-            .work
-            .iter_mut()
-            .chain([&mut self.renderer.history])
-        {
-            history.drag(row, column);
-        }
+        self.renderer.drag(row, column);
     }
 
     /// Copies a drag, or returns true for a click that can toggle a row.
     pub fn release(&mut self) -> bool {
-        let mut text = None;
-        for history in self
-            .renderer
-            .work
-            .iter_mut()
-            .chain([&mut self.renderer.history])
-        {
-            if let Some(selection) = history.selection.take()
-                && selection.anchor != selection.head
-            {
-                text = Some(history.selected_text(&selection));
-                history.selection = Some(selection);
-            }
-        }
-        if let Some(text) = text {
+        if let Some(text) = self.renderer.release() {
             if !text.is_empty() {
                 self.copy(&text);
             }
@@ -307,19 +278,11 @@ impl Screen {
     }
 
     pub fn has_selection(&self) -> bool {
-        self.renderer.history.selection.is_some()
-            || self
-                .renderer
-                .work
-                .as_ref()
-                .is_some_and(|work| work.selection.is_some())
+        self.renderer.has_selection()
     }
 
     pub fn clear_selection(&mut self) {
-        self.renderer.history.selection = None;
-        if let Some(work) = &mut self.renderer.work {
-            work.selection = None;
-        }
+        self.renderer.clear_selection();
     }
 
     pub fn selected(&self) -> Option<usize> {
@@ -378,12 +341,13 @@ impl Screen {
         streaming: &[Entry],
         live: &[Line],
         cursor: (usize, usize),
+        prompt: Option<&PromptInfo>,
     ) -> io::Result<()> {
         queue!(
             self.renderer.terminal.backend_mut(),
             BeginSynchronizedUpdate
         )?;
-        let drawn = self.renderer.draw(lines, streaming, live, cursor);
+        let drawn = self.renderer.draw(lines, streaming, live, cursor, prompt);
         let ended = queue!(self.renderer.terminal.backend_mut(), EndSynchronizedUpdate);
         let mut bytes = self.bytes.borrow_mut();
         let flushed = self.output.write_all(&bytes);
@@ -435,6 +399,9 @@ struct Renderer<B: Backend> {
     inset: u16,
     /// Whether the cursor is hidden, as where nothing is typed.
     cursorless: bool,
+    /// The input box drawn, and its selection, in place of the live lines.
+    prompt: Option<Prompt>,
+    prompt_selection: Option<Selection>,
 }
 
 impl<B: Backend> Renderer<B> {
@@ -449,6 +416,8 @@ impl<B: Backend> Renderer<B> {
             work_current: None,
             inset: 0,
             cursorless: false,
+            prompt: None,
+            prompt_selection: None,
         })
     }
 
@@ -490,12 +459,82 @@ impl<B: Backend> Renderer<B> {
         self.work_expanded = expanded;
     }
 
+    fn press(&mut self, row: usize, column: usize) {
+        self.clear_selection();
+        for history in self.work.iter_mut().chain([&mut self.history]) {
+            history.press(row, column);
+        }
+        if let Some(prompt) = &self.prompt
+            && row >= prompt.origin
+            && row < prompt.origin + prompt.ranges.len()
+        {
+            let at = prompt.cell_at(row, column);
+            self.prompt_selection = Some(Selection {
+                anchor: at,
+                head: at,
+            });
+        }
+    }
+
+    fn drag(&mut self, row: usize, column: usize) {
+        for history in self.work.iter_mut().chain([&mut self.history]) {
+            history.drag(row, column);
+        }
+        if let Some(prompt) = &self.prompt
+            && !prompt.ranges.is_empty()
+            && let Some(selection) = &mut self.prompt_selection
+        {
+            selection.head = prompt.cell_at(row, column);
+        }
+    }
+
+    fn release(&mut self) -> Option<String> {
+        let mut text = None;
+        for history in self.work.iter_mut().chain([&mut self.history]) {
+            if let Some(selection) = history.selection.take()
+                && selection.anchor != selection.head
+            {
+                text = Some(history.selected_text(&selection));
+                history.selection = Some(selection);
+            }
+        }
+        if let Some(selection) = self.prompt_selection.take()
+            && selection.anchor != selection.head
+            && let Some(prompt) = &self.prompt
+        {
+            let selected = prompt.selected_text(&selection);
+            if !selected.is_empty() {
+                text = Some(selected);
+                self.prompt_selection = Some(selection);
+            }
+        }
+        text
+    }
+
+    fn has_selection(&self) -> bool {
+        self.history.selection.is_some()
+            || self
+                .work
+                .as_ref()
+                .is_some_and(|work| work.selection.is_some())
+            || self.prompt_selection.is_some()
+    }
+
+    fn clear_selection(&mut self) {
+        self.history.selection = None;
+        if let Some(work) = &mut self.work {
+            work.selection = None;
+        }
+        self.prompt_selection = None;
+    }
+
     fn draw(
         &mut self,
         lines: &[Entry],
         streaming: &[Entry],
         live: &[Line],
         cursor: (usize, usize),
+        prompt: Option<&PromptInfo>,
     ) -> Result<(), B::Error> {
         let history = &mut self.history;
         let work = &mut self.work;
@@ -503,6 +542,8 @@ impl<B: Backend> Renderer<B> {
         let work_current = self.work_current;
         let inset = self.inset;
         let cursorless = self.cursorless;
+        let prompt_box = &mut self.prompt;
+        let prompt_selection = &mut self.prompt_selection;
         self.terminal.draw(|frame| {
             let area = content_area(frame.area(), inset);
             let columns = area.width.max(1) as usize;
@@ -555,6 +596,44 @@ impl<B: Backend> Renderer<B> {
                     TextLine::from(line.clone()),
                     Rect::new(area.x, y + row as u16, area.width, 1),
                 );
+            }
+            let next_prompt = prompt.and_then(|info| {
+                let end = (info.first + info.ranges.len()).min(cut + height);
+                let first_drawn = info.first.max(cut);
+                let count = end.saturating_sub(first_drawn);
+                let offset = first_drawn - info.first;
+                (count > 0).then(|| {
+                    let ranges = info.ranges[offset..offset + count].to_vec();
+                    let widths = ranges
+                        .iter()
+                        .map(|range| info.text[range.clone()].width())
+                        .collect();
+                    Prompt {
+                        ranges,
+                        widths,
+                        text: info.text.clone(),
+                        origin: y as usize + (first_drawn - cut),
+                        area_x: area.x as usize,
+                        columns,
+                    }
+                })
+            });
+            let stale = match (&*prompt_box, &next_prompt) {
+                (Some(prev), Some(next)) => {
+                    prev.columns != next.columns
+                        || prev.text != next.text
+                        || prev.ranges != next.ranges
+                }
+                _ => true,
+            };
+            if stale {
+                *prompt_selection = None;
+            }
+            *prompt_box = next_prompt;
+            if let (Some(prompt), Some(selection)) =
+                (prompt_box.as_ref(), prompt_selection.as_ref())
+            {
+                prompt.highlight(frame, selection);
             }
             if height > 0
                 && area.width > 0
@@ -945,6 +1024,7 @@ impl History {
 
 /// Text being selected with the mouse, from where the drag started to
 /// where it is now, each a row of its area and a column.
+#[derive(Clone, Copy)]
 struct Selection {
     anchor: (usize, usize),
     head: (usize, usize),
@@ -987,6 +1067,124 @@ pub struct TextRow {
     /// Whether the row is decoration only, such as a rule: copying leaves
     /// it out.
     pub ornament: bool,
+}
+
+/// The drawn rows of the input box, kept for mouse selection and copying.
+struct Prompt {
+    /// The byte range in `text` that each drawn row covers.
+    ranges: Vec<Range<usize>>,
+    /// The display width of each drawn row.
+    widths: Vec<usize>,
+    /// The input text the box was drawn from, so the copied text can be
+    /// sliced out exactly.
+    text: String,
+    /// The terminal row of the first row.
+    origin: usize,
+    /// The terminal column of the box's content.
+    area_x: usize,
+    /// The columns the box spans.
+    columns: usize,
+}
+
+impl Prompt {
+    fn cell_at(&self, row: usize, column: usize) -> (usize, usize) {
+        let row = row.clamp(self.origin, self.origin + self.ranges.len() - 1);
+        (row - self.origin, column.saturating_sub(self.area_x))
+    }
+
+    /// Highlights the selected cells of the input box reversed, skipping
+    /// the two-column prompt prefix.
+    fn highlight(&self, frame: &mut Frame, selection: &Selection) {
+        let (start, end) = selection.ordered();
+        for at in start.0..=end.0 {
+            let Some(&row_width) = self.widths.get(at) else {
+                break;
+            };
+            let to_edge = (row_width + 2).min(self.columns);
+            let from = if at == start.0 {
+                start.1.max(2).min(to_edge)
+            } else {
+                2.min(to_edge)
+            };
+            let to = if at == end.0 {
+                (end.1 + 1).min(to_edge)
+            } else {
+                to_edge
+            };
+            if to > from {
+                frame.buffer_mut().set_style(
+                    Rect::new(
+                        (self.area_x + from) as u16,
+                        (self.origin + at) as u16,
+                        (to - from) as u16,
+                        1,
+                    ),
+                    Style::new().reversed(),
+                );
+            }
+        }
+    }
+
+    /// The selected text of the input box, sliced out of the input text:
+    /// the prefix padding dropped, an explicit newline between lines of the
+    /// input text, and any spaces dropped at a wrap seam restored.
+    fn selected_text(&self, selection: &Selection) -> String {
+        let (start, end) = selection.ordered();
+        let mut text = String::new();
+        let mut started = false;
+        for at in start.0..=end.0 {
+            let Some(range) = self.ranges.get(at) else {
+                break;
+            };
+            let Some(columns) = selection.columns(at) else {
+                continue;
+            };
+            // The prefix is padding, not text: content starts at column 2.
+            let from = columns.start.saturating_sub(2);
+            let to = columns.end.saturating_sub(2);
+            if at == end.0 && to == 0 {
+                break;
+            }
+            if at > start.0 {
+                let hard = range.start > 0 && self.text.as_bytes()[range.start - 1] == b'\n';
+                if hard {
+                    text.push('\n');
+                } else if started {
+                    let before = &self.ranges[at - 1];
+                    text.push_str(&self.text[before.end..range.start]);
+                }
+            }
+            let line = &self.text[range.clone()];
+            let mut col = 0;
+            for grapheme in Span::raw(line).styled_graphemes(Style::default()) {
+                if col >= to {
+                    break;
+                }
+                let width = grapheme.symbol.width();
+                if col + width > from || (width == 0 && col == from) {
+                    text.push_str(grapheme.symbol);
+                    started = true;
+                }
+                col += width;
+            }
+            if from < col || (line.is_empty() && from == 0 && to > 0) {
+                started = true;
+            }
+        }
+        text
+    }
+}
+
+/// Where in the live lines the input box begins, the byte ranges of its
+/// visible rows, and the input text itself — the caller of `Screen::draw`
+/// passes this so the screen can select and copy from the input box.
+pub struct PromptInfo {
+    /// The index of the first box line in the live lines.
+    pub first: usize,
+    /// The byte range in `text` each drawn line of the box covers.
+    pub ranges: Vec<Range<usize>>,
+    /// The text the box was drawn from.
+    pub text: String,
 }
 
 /// Keeps the trailing disclosure visible when a result needs shortening.
@@ -1198,7 +1396,7 @@ pub fn wrap(text: &str, width: usize) -> Vec<&str> {
 }
 
 /// Wraps text like `wrap`, returning where in the text each line is.
-fn wrap_ranges(text: &str, width: usize) -> Vec<Range<usize>> {
+pub fn wrap_ranges(text: &str, width: usize) -> Vec<Range<usize>> {
     let width = width.max(1);
     let mut lines = Vec::new();
     let mut pos = 0;
@@ -1412,7 +1610,37 @@ mod tests {
         ) -> Result<(), B::Error> {
             let entries =
                 |lines: &[Line]| -> Vec<Entry> { lines.iter().cloned().map(Entry::Line).collect() };
-            self.draw(&entries(lines), &entries(streaming), live, cursor)
+            self.draw(&entries(lines), &entries(streaming), live, cursor, None)
+        }
+
+        /// Draws a prompt box the way `draw` does: one live line per laid-out
+        /// row, prefixed with its marker, and the PromptInfo describing the box.
+        fn draw_prompt(
+            &mut self,
+            text: &str,
+            width: usize,
+            cursor: (usize, usize),
+        ) -> Result<(), B::Error> {
+            let ranges = wrap_ranges(text, width);
+            let live: Vec<Line> = ranges
+                .iter()
+                .enumerate()
+                .map(|(i, range)| {
+                    let prefix = if i == 0 {
+                        span("› ").green()
+                    } else {
+                        span("  ")
+                    };
+                    let line = &text[range.clone()];
+                    vec![prefix, span(line)]
+                })
+                .collect();
+            let info = PromptInfo {
+                first: 0,
+                ranges,
+                text: text.to_string(),
+            };
+            self.draw(&[], &[], &live, cursor, Some(&info))
         }
     }
 
@@ -1938,7 +2166,9 @@ mod tests {
         let mut renderer = Renderer::new(TestBackend::new(24, 12)).unwrap();
         let reply =
             "Run **this**:\n```sh\nfor f in *.rs; do\n    wc -l \"$f\"\ndone\n```\nand wait";
-        renderer.draw(&markdown(reply), &[], &[], (0, 0)).unwrap();
+        renderer
+            .draw(&markdown(reply), &[], &[], (0, 0), None)
+            .unwrap();
         let rows = renderer.history.rows.len();
         // From the rule at the head of the code to its last line, margins
         // and all.
@@ -1966,11 +2196,13 @@ mod tests {
                      | name | what it is |\n|---|---|\n| alpha | the first letter of them |\n\n\
                      ```\ncode stays\n```";
         let mut renderer = Renderer::new(TestBackend::new(60, 30)).unwrap();
-        renderer.draw(&markdown(reply), &[], &[], (0, 0)).unwrap();
+        renderer
+            .draw(&markdown(reply), &[], &[], (0, 0), None)
+            .unwrap();
         let wide = renderer.history.rows.len();
         for columns in [24, 60] {
             renderer.terminal.backend_mut().resize(columns, 30);
-            renderer.draw(&[], &[], &[], (0, 0)).unwrap();
+            renderer.draw(&[], &[], &[], (0, 0), None).unwrap();
             let rows = &renderer.history.rows;
             assert!(rows.iter().all(|row| width(&row.line) <= columns as usize));
             let text = buffer_text(renderer.terminal.backend().buffer());
@@ -2103,6 +2335,101 @@ mod tests {
         input.set("ab\ncd".to_string());
         input.home();
         assert_eq!(input.layout(10).1, (1, 0));
+    }
+
+    #[test]
+    fn a_drag_in_the_prompt_box_copies_multiline_and_wrapped_input_whole() {
+        let mut renderer = Renderer::new(TestBackend::new(40, 5)).unwrap();
+        renderer.inset = 2;
+        let text = "one two\nthree four";
+        renderer.draw_prompt(text, 20, (0, 0)).unwrap();
+        let origin = renderer.prompt.as_ref().unwrap().origin;
+        // Drag from the first content column of row 0 to the end of row 1.
+        renderer.press(origin, 4);
+        renderer.drag(origin + 1, 13);
+        assert_eq!(renderer.release().as_deref(), Some("one two\nthree four"));
+        assert!(renderer.has_selection());
+
+        // Wrapped rows restore the spaces dropped at the wrap seam.
+        let mut renderer = Renderer::new(TestBackend::new(30, 5)).unwrap();
+        renderer
+            .draw_prompt("alpha   beta gamma", 8, (0, 0))
+            .unwrap();
+        let origin = renderer.prompt.as_ref().unwrap().origin;
+        renderer.press(origin, 2);
+        renderer.drag(origin + 2, 7);
+        assert_eq!(renderer.release().as_deref(), Some("alpha   beta gamma"));
+        // Just the middle row.
+        renderer.press(origin + 1, 2);
+        renderer.drag(origin + 1, 5);
+        assert_eq!(renderer.release().as_deref(), Some("beta"));
+        // Starting past the end of row 0 does not prepend a wrap seam space.
+        renderer.press(origin, 15);
+        renderer.drag(origin + 1, 5);
+        assert_eq!(renderer.release().as_deref(), Some("beta"));
+    }
+
+    #[test]
+    fn a_click_or_empty_drag_in_the_prompt_leaves_no_selection() {
+        let mut renderer = Renderer::new(TestBackend::new(30, 5)).unwrap();
+        renderer.draw_prompt("one\ntwo", 20, (0, 0)).unwrap();
+        let origin = renderer.prompt.as_ref().unwrap().origin;
+        // Click without dragging clears selection on release.
+        renderer.press(origin, 3);
+        assert_eq!(renderer.release(), None);
+        assert!(!renderer.has_selection());
+        // Dragging only over the prefix copies nothing and clears selection.
+        renderer.press(origin, 0);
+        renderer.drag(origin, 1);
+        assert_eq!(renderer.release(), None);
+        assert!(!renderer.has_selection());
+        // Dragging from row 0 into the prefix of row 1 omits a trailing newline.
+        renderer.press(origin, 2);
+        renderer.drag(origin + 1, 1);
+        assert_eq!(renderer.release().as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn a_prompt_selection_preserves_combining_and_wide_graphemes() {
+        let mut renderer = Renderer::new(TestBackend::new(30, 5)).unwrap();
+        renderer.draw_prompt("e\u{301}界x", 20, (0, 0)).unwrap();
+        let origin = renderer.prompt.as_ref().unwrap().origin;
+        renderer.press(origin, 1);
+        renderer.drag(origin, 2);
+        assert_eq!(renderer.release().as_deref(), Some("e\u{301}"));
+        renderer.press(origin, 2);
+        renderer.drag(origin, 3);
+        assert_eq!(renderer.release().as_deref(), Some("e\u{301}界"));
+    }
+
+    #[test]
+    fn the_prompt_box_highlights_selected_cells_and_clips_to_short_and_narrow_screens() {
+        let mut renderer = Renderer::new(TestBackend::new(30, 4)).unwrap();
+        let text = "alpha beta gamma";
+        renderer.draw_prompt(text, 8, (0, 0)).unwrap();
+        let origin = renderer.prompt.as_ref().unwrap().origin;
+        renderer.press(origin, 2);
+        renderer.drag(origin + 2, 6);
+        renderer.draw_prompt(text, 8, (0, 0)).unwrap();
+        let buffer = renderer.terminal.backend().buffer();
+        let reversed = |x, y| {
+            buffer[(x, y)]
+                .modifier
+                .contains(ratatui::style::Modifier::REVERSED)
+        };
+        assert!(reversed(2, 1));
+        assert!(reversed(2, 2) && reversed(5, 2) && !reversed(6, 2));
+        assert!(reversed(2, 3) && reversed(6, 3) && !reversed(7, 3));
+        assert!(!reversed(0, 1) && !reversed(1, 1));
+
+        // Resizing clears the stale prompt selection and clips safely.
+        renderer.terminal.backend_mut().resize(3, 2);
+        renderer.draw_prompt("界\n界\n界", 1, (0, 0)).unwrap();
+        assert!(!renderer.has_selection());
+        let origin = renderer.prompt.as_ref().unwrap().origin;
+        renderer.press(origin, 0);
+        renderer.drag(origin + 5, 10);
+        renderer.draw_prompt("界\n界\n界", 1, (0, 0)).unwrap();
     }
 
     fn buffer_text(buffer: &Buffer) -> String {

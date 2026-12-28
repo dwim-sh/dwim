@@ -17,6 +17,7 @@ use std::{
     error::Error,
     mem,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -609,10 +610,13 @@ impl App {
                             return Ok(());
                         }
                     }
-                    Key::Paste(text) => match &mut self.key_entry {
-                        Some(entry) => entry.paste(&screen::sanitize(&text)),
-                        None => self.input.insert(&screen::sanitize(&text)),
-                    },
+                    Key::Paste(text) => {
+                        self.screen.clear_selection();
+                        match &mut self.key_entry {
+                            Some(entry) => entry.paste(&screen::sanitize(&text)),
+                            None => self.input.insert(&screen::sanitize(&text)),
+                        }
+                    }
                     Key::Mouse(mouse) => match mouse.kind {
                         MouseEventKind::ScrollUp => self.scroll(false, mouse.row as usize),
                         MouseEventKind::ScrollDown => self.scroll(true, mouse.row as usize),
@@ -1755,14 +1759,19 @@ impl App {
     }
 
     fn echo_with(&mut self, message: &str, prompt: Span<'static>) {
-        let (columns, _) = self.screen.size();
         self.lines.push(Line::new().into());
-        for (i, line) in screen::wrap(message, columns.saturating_sub(2))
-            .into_iter()
-            .enumerate()
-        {
-            let prompt = if i == 0 { prompt.clone() } else { span("  ") };
-            self.lines.push(vec![prompt, span(line)].into());
+        for (i, line) in message.split('\n').enumerate() {
+            let lead = if i == 0 { prompt.clone() } else { span("  ") };
+            let text = line.to_string();
+            self.lines.push(Entry::Flow(Rc::new(move |columns| {
+                let indent = 2.min(columns / 3);
+                let mut rows =
+                    screen::wrap_indented(&vec![lead.clone(), span(text.clone())], columns, indent);
+                if let Some(first) = rows.first_mut() {
+                    first.indent = 2.min(columns);
+                }
+                rows
+            })));
         }
         self.lines.push(Line::new().into());
     }
@@ -2317,20 +2326,35 @@ impl App {
             if let Some(last) = lines.last() {
                 self.blank = last.is_blank();
             }
-            self.screen.draw(&lines, &streaming, &live, cursor)?;
+            self.screen.draw(&lines, &streaming, &live, cursor, None)?;
             return Ok(());
         }
 
         // Keep room for the conversation by limiting the draft to a third
         // of the screen, scrolled to show the cursor.
-        let (text, (row, column)) = self.input.layout(columns.saturating_sub(2).max(1));
+        let width = columns.saturating_sub(2).max(1);
+        let (text, (row, column)) = self.input.layout(width);
         let height = rows
             .saturating_sub(live.len() + 3)
             .max(1)
             .min((rows / 3).max(1));
         let first = (row + 1).saturating_sub(height);
         live.push(vec![span("─".repeat(columns)).dark_gray()]);
+        let box_start = live.len();
         let cursor = (live.len() + row - first, 2 + column);
+        let prompt_info = (!self.input.is_empty()).then(|| {
+            let text_input = self.input.text().to_string();
+            let ranges = screen::wrap_ranges(&text_input, width)
+                .into_iter()
+                .skip(first)
+                .take(height)
+                .collect();
+            screen::PromptInfo {
+                first: box_start,
+                ranges,
+                text: text_input,
+            }
+        });
         for (i, line) in text.into_iter().enumerate().skip(first).take(height) {
             let prompt = match i {
                 0 if self.shell_mode => span("› ").yellow(),
@@ -2362,7 +2386,8 @@ impl App {
         if let Some(last) = lines.last() {
             self.blank = last.is_blank();
         }
-        self.screen.draw(&lines, &streaming, &live, cursor)?;
+        self.screen
+            .draw(&lines, &streaming, &live, cursor, prompt_info.as_ref())?;
         Ok(())
     }
 
@@ -2460,7 +2485,7 @@ impl App {
         let (live, cursor) = welcome.rows(columns, rows, &step, self.said.as_ref());
         self.screen.show_cursor(cursor.is_some());
         self.screen
-            .draw(&lines, &[], &live, cursor.unwrap_or_default())?;
+            .draw(&lines, &[], &live, cursor.unwrap_or_default(), None)?;
         Ok(())
     }
 
