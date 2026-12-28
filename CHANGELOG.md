@@ -1,5 +1,11 @@
 # dwim Changelog
 
+## [0.6.5] - 2026-12-28
+
+### Added
+
+- ui/tui: Select and copy text from the prompt (#351)
+
 ## [0.6.4] - 2026-12-27
 
 ### Added
@@ -550,6 +556,7 @@
 
 - Initial commit
 
+[0.6.5]: https://github.com/dwim-sh/dwim/compare/v0.6.4...v0.6.5
 [0.6.4]: https://github.com/dwim-sh/dwim/compare/v0.6.3...v0.6.4
 [0.6.3]: https://github.com/dwim-sh/dwim/compare/v0.6.2...HEAD
 [0.6.2]: https://github.com/dwim-sh/dwim/compare/v0.6.1...v0.6.2
