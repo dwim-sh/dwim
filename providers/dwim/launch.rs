@@ -5,7 +5,7 @@ use std::{
     env,
     fs::OpenOptions,
     path::PathBuf,
-    process::{Command, Stdio},
+    process::Stdio,
     thread,
     time::{Duration, Instant},
 };
@@ -296,23 +296,8 @@ fn spawn(options: &Options) -> Result<()> {
         }
         None => Stdio::null(),
     };
-    let mut command = Command::new("sh");
-    command
-        .arg("-c")
-        .arg(r#"exec "$0" "$@" &"#)
-        .arg(exe)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(log);
-    sys::process::own_group(&mut command);
-    let status = command
-        .status()
-        .map_err(|e| format!("cannot start the dwim server: {e}"))?;
-    if !status.success() {
-        return Err("cannot start the dwim server".into());
-    }
-    Ok(())
+    sys::process::start_detached(&exe, &args, log)
+        .map_err(|e| format!("cannot start the dwim server: {e}").into())
 }
 
 /// Where the server's log is: in the user's state directory

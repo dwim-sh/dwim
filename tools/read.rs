@@ -429,6 +429,7 @@ mod tests {
             read("/nonexistent/file", None).starts_with("error: cannot read /nonexistent/file: ")
         );
         assert!(read("/", None).starts_with("error: / is a directory"));
+        #[cfg(unix)]
         assert_eq!(
             read("/dev/null", None),
             "error: /dev/null is not a regular file"

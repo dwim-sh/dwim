@@ -16,7 +16,7 @@ use std::{
 use serde_json::Value;
 
 use crate::tools::{
-    Parameter, Signature, Tool, cut, directory, plural, required, search, string, within,
+    Parameter, Signature, Tool, cut, directory, glob, plural, required, search, string, within,
     without_ending,
 };
 
@@ -80,6 +80,9 @@ fn run(dir: &Path, arguments: &Value) -> Result<String, String> {
     let path = directory(arguments).unwrap_or(".");
     within(NAME, dir, path)?;
     let glob = string(arguments, "glob").filter(|glob| !glob.is_empty());
+    if !ripgrep() && !grep_available() {
+        return search_files(dir, path, pattern, glob);
+    }
     let mut command = if ripgrep() {
         let mut command = Command::new("rg");
         command.args([
@@ -135,7 +138,7 @@ fn run(dir: &Path, arguments: &Value) -> Result<String, String> {
             more = true;
             break;
         }
-        matches.push(shown(&line));
+        matches.push(shown(&line, path));
     }
     if more {
         let _ = child.kill();
@@ -170,21 +173,108 @@ fn run(dir: &Path, arguments: &Value) -> Result<String, String> {
 
 /// A match as the model sees it: text, without a carriage return at its
 /// end, cut at [`LINE`] bytes with a mark.
-fn shown(line: &[u8]) -> String {
+fn shown(line: &[u8], path: &str) -> String {
     let mut text = String::from_utf8_lossy(without_ending(line)).into_owned();
+    if let Some(rest) = text.strip_prefix(path)
+        && let Some(at) = rest.find(':')
+    {
+        let file = rest[..at].replace('\\', "/");
+        text = format!("{path}{file}{}", &rest[at..]);
+    }
     cut(&mut text, LINE);
     text
 }
 
 /// What a match sorts by: its file, then its line as a number.
 fn key(line: &str) -> (String, u64) {
-    let mut parts = line.splitn(3, ':');
-    let file = parts.next().unwrap_or_default().to_string();
-    let number = parts
-        .next()
-        .and_then(|number| number.parse().ok())
-        .unwrap_or(0);
-    (file, number)
+    for (at, _) in line.match_indices(':') {
+        if let Some((number, _)) = line[at + 1..].split_once(':')
+            && let Ok(number) = number.parse()
+        {
+            return (line[..at].to_string(), number);
+        }
+    }
+    (line.to_string(), 0)
+}
+
+/// Whether the fallback search program is installed.
+fn grep_available() -> bool {
+    static GREP: OnceLock<bool> = OnceLock::new();
+    *GREP.get_or_init(|| {
+        Command::new("grep")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })
+}
+
+/// Searches files directly when neither ripgrep nor grep is installed.
+fn search_files(
+    dir: &Path,
+    path: &str,
+    pattern: &str,
+    glob: Option<&str>,
+) -> Result<String, String> {
+    let regex = fancy_regex::Regex::new(pattern).map_err(|e| format!("invalid pattern: {e}"))?;
+    let root = dir.join(path);
+    let files = if root.is_file() {
+        vec![root]
+    } else {
+        glob::search_paths(&root, glob)
+            .into_iter()
+            .map(|file| root.join(file))
+            .collect()
+    };
+    let what = match glob {
+        Some(glob) => format!("{pattern} in {path} ({glob})"),
+        None => format!("{pattern} in {path}"),
+    };
+    let mut found = Vec::new();
+    let mut more = false;
+    for file in files {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let name = match file.strip_prefix(dir.join(path)) {
+            Ok(relative) if !relative.as_os_str().is_empty() => format!(
+                "{}/{}",
+                path.trim_end_matches(['/', '\\']),
+                relative.to_string_lossy().replace('\\', "/")
+            ),
+            _ => path.to_string(),
+        };
+        for (number, line) in text.lines().enumerate() {
+            if regex
+                .is_match(line)
+                .map_err(|e| format!("search failed: {e}"))?
+            {
+                if found.len() == MOST {
+                    more = true;
+                    break;
+                }
+                let mut line = format!("{name}:{}:{line}", number + 1);
+                cut(&mut line, LINE);
+                found.push(line);
+            }
+        }
+        if more {
+            break;
+        }
+    }
+    let note = if more {
+        format!(
+            "[the first {MOST} matches for {what}; narrow the pattern, the path or the glob for the rest]"
+        )
+    } else if found.is_empty() {
+        return Ok(format!("[no matches for {what}]"));
+    } else {
+        format!(
+            "[{} {} for {what}]",
+            found.len(),
+            plural(found.len() as u64, "match", "matches")
+        )
+    };
+    Ok(format!("{}\n{note}", found.join("\n")))
 }
 
 #[cfg(test)]

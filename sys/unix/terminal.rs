@@ -6,6 +6,14 @@ use std::{
     os::fd::AsFd,
 };
 
+/// Keeps terminal output settings in effect while held.
+pub struct Console;
+
+/// Unix terminals already support escape sequences.
+pub fn enable() -> Console {
+    Console
+}
+
 /// Standard output as a file of its own, which writes straight through:
 /// `Stdout` sends what it is given up to its last newline at once and holds
 /// the rest, so a frame written to it reaches the terminal in two parts.

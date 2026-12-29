@@ -1,18 +1,23 @@
 //! Operating system interfaces.
 //!
-//! `darwin` (macOS) and `linux` export the same modules, and the ones for
-//! the build target are re-exported here. Code common to all Unix targets
-//! lives in `unix`.
+//! Platform implementations are re-exported here. Code common to Unix
+//! targets lives in `unix`.
 
 #[cfg(target_vendor = "apple")]
 mod darwin;
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(target_os = "linux")]
 mod linux;
+#[cfg(unix)]
 mod unix;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(target_vendor = "apple")]
 pub use darwin::{browser, clipboard, memory};
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(target_os = "linux")]
 pub use linux::{browser, clipboard, memory};
 
+#[cfg(unix)]
 pub use unix::{dirs, fs, mmap, net, process, terminal, user};
+#[cfg(windows)]
+pub use windows::{browser, clipboard, dirs, fs, memory, mmap, net, process, terminal, user};

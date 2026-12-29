@@ -39,6 +39,13 @@ To install the latest development version:
 cargo install --git https://github.com/dwim-sh/dwim
 ```
 
+On Windows, build from a checkout with the Rust toolchain named in
+`rust-toolchain.toml` and the MSVC C++ build tools installed. Run
+`cargo build --release`, then `target\release\dwim.exe`. Commands run in
+Windows PowerShell by default. Use `--shell` to select another shell.
+The optional Python tool requires Python on PATH or `DWIM_PYTHON` set
+to its executable. CUDA is tried first, with Vulkan as the fallback.
+
 Or, from a checkout, with the manual page:
 
 ```console

@@ -1,4 +1,5 @@
 import ast, builtins, contextlib, io, json, os, re, signal, subprocess, sys, tempfile, traceback, types
+import _thread, math, shutil, threading, time
 
 LIMIT = 6000
 TIMEOUT = int(sys.argv[1]) if len(sys.argv) > 1 else 120
@@ -26,14 +27,14 @@ class TimedOut(BaseException):
 
 
 def _tool(name, arguments):
-    left = signal.alarm(0)
+    left = _alarm(0)
     try:
         CHANNEL.write(json.dumps({"call": name, "arguments": arguments}) + "\n")
         CHANNEL.flush()
         answer = json.loads(REQUESTS.readline())
     finally:
         if left:
-            signal.alarm(left)
+            _alarm(left)
     return answer["ok"], answer["text"]
 
 
@@ -69,12 +70,47 @@ def read(path, start=1, end=None):
     return Out(shown + (f"\n[{len(lines)} lines in all]" if end < len(lines) or start > 1 else ""))
 
 
+def _search(pattern, path, context=0, source_only=False):
+    try:
+        regex = re.compile(pattern)
+    except re.error as error:
+        return f"error: {error}"
+    if os.path.isfile(path):
+        files = [path]
+    else:
+        files = []
+        for root, dirs, names in os.walk(path):
+            dirs[:] = sorted(d for d in dirs if d not in (".git", ".venv", "target", "node_modules", "__pycache__"))
+            files.extend(os.path.join(root, name) for name in sorted(names))
+    results = []
+    for file in files:
+        if source_only and not file.endswith((".py", ".rs", ".js", ".ts", ".go", ".c", ".h", ".cpp")):
+            continue
+        try:
+            with open(file, encoding="utf-8") as stream:
+                lines = stream.read().splitlines()
+        except (OSError, UnicodeError):
+            continue
+        selected = set()
+        for i, line in enumerate(lines):
+            if regex.search(line):
+                selected.update(range(max(0, i - context), min(len(lines), i + context + 1)))
+        for i in sorted(selected):
+            results.append(f"{file}:{i + 1}:{lines[i]}")
+            if len(results) >= 10000:
+                return "\n".join(results)
+    return "\n".join(results)
+
+
 def grep(pattern, path=".", context=0):
     command = ["rg", "-n", "--no-heading", "-C", str(context), "-e", pattern, path]
     try:
         done = subprocess.run(command, capture_output=True, text=True, timeout=60)
     except FileNotFoundError:
-        done = subprocess.run(["grep", "-rnE", "-C", str(context), "--exclude-dir=.venv", "--exclude-dir=.git", pattern, path], capture_output=True, text=True, timeout=60)
+        try:
+            done = subprocess.run(["grep", "-rnE", "-C", str(context), "--exclude-dir=.venv", "--exclude-dir=.git", pattern, path], capture_output=True, text=True, timeout=60)
+        except FileNotFoundError:
+            return Out(_search(pattern, path, context) or "[no match]")
     if done.returncode > 1:
         return Out(f"error: {done.stderr.strip()}")
     return Out(done.stdout.rstrip() or "[no match]")
@@ -150,17 +186,22 @@ def attempt(edits, check, timeout=None, keep=True):
 
 
 def original(check, timeout=None):
-    place = os.path.join(tempfile.mkdtemp(prefix="dwim-original-"), "copy")
-    made = sh(f"git worktree prune; git worktree add --detach --force {place} HEAD >/dev/null 2>&1 && echo made", 60)
-    if "made" not in made:
-        return Out(f"[could not make a copy of the committed code: {made}]")
-    try:
-        for name in (".venv", "node_modules", ".cargo"):
-            if os.path.isdir(name) and not os.path.exists(f"{place}/{name}"):
-                os.symlink(os.path.abspath(name), f"{place}/{name}")
-        passed, output = _check(f"cd {place} && {check}" if isinstance(check, str) else check, timeout)
-    finally:
-        sh(f"git worktree remove --force {place}; rm -rf {os.path.dirname(place)}; git worktree prune", 60)
+    with tempfile.TemporaryDirectory(prefix="dwim-original-") as root:
+        place = os.path.join(root, "copy")
+        made = subprocess.run(["git", "worktree", "add", "--detach", place, "HEAD"], capture_output=True, text=True, timeout=60)
+        if made.returncode:
+            return Out(f"[could not make a copy of the committed code: {made.stderr}]")
+        previous = os.getcwd()
+        try:
+            for name in (".venv", "node_modules", ".cargo"):
+                if os.path.isdir(name) and not os.path.exists(os.path.join(place, name)):
+                    with contextlib.suppress(OSError):
+                        os.symlink(os.path.abspath(name), os.path.join(place, name), target_is_directory=True)
+            os.chdir(place)
+            passed, output = _check(check, timeout)
+        finally:
+            os.chdir(previous)
+            subprocess.run(["git", "worktree", "remove", "--force", place], capture_output=True, timeout=60)
     return Out(f"[on the committed code, without your changes: {_verdict(passed)}]\n" + _clip(output.rstrip(), 3000))
 
 
@@ -259,13 +300,17 @@ def refs(name, path="."):
         done = subprocess.run(["rg", "-n", "--no-heading", "-w", "--type-add", "src:*.{py,rs,js,ts,go,c,h,cpp}", "-t", "src", name, path], capture_output=True, text=True, timeout=60)
         out = done.stdout
     except FileNotFoundError:
-        out = subprocess.run(["grep", "-rnw", "--exclude-dir=.venv", "--exclude-dir=.git", "--exclude-dir=target", name, path], capture_output=True, text=True, timeout=60).stdout
+        try:
+            out = subprocess.run(["grep", "-rnw", "--exclude-dir=.venv", "--exclude-dir=.git", "--exclude-dir=target", name, path], capture_output=True, text=True, timeout=60).stdout
+        except FileNotFoundError:
+            out = _search(r"\b" + re.escape(name) + r"\b", path, source_only=True)
     groups = {}
     cache = {}
     for line in out.splitlines()[:400]:
-        file, number, text = (line.split(":", 2) + ["", ""])[:3]
-        if not number.isdigit():
+        match = re.match(r"^(.*?):(\d+):(.*)$", line)
+        if not match:
             continue
+        file, number, text = match.groups()
         if file not in cache:
             try:
                 cache[file] = _items(file)[0]
@@ -296,10 +341,30 @@ def alarm(signum, frame):
     raise TimedOut("the code ran past its time limit")
 
 
+_timer = None
+_deadline = None
+
+
+def _alarm(seconds):
+    global _timer, _deadline
+    if hasattr(signal, "alarm"):
+        return signal.alarm(seconds)
+    left = max(0, math.ceil(_deadline - time.monotonic())) if _deadline else 0
+    if _timer:
+        _timer.cancel()
+    _timer, _deadline = None, None
+    if seconds:
+        _deadline = time.monotonic() + seconds
+        _timer = threading.Timer(seconds, _thread.interrupt_main)
+        _timer.daemon = True
+        _timer.start()
+    return left
+
+
 def run(code, timeout):
     buffer = io.StringIO()
-    signal.signal(signal.SIGALRM, alarm)
-    signal.alarm(timeout)
+    signal.signal(getattr(signal, "SIGALRM", signal.SIGINT), alarm)
+    _alarm(timeout)
     try:
         with contextlib.redirect_stdout(buffer), contextlib.redirect_stderr(buffer):
             tree = compile(code, "<call>", "exec", dont_inherit=True)
@@ -319,15 +384,15 @@ def run(code, timeout):
         where = "".join(f"  line {frame.lineno}: {source[frame.lineno - 1].strip() if 0 < frame.lineno <= len(source) else ''}\n" for frame in frames)
         buffer.write(f"\nTraceback, in your code:\n{where}{''.join(traceback.format_exception_only(type(error), error)).strip()}")
     finally:
-        signal.alarm(0)
+        _alarm(0)
     return buffer.getvalue()
 
 
 def main():
     global CHANNEL, REQUESTS
     sys.path[:0] = [os.getcwd()] + [path for path in os.environ.get("PYTHONPATH", "").split(os.pathsep) if path]
-    channel = os.fdopen(os.dup(1), "w")
-    requests = os.fdopen(os.dup(0), "r")
+    channel = os.fdopen(os.dup(1), "w", encoding="utf-8", newline="\n")
+    requests = os.fdopen(os.dup(0), "r", encoding="utf-8")
     CHANNEL, REQUESTS = channel, requests
     os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
     os.dup2(os.open(os.devnull, os.O_RDONLY), 0)

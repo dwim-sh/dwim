@@ -312,7 +312,7 @@ impl Default for Bash {
         sweep(&tmp);
         let n = OUTPUT_DIRS.fetch_add(1, Ordering::Relaxed);
         Self {
-            shell: PathBuf::from("sh"),
+            shell: sys::process::shell(),
             outputs: tmp.join(format!("dwim-{}-{n}", process::id())),
             calls: 0,
             retain: RETAINED,
@@ -373,14 +373,8 @@ impl Bash {
         }
         self.calls += 1;
         self.left.retain(Left::running);
-        // `set -o pipefail` first, on its own line, and only in a shell
-        // that has it. `set` is a special builtin: an option it does not
-        // know ends a shell such as dash on the spot, with status 2 and the
-        // command not run, so a subshell tries it first.
-        let script = format!("(set -o pipefail) 2>/dev/null && set -o pipefail\n{command}");
-        let mut shell = Command::new(&self.shell);
+        let mut shell = sys::process::shell_command(&self.shell, command);
         shell
-            .args(["-c", &script])
             .envs(ENVIRONMENT.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -724,13 +718,34 @@ impl Left {
 /// what stops it, if it is still of the process group `group`.
 fn left_running(group: Option<u32>, stdout: &Stream, stderr: &Stream) -> String {
     let stop = group
-        .map(|group| format!(", and kill -- -{group} stops it"))
+        .map(|group| match cfg!(windows) {
+            true => format!(", and taskkill /PID {group} /T /F stops it"),
+            false => format!(", and kill -- -{group} stops it"),
+        })
         .unwrap_or_default();
     format!(
         "[the command left something running in the background: what it prints is kept in {} and {}{stop}]",
         stdout.path.display(),
         stderr.path.display()
     )
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn runs_powershell_and_reports_failure() {
+        let mut bash = Bash::default();
+        let run = |bash: &mut Bash, command: &str| {
+            crate::tools::shown(
+                bash.run(Path::new("."), &serde_json::json!({ "command": command })),
+            )
+        };
+        assert!(run(&mut bash, "Write-Output 'hello'").contains("hello\n[exit code 0]"));
+        assert!(run(&mut bash, "exit 7").ends_with("[exit code 7]"));
+        assert!(run(&mut bash, "cmd /c exit 9").ends_with("[exit code 9]"));
+    }
 }
 
 /// Whether a shell command would take away for good changes to the files
@@ -1350,7 +1365,7 @@ fn report(stdout: &Stream, stderr: &Stream, status: &str) -> String {
     text
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::sync::mpsc;
 

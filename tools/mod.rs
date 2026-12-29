@@ -542,7 +542,7 @@ mod tests {
         tools.plan.lay(vec!["change".to_string()], None);
         tools.changed("a.rs");
         let slow =
-            call(r#"{"name": "bash", "arguments": {"command": "sleep 2; true", "timeout": 1}}"#);
+            call(r#"{"name": "bash", "arguments": {"command": "sleep 2; exit 0", "timeout": 1}}"#);
         let detached = tools.run(&slow);
         assert!(detached.contains("job 1"), "{detached}");
         assert_eq!(tools.plan().steps()[0].check, None);

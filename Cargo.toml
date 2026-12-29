@@ -24,7 +24,6 @@ base64 = "0.23.1"
 crossterm = "0.29.0"
 dirs = "7.0.0"
 fancy-regex = "0.19.1"
-libc = "0.2.189"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 rayon = "1.12.0"
 ring = "0.17.14"
@@ -35,6 +34,9 @@ ureq = "3.4.1"
 
 [dev-dependencies]
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.189"
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2 = "0.6.4"

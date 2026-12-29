@@ -358,7 +358,10 @@ pub fn printed(output: &str) -> &str {
 
 /// The Python to run: the one `DWIM_PYTHON` names, or `python3` on the path.
 pub fn interpreter() -> PathBuf {
-    env::var_os("DWIM_PYTHON").map_or_else(|| PathBuf::from("python3"), PathBuf::from)
+    env::var_os("DWIM_PYTHON").map_or_else(
+        || PathBuf::from(if cfg!(windows) { "python" } else { "python3" }),
+        PathBuf::from,
+    )
 }
 
 #[cfg(test)]
@@ -371,7 +374,7 @@ mod tests {
         let found = Command::new(interpreter())
             .arg("--version")
             .output()
-            .is_ok();
+            .is_ok_and(|output| output.status.success());
         found.then(|| Tools::new(&env::temp_dir()))
     }
 
@@ -414,7 +417,7 @@ mod tests {
         fs::write(dir.join("f.py"), "x = 1\n").unwrap();
         let failed = tools
             .python_run(
-                "attempt([('f.py', 'x = 1', 'x = 2')], 'grep -q \"x = 3\" f.py')",
+                "attempt([('f.py', 'x = 1', 'x = 2')], lambda: 'x = 3' in open('f.py').read())",
                 30,
             )
             .unwrap();
@@ -422,7 +425,7 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join("f.py")).unwrap(), "x = 1\n");
         let passed = tools
             .python_run(
-                "attempt([('f.py', 'x = 1', 'x = 3')], 'grep -q \"x = 3\" f.py')",
+                "attempt([('f.py', 'x = 1', 'x = 3')], lambda: 'x = 3' in open('f.py').read())",
                 30,
             )
             .unwrap();
@@ -458,6 +461,7 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_check_piped_through_another_command_fails_when_its_test_does() {
         let Some((dir, mut tools)) = workspace("pipe") else {
@@ -485,7 +489,7 @@ mod tests {
         fs::write(dir.join("a.py"), "a = 1\n").unwrap();
         let result = tools
             .python_run(
-                "attempt([('a.py', 'a = 1', 'a = 2')], 'python3 -c \"import no_such_module\"')",
+                "attempt([('a.py', 'a = 1', 'a = 2')], 'dwim-no-such-command')",
                 30,
             )
             .unwrap();
@@ -520,14 +524,14 @@ mod tests {
         ]);
         fs::write(dir.join("a.py"), "a = 2\n").unwrap();
         let before = tools
-            .python_run("original('grep -q \"a = 1\" a.py')", 60)
+            .python_run("original(lambda: 'a = 1' in open('a.py').read())", 60)
             .unwrap();
         assert!(before.contains("without your changes: passed"), "{before}");
         assert_eq!(fs::read_to_string(dir.join("a.py")).unwrap(), "a = 2\n");
         let now = tools
-            .python_run("sh('grep -q \"a = 1\" a.py').code", 30)
+            .python_run("'a = 1' in open('a.py').read()", 30)
             .unwrap();
-        assert!(now.starts_with("1\n"), "{now}");
+        assert!(now.starts_with("False\n"), "{now}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -579,7 +583,7 @@ mod tests {
         };
         fs::write(dir.join("a.py"), "a = 1\r\nb = 1\r\n").unwrap();
         tools
-            .python_run("attempt([('a.py', 'a = 1', 'a = 2')], 'false')", 30)
+            .python_run("attempt([('a.py', 'a = 1', 'a = 2')], 'exit 1')", 30)
             .unwrap();
         assert_eq!(
             fs::read_to_string(dir.join("a.py")).unwrap(),
@@ -598,7 +602,7 @@ mod tests {
         fs::write(dir.join("src/a.py"), "a = 1\n").unwrap();
         let result = tools
             .python_run(
-                "import os\nos.chdir('src')\nprint(attempt([('a.py', 'a = 1', 'a = 2')], 'grep -q \"a = 2\" a.py'))",
+                "import os\nos.chdir('src')\nprint(attempt([('a.py', 'a = 1', 'a = 2')], lambda: 'a = 2' in open('a.py').read()))",
                 30,
             )
             .unwrap();

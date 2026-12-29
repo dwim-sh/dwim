@@ -295,6 +295,16 @@ impl Server {
                     temperature,
                     speculate,
                 } => {
+                    if !sys::net::connected(
+                        &connection
+                            .peer
+                            .writer
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()),
+                    ) {
+                        connection.close();
+                        continue;
+                    }
                     *inner.serving.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
                     let session = Shared::take(&pool).and_then(|shared| {
                         Local::new(shared, format.clone(), sampler(temperature))

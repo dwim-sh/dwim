@@ -123,6 +123,7 @@ mod tests {
             run(&json!({ "path": "/", "content": "x" })),
             "error: / is a directory"
         );
+        #[cfg(unix)]
         assert!(
             run(&json!({ "path": "/dev/null/nowhere/a.txt", "content": "x" }))
                 .starts_with("error: cannot make /dev/null/nowhere: ")
