@@ -23,12 +23,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
 
-  # Clippy runs on both, since the Metal device only builds on macOS.
+  # Each platform has its own operating system interfaces.
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:

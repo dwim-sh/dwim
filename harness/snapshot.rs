@@ -133,7 +133,7 @@ fn walk(dir: &Path, at: &str, files: &mut Vec<String>) {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf, process::Command};
+    use std::{fs, path::PathBuf, process::Command, thread, time::Duration};
 
     use super::Snapshot;
 
@@ -145,30 +145,20 @@ mod tests {
         dir
     }
 
-    /// Runs `script` with `sh` in `dir`.
-    fn sh(dir: &std::path::Path, script: &str) {
-        let status = Command::new("sh")
-            .args(["-c", script])
-            .current_dir(dir)
-            .status()
-            .unwrap();
-        assert!(status.success(), "{script}");
-    }
-
     #[test]
     fn names_the_files_made_changed_and_deleted() {
         let dir = scratch("changed");
-        sh(
-            &dir,
-            "mkdir src && echo one > src/kept && echo two > src/gone && echo three > src/same",
-        );
+        fs::create_dir(dir.join("src")).unwrap();
+        fs::write(dir.join("src/kept"), "one").unwrap();
+        fs::write(dir.join("src/gone"), "two").unwrap();
+        fs::write(dir.join("src/same"), "three").unwrap();
         let before = Snapshot::of(&dir);
         assert!(Snapshot::of(&dir).changed(&before).is_empty());
         // A change that keeps the size, as a rename of a name does.
-        sh(
-            &dir,
-            "sleep 0.05 && sed -i.bak s/one/uno/ src/kept && rm src/kept.bak src/gone && echo new > made",
-        );
+        thread::sleep(Duration::from_millis(50));
+        fs::write(dir.join("src/kept"), "uno").unwrap();
+        fs::remove_file(dir.join("src/gone")).unwrap();
+        fs::write(dir.join("made"), "new").unwrap();
         assert_eq!(
             Snapshot::of(&dir).changed(&before),
             ["made", "src/gone", "src/kept"]
@@ -179,15 +169,22 @@ mod tests {
     #[test]
     fn leaves_out_what_git_ignores() {
         let dir = scratch("ignored");
-        sh(
-            &dir,
-            "git init -q && echo 'target/' > .gitignore && mkdir .github && echo ci > .github/ci.yml",
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(&dir)
+                .status()
+                .unwrap()
+                .success()
         );
+        fs::write(dir.join(".gitignore"), "target/\n").unwrap();
+        fs::create_dir(dir.join(".github")).unwrap();
+        fs::write(dir.join(".github/ci.yml"), "ci").unwrap();
         let before = Snapshot::of(&dir);
-        sh(
-            &dir,
-            "mkdir target && echo built > target/out && echo more >> .github/ci.yml && echo new > untracked",
-        );
+        fs::create_dir(dir.join("target")).unwrap();
+        fs::write(dir.join("target/out"), "built").unwrap();
+        fs::write(dir.join(".github/ci.yml"), "ci more").unwrap();
+        fs::write(dir.join("untracked"), "new").unwrap();
         assert_eq!(
             Snapshot::of(&dir).changed(&before),
             [".github/ci.yml", "untracked"]
@@ -199,10 +196,11 @@ mod tests {
     fn leaves_out_what_is_built_where_there_is_no_git() {
         let dir = scratch("built");
         let before = Snapshot::of(&dir);
-        sh(
-            &dir,
-            "mkdir -p node_modules/a pkg/__pycache__ && echo x > node_modules/a/index.js && echo x > pkg/__pycache__/m.pyc && echo x > pkg/m.py",
-        );
+        fs::create_dir_all(dir.join("node_modules/a")).unwrap();
+        fs::create_dir_all(dir.join("pkg/__pycache__")).unwrap();
+        fs::write(dir.join("node_modules/a/index.js"), "x").unwrap();
+        fs::write(dir.join("pkg/__pycache__/m.pyc"), "x").unwrap();
+        fs::write(dir.join("pkg/m.py"), "x").unwrap();
         assert_eq!(Snapshot::of(&dir).changed(&before), ["pkg/m.py"]);
         fs::remove_dir_all(&dir).unwrap();
     }

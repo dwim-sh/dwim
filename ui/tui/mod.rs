@@ -75,6 +75,7 @@ pub fn run(
     verbose: bool,
     transcript: Option<&Path>,
 ) -> Result<(), Box<dyn Error>> {
+    let _console = crate::sys::terminal::enable();
     let log = Transcript::open(transcript)?;
     let transcript = log.path().map(Path::to_path_buf);
     // The user's own server is asked what it serves, unless the command

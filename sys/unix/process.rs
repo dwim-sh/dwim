@@ -3,6 +3,7 @@
 use std::{
     io::{self, Write},
     os::unix::process::{CommandExt, ExitStatusExt},
+    path::Path,
     process::{Command, ExitStatus, Stdio},
     ptr,
     sync::{
@@ -64,6 +65,38 @@ pub fn feed(mut command: Command, text: &str) -> io::Result<()> {
         let _ = child.wait();
     });
     written
+}
+
+/// Starts a server in the background and waits for its launcher to exit.
+pub fn start_detached(exe: &Path, args: &[String], log: Stdio) -> io::Result<()> {
+    let mut command = Command::new("sh");
+    command
+        .arg("-c")
+        .arg(r#"exec "$0" "$@" &"#)
+        .arg(exe)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(log);
+    own_group(&mut command);
+    if command.status()?.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other("the server launcher failed"))
+    }
+}
+
+/// Returns the default shell for commands.
+pub fn shell() -> std::path::PathBuf {
+    "sh".into()
+}
+
+/// Builds a command for the selected shell.
+pub fn shell_command(shell: &Path, command: &str) -> Command {
+    let script = format!("(set -o pipefail) 2>/dev/null && set -o pipefail\n{command}");
+    let mut process = Command::new(shell);
+    process.args(["-c", &script]);
+    process
 }
 
 /// Makes `command` call `setsid(2)` before exec, so the child leads a new

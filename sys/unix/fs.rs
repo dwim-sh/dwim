@@ -30,6 +30,11 @@ pub fn symlink(target: &Path, path: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(target, path)
 }
 
+/// Links a cached file into a snapshot.
+pub fn link_file(target: &Path, path: &Path) -> io::Result<()> {
+    symlink(target, path)
+}
+
 /// Sets the owner execute bit on `path` (`chmod u+x`).
 pub fn make_executable(path: &Path) -> io::Result<()> {
     let mode = mode_of(path)?;

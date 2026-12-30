@@ -152,6 +152,7 @@ impl Config {
         let partial = path.with_extension("json.partial");
         let mut file = sys::fs::create_private(&partial).map_err(failed)?;
         writeln!(file, "{text}").map_err(failed)?;
+        drop(file);
         fs::rename(&partial, path).map_err(failed)?;
         Ok(())
     }

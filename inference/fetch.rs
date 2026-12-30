@@ -62,7 +62,7 @@ pub fn fetch(weights: &Weights, dir: &Path, mut progress: impl FnMut(Download)) 
         if fs::symlink_metadata(&path).is_ok() {
             fs::remove_file(&path)?;
         }
-        sys::fs::symlink(&hub::blob_link(file.name, file.digest), &path)?;
+        sys::fs::link_file(&hub::blob_link(file.name, file.digest), &path)?;
     }
     Ok(())
 }

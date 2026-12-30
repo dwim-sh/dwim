@@ -13,6 +13,7 @@ use crate::{
 };
 
 fn main() {
+    let _console = dwim::sys::terminal::enable();
     let opts = Opts::parse();
     if let Err(e) = run(opts) {
         eprintln!("error: {e}");

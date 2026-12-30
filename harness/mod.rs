@@ -245,6 +245,12 @@ fn instructions(model: Model, set: Toolset) -> String {
         (Toolset::Separate, Model::InklingMini | Model::InklingSmall) => INKLING.to_string(),
         (Toolset::Separate, Model::Qwen35b | Model::Qwen4Max) => qwen(),
     };
+    if cfg!(windows) {
+        instructions = instructions.replace("at a Unix command line", "at a Windows command line");
+        instructions.push_str(
+            "\n- Shell commands run in Windows PowerShell by default. Use PowerShell syntax.",
+        );
+    }
     instructions.push_str("\n- Run builds and tests directly, without piping to head or tail or redirecting output to a file: the user watches the output live, and the tool already limits long results. Read the captured output file if you need to inspect more after the command ends.");
     instructions
 }
@@ -433,6 +439,7 @@ pub fn environment(dir: &Path) -> String {
     let platform = match std::env::consts::OS {
         "macos" => "macOS",
         "linux" => "Linux",
+        "windows" => "Windows",
         os => os,
     };
     format!(
@@ -1926,6 +1933,11 @@ mod tests {
         dir
     }
 
+    /// A shell command for the test's platform.
+    fn shell(unix: &'static str, windows: &'static str) -> &'static str {
+        if cfg!(windows) { windows } else { unix }
+    }
+
     /// A harness around a scripted model working in `dir`, under a budget
     /// of 100, keeping a transcript at `path`. `DIR` in a script stands for the
     /// directory.
@@ -1990,8 +2002,16 @@ mod tests {
         // made with.
         let path = std::env::temp_dir().join(format!("dwim-thinks-{}.jsonl", std::process::id()));
         let scripts = [
-            reply_calling(20, "bash", "command", "echo made > DIR/a.txt"),
-            reply_calling(30, "bash", "command", "false"),
+            reply_calling(
+                20,
+                "bash",
+                "command",
+                shell(
+                    "echo made > DIR/a.txt",
+                    "[IO.File]::WriteAllText('DIR/a.txt', \"made`n\")",
+                ),
+            ),
+            reply_calling(30, "bash", "command", "exit 1"),
             reply_calling(40, "bash", "command", "cat DIR/a.txt"),
             reply(50, false),
         ];
@@ -2038,9 +2058,14 @@ mod tests {
 
     fn reply_making_two(dir: &Path) -> String {
         let call = |file: &str| {
+            let path = dir.join(file);
+            let command = if cfg!(windows) {
+                format!("[IO.File]::WriteAllText('{}', '')", path.display())
+            } else {
+                format!("touch {}", path.display())
+            };
             format!(
-                "<tool_call>\n<function=bash>\n<parameter=command>\ntouch {}\n</parameter>\n</function>\n</tool_call>",
-                dir.join(file).display()
+                "<tool_call>\n<function=bash>\n<parameter=command>\n{command}\n</parameter>\n</function>\n</tool_call>"
             )
         };
         format!("{}\n</think>\n\n{}\n{}", filler(10), call("a"), call("b"))
@@ -2114,7 +2139,10 @@ mod tests {
         let scripts = [
             calling(
                 "bash",
-                &[("command", "head -c 6000 /dev/zero | tr '\\0' a")],
+                &[(
+                    "command",
+                    shell("head -c 6000 /dev/zero | tr '\\0' a", "'a' * 6000"),
+                )],
             ),
             reply(10, false),
         ];
@@ -2217,7 +2245,13 @@ mod tests {
         scripts.extend((3..5).map(echo));
         scripts.push(calling(
             "bash",
-            &[("command", "sed -i.bak s/made/done/ DIR/a.txt")],
+            &[(
+                "command",
+                shell(
+                    "sed -i.bak s/made/done/ DIR/a.txt",
+                    "[IO.File]::WriteAllText('DIR/a.txt', \"done`n\")",
+                ),
+            )],
         ));
         scripts.extend((5..7).map(echo));
         scripts.push(reply(10, false));
@@ -2286,10 +2320,10 @@ mod tests {
 
     #[test]
     fn runs_the_same_python_code_twice_since_its_process_keeps_state() {
-        if Command::new(python::interpreter())
+        if !Command::new(python::interpreter())
             .arg("--version")
             .output()
-            .is_err()
+            .is_ok_and(|output| output.status.success())
         {
             return;
         }
@@ -2317,10 +2351,10 @@ mod tests {
 
     #[test]
     fn sees_a_python_call_that_returns_what_it_returned_before() {
-        if Command::new(python::interpreter())
+        if !Command::new(python::interpreter())
             .arg("--version")
             .output()
-            .is_err()
+            .is_ok_and(|output| output.status.success())
         {
             return;
         }
@@ -2409,7 +2443,16 @@ mod tests {
                 ],
             ),
             calling("write", &[("path", "a.txt"), ("content", "made")]),
-            calling("bash", &[("command", "echo made > DIR/b.txt")]),
+            calling(
+                "bash",
+                &[(
+                    "command",
+                    shell(
+                        "echo made > DIR/b.txt",
+                        "[IO.File]::WriteAllText('DIR/b.txt', \"made`n\")",
+                    ),
+                )],
+            ),
             calling("bash", &[("command", "cat DIR/a.txt")]),
             calling("done", &[("result", "a.txt holds made")]),
             calling("done", &[("result", "it reads well")]),
@@ -2522,7 +2565,12 @@ mod tests {
     #[test]
     fn skips_tool_result_reminders_for_inkling_when_they_are_off() {
         let scripts = [
-            reply_calling(10, "bash", "command", "cat /dev/null"),
+            reply_calling(
+                10,
+                "bash",
+                "command",
+                shell("cat /dev/null", "Write-Output $null"),
+            ),
             reply(10, false),
         ];
         let mut harness = harness_steered(&scripts, 100_000, "", "reminders");
@@ -2546,7 +2594,16 @@ mod tests {
             fs::write(dir.join("a.txt"), "made\n").unwrap();
             let scripts = [
                 calling("bash", &[("command", "cat DIR/a.txt")]),
-                calling("bash", &[("command", "sed -i.bak s/made/done/ DIR/a.txt")]),
+                calling(
+                    "bash",
+                    &[(
+                        "command",
+                        shell(
+                            "sed -i.bak s/made/done/ DIR/a.txt",
+                            "[IO.File]::WriteAllText('DIR/a.txt', \"done`n\")",
+                        ),
+                    )],
+                ),
                 calling("bash", &[("command", "echo checked")]),
                 reply(10, false),
             ];

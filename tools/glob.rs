@@ -193,6 +193,21 @@ fn files(dir: &Path, pattern: &[&str]) -> Listing {
     listing
 }
 
+/// Lists files for a search when no external search program is installed.
+pub(super) fn search_paths(dir: &Path, glob: Option<&str>) -> Vec<String> {
+    let segments: Vec<&str> = glob.unwrap_or("*").split('/').collect();
+    let segments = if segments.len() == 1 {
+        vec!["**", segments[0]]
+    } else {
+        segments
+    };
+    files(dir, &["**", "*"])
+        .files
+        .into_iter()
+        .filter(|file| matches(&segments, &file.split('/').collect::<Vec<_>>()))
+        .collect()
+}
+
 /// Adds the files under `dir`, whose path relative to the root is `at`, to
 /// `listing`, in name order, leaving out hidden ones and not following
 /// symbolic links, entering only the directories the pattern `pattern`
@@ -411,11 +426,12 @@ mod tests {
             refused("/")
         );
         // A symbolic link out of it leads outside too.
-        crate::sys::fs::symlink(&dir, &src.join("up")).unwrap();
-        assert_eq!(
-            run_in(&src, &json!({ "pattern": "*.rs", "path": "up" })),
-            refused("up")
-        );
+        if crate::sys::fs::symlink(&dir, &src.join("up")).is_ok() {
+            assert_eq!(
+                run_in(&src, &json!({ "pattern": "*.rs", "path": "up" })),
+                refused("up")
+            );
+        }
         // A path that cannot be resolved is not called outside.
         assert!(
             within(NAME, &src, "gone")
@@ -496,8 +512,8 @@ mod tests {
         let private = dir.join("private");
         fs::create_dir(&private).unwrap();
         fs::write(private.join("p.rs"), "").unwrap();
-        sys::fs::set_readable(&private, false).unwrap();
-        if fs::read_dir(&private).is_err() {
+        let restricted = sys::fs::set_readable(&private, false).is_ok();
+        if restricted && fs::read_dir(&private).is_err() {
             assert_eq!(
                 list("*.rs"),
                 "a.rs\nsrc/b.rs\nsrc/deep/c.rs\n[3 files matching *.rs; private could not be read]"
