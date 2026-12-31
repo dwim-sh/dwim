@@ -18,7 +18,7 @@ use crate::{
     },
 };
 
-pub use probe::{Address, Served, recognize, served};
+pub use probe::{Address, Served, discover, recognize, served};
 
 /// Dialect for a user-run chat completions server (such as llama.cpp or vLLM).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -16,6 +16,79 @@ use std::{
 use serde_json::{Value, json};
 
 #[test]
+fn discovery_uses_only_the_key_for_that_server_and_does_not_switch_models() {
+    let place = Place::new("discovery");
+    let setup = |request: Value| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_dwim-desktop"))
+            .arg("setup")
+            .env_clear()
+            .env("HOME", &place.0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(request.to_string().as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("test-secret"));
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    assert_eq!(setup(json!({"action":"status"}))["first"], true);
+    let cloud = setup(json!({"action":"save", "provider":"vercel",
+        "model":"inkling2-mini", "key":"test-secret"}));
+    assert_eq!(cloud["first"], false);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        for auth in [true, true, true, false] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let lines: Vec<_> = BufReader::new(&stream)
+                .lines()
+                .map_while(Result::ok)
+                .take_while(|line| !line.is_empty())
+                .collect();
+            assert!(lines[0].starts_with("GET /v1/models "));
+            assert_eq!(
+                lines
+                    .iter()
+                    .any(|line| line.eq_ignore_ascii_case("authorization: Bearer test-secret")),
+                auth
+            );
+            let body = r#"{"data":[{"id":"alpha"},{"id":"beta"}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let mut request =
+        json!({"action":"discover","url":url,"provider":"endpoint","key":"test-secret"});
+    assert_eq!(setup(request.clone())["models"], json!(["alpha", "beta"]));
+    assert_eq!(setup(json!({"action":"status"}))["provider"], "vercel");
+    request["action"] = json!("save");
+    request["model"] = json!("beta");
+    assert_eq!(setup(request.clone())["served"], "beta");
+    request["key"] = json!("");
+    request["reuse"] = json!(true);
+    assert_eq!(setup(request.clone())["first"], false);
+    request["url"] = json!(format!("{url}/other"));
+    assert!(setup(request.clone())["error"].is_string());
+    request["url"] = json!(url);
+    request["reuse"] = json!(false);
+    request["model"] = json!("missing");
+    assert!(setup(request)["error"].is_string());
+    assert_eq!(setup(json!({"action":"status"}))["served"], "beta");
+    server.join().unwrap();
+}
+
+#[test]
 fn a_change_reaches_the_project_only_once_kept() {
     let place = Place::new("kept");
     let outside = place.project().join("escaped");

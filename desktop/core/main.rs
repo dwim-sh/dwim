@@ -4,6 +4,8 @@
 //! `dwim-desktop themes` the colour themes. `dwim-desktop agent` is what
 //! `serve` starts for a work.
 
+mod setup;
+
 use std::{
     env,
     error::Error,
@@ -22,11 +24,12 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let done = match args[..] {
         ["serve"] => serve(),
+        ["setup"] => setup::run(),
         ["agent"] => work::agent::run(),
         ["map", dir] => map(dir, "HEAD"),
         ["map", dir, since] => map(dir, since),
         ["themes"] => themes(),
-        _ => Err("usage: dwim-desktop serve | map DIR [SINCE] | themes".into()),
+        _ => Err("usage: dwim-desktop serve | map DIR [SINCE] | themes | setup".into()),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,
