@@ -19,8 +19,6 @@ struct WorkView: View {
 
     /// Whether to show how the agent does it, in place of the result.
     @State private var how = false
-    @State private var previewing = false
-    @State private var details = false
     /// The colours change with the Mac's appearance.
     @Environment(\.colorScheme) private var scheme
 
@@ -31,14 +29,8 @@ struct WorkView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let report = work.report, !how, work.phase != .none {
-                example(report).padding(.bottom, 18)
-            }
             if work.phase == .none {
                 Spacer()
-                if let kept = works.reportKept {
-                    finished(kept: kept).padding(.bottom, 22)
-                }
                 trouble.padding(.bottom, 12)
             } else if let result = work.result, !how {
                 heading(result).padding(.bottom, 12)
@@ -61,9 +53,7 @@ struct WorkView: View {
         .background(Color(nsColor: page).ignoresSafeArea())
         .environment(\.theme, theme)
         .buttonStyle(ThemedButton(theme: theme))
-        .onChange(of: ObjectIdentifier(work)) {
-            (unfolded, how, previewing, details) = (false, false, false, false)
-        }
+        .onChange(of: ObjectIdentifier(work)) { (unfolded, how) = (false, false) }
         .onChange(of: work.phase) { unfolded = false }
     }
 
@@ -73,75 +63,6 @@ struct WorkView: View {
     }
 
     // MARK: A program
-
-    private func finished(kept: Bool) -> some View {
-        VStack(spacing: 10) {
-            Image(systemName: kept ? "checkmark.circle.fill" : "arrow.uturn.backward.circle")
-                .font(.system(size: 32)).foregroundStyle(kept ? Color.green : Color.secondary)
-            Text(kept ? "Saved to Ridgeline Supply" : "The original orders are unchanged")
-                .font(.title2.weight(.semibold))
-            HStack {
-                Button("Back to Welcome", systemImage: "house") {
-                    NSApp.sendAction(#selector(AppDelegate.showWelcome(_:)), to: nil, from: nil)
-                }
-                if kept, let folder = works.exampleFolder {
-                    Button("Show in Finder", systemImage: "folder") {
-                        NSWorkspace.shared.open(folder)
-                    }
-                }
-            }
-        }
-        .frame(maxWidth: .infinity)
-    }
-
-    private func example(_ report: SalesReport) -> some View {
-        let result = work.result
-        let matches = result?.command == "sh report.sh" && result?.ok == true
-            && result?.printed == report.output
-        let waiting = work.phase == .working || result?.running == true
-        return HStack(spacing: 12) {
-            Landscape(time: .evening)
-                .frame(width: 100, height: 62).clipShape(.rect(cornerRadius: 10))
-            VStack(alignment: .leading, spacing: 4) {
-                Text(report.title).font(.title3.weight(.semibold)).lineLimit(1)
-                if waiting {
-                    Text("Expected total: $\(report.revenue) · Working in a copy").foregroundStyle(.secondary)
-                } else if work.isEdited {
-                    Text("Make It Print This asks Dwim to update the code again.").foregroundStyle(.secondary)
-                } else if matches {
-                    Label("All totals match the preview. Keep saves the script.", systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
-                } else if result?.wanted == true {
-                    Text("Original preview · Your latest edits are below.").foregroundStyle(.secondary)
-                } else if result?.command == "sh report.sh" {
-                    Text("The output differs. Open Preview to compare.").foregroundStyle(.secondary)
-                } else {
-                    Text("Ask Dwim to show “sh report.sh” to check the totals.").foregroundStyle(.secondary)
-                }
-            }
-            Spacer()
-            Button("Preview", systemImage: "chart.bar") { previewing.toggle() }
-                .popover(isPresented: $previewing) {
-                    VStack(alignment: .leading, spacing: 16) {
-                        Text(report.title).font(.headline)
-                        ReportBars(report: report, highlighted: .constant(nil))
-                        Divider()
-                        Text("Total: $\(report.revenue)").font(.headline)
-                        if !waiting, result?.command == "sh report.sh", result?.printed != report.output,
-                            !work.isEdited
-                        {
-                            Button("Use Preview as Expected Output") {
-                                previewing = false
-                                if !work.canEdit { work.again = true }
-                                work.edited = report.output
-                            }
-                            .help("Review the proposed lines before asking Dwim to fix the script.")
-                        }
-                    }
-                    .padding(20).frame(width: 280)
-                }
-        }
-    }
 
     private func heading(_ result: Client.Result) -> some View {
         HStack(spacing: 10) {
@@ -179,14 +100,8 @@ struct WorkView: View {
                     .symbolRenderingMode(.multicolor)
             }
             if work.phase == .waiting, !work.blocks.isEmpty, !work.isEdited {
-                if work.report != nil && work.asked == work.report?.request {
-                    DisclosureGroup("Agent notes", isExpanded: $details) {
-                        Prose(blocks: work.blocks).frame(maxHeight: 160)
-                    }
-                } else {
-                    Prose(blocks: work.blocks).frame(maxHeight: 200)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                Prose(blocks: work.blocks).frame(maxHeight: 200)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 8) {
                 if work.phase == .working {
@@ -253,7 +168,7 @@ struct WorkView: View {
             Button("Back to the Result", systemImage: "chevron.left") { how = false }
                 .padding(.bottom, 14)
         }
-        if !work.asked.isEmpty && (how || work.asked != work.report?.request) { request }
+        if !work.asked.isEmpty { request }
         if work.phase == .working {
             steps(Array(work.steps.dropLast(work.lastSaid ? 0 : 1)))
             now.padding(.vertical, 14)

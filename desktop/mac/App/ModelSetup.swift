@@ -68,7 +68,7 @@ final class ModelSetup {
     var choice: Provider? { status?.choices.first { $0.id == provider } }
     var bytes: Int64? { choice?.models.first { $0.name == model }?.bytes }
     var summary: String {
-        guard let status, !status.first else { return "Set up a model" }
+        guard let status, !status.first else { return "Set Up a Model…" }
         if status.provider == "endpoint", let url = status.url {
             return "\(status.served ?? "Server") · \(url)"
         }

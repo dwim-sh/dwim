@@ -87,7 +87,7 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
 
     func show() { window.makeKeyAndOrderFront(nil) }
 
-    /// Returns to setup and the example while projects stay open in the sidebar.
+    /// Returns to Welcome while projects stay open in the sidebar.
     func welcome() {
         side?.isCollapsed = projects.all.isEmpty
         present(nil)
@@ -194,28 +194,7 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
     }
 
     private func invitation() -> NSView {
-        NSHostingView(rootView: Welcome(setup: setup) { [weak self] in self?.tryExample($0) })
-    }
-
-    private func tryExample(_ report: SalesReport) {
-        do {
-            let folder = URL.applicationSupportDirectory.appending(path: "Dwim/Examples")
-                .appending(path: UUID().uuidString).appending(path: "Ridgeline Supply")
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try report.csv.write(
-                to: folder.appending(path: "orders.csv"), atomically: true, encoding: .utf8)
-            let pane = open(folder)
-            pane.works.exampleFolder = folder
-            pane.onShown = { [weak pane] _ in
-                guard let pane else { return }
-                let work = pane.works.shown
-                work.report = report
-                work.draft = report.request
-                pane.works.ask()
-            }
-        } catch {
-            NSApp.presentError(error)
-        }
+        NSHostingView(rootView: Welcome(setup: setup) { [weak self] in self?.open($0) })
     }
 
     // MARK: Menu
@@ -291,7 +270,7 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
         if id == Self.home {
             let item = NSToolbarItem(itemIdentifier: id)
             item.label = "Welcome"
-            item.toolTip = "Model setup and first example (⇧⌘0)"
+            item.toolTip = "Welcome to Dwim (⇧⌘0)"
             item.image = NSImage(systemSymbolName: "house", accessibilityDescription: item.label)
             item.action = #selector(AppDelegate.showWelcome(_:))
             item.target = NSApp.delegate
