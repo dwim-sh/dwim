@@ -3,8 +3,8 @@
 Run `make mac` at the repository root and open `target/Dwim.app`.
 Use a fresh macOS user for a first-run test. Settings and keys are shared
 with the CLI. Use a test account for any remote provider. A returning user
-can reach the same choices with ⌘, and close projects with ⇧⌘W to get back
-to the welcome page.
+can open Settings with ⌘, or choose Dwim → Welcome to Dwim (⇧⌘0)
+to reach setup and the greeting while keeping projects open.
 
 ## Walk through one route at a time
 

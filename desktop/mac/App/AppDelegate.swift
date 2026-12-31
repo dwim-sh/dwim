@@ -27,6 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let before = Projects.open.filter { FileManager.default.fileExists(atPath: $0.path) }
             let folders = (before.isEmpty && named == nil ? Array(last) : before) + [named]
             folders.compactMap { $0 }.forEach { window.open($0) }
+            if arguments.first == "--welcome" { window.welcome() }
         }
         NSApp.activate()
     }
@@ -52,6 +53,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func showSettings(_ sender: Any?) {
         settings.show()
     }
+
+    @objc func showWelcome(_ sender: Any?) { window.welcome() }
 
     @objc func tryExample(_ sender: Any?) {
         do {

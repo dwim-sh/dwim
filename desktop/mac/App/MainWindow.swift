@@ -87,6 +87,13 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
 
     func show() { window.makeKeyAndOrderFront(nil) }
 
+    /// Returns to setup and the example while projects stay open in the sidebar.
+    func welcome() {
+        side?.isCollapsed = false
+        present(nil)
+        show()
+    }
+
     /// Opens the project in `folder`, or goes to it if it is open.
     @discardableResult
     func open(_ folder: URL) -> ProjectPane {
@@ -227,11 +234,10 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
     }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(goToProject(_:)) { return projects.all.indices.contains(item.tag) }
         guard let pane = projects.shown else { return false }
         let work = pane.works.shown
         return switch item.action {
-        case #selector(goToProject(_:)):
-            projects.all.indices.contains(item.tag)
         case #selector(showAll(_:)): pane.works.mapped
         case #selector(stopWork(_:)): work.phase == .working
         case #selector(keepWork(_:)): work.phase == .waiting && work.changed.files > 0
@@ -244,10 +250,11 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
     // MARK: Toolbar
 
     private static let map = NSToolbarItem.Identifier("map")
+    private static let home = NSToolbarItem.Identifier("home")
     private static let add = NSToolbarItem.Identifier("add")
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.toggleSidebar, .flexibleSpace, Self.add, .sidebarTrackingSeparator, .flexibleSpace, Self.map]
+        [.toggleSidebar, Self.home, .flexibleSpace, Self.add, .sidebarTrackingSeparator, .flexibleSpace, Self.map]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -258,6 +265,15 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
         _ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
         willBeInsertedIntoToolbar flag: Bool
     ) -> NSToolbarItem? {
+        if id == Self.home {
+            let item = NSToolbarItem(itemIdentifier: id)
+            item.label = "Welcome"
+            item.toolTip = "Model setup and first example (⇧⌘0)"
+            item.image = NSImage(systemSymbolName: "house", accessibilityDescription: item.label)
+            item.action = #selector(AppDelegate.showWelcome(_:))
+            item.target = NSApp.delegate
+            return item
+        }
         if id == Self.add {
             let item = NSMenuToolbarItem(itemIdentifier: id)
             item.label = "Add"

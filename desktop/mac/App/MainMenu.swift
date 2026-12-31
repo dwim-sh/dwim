@@ -13,6 +13,8 @@ enum MainMenu {
             [
                 item("About Dwim", #selector(NSApplication.orderFrontStandardAboutPanel(_:))),
                 .separator(),
+                item("Welcome to Dwim", #selector(AppDelegate.showWelcome(_:)), "0",
+                     [.command, .shift], target: delegate),
                 item("Settings…", #selector(AppDelegate.showSettings(_:)), ",", target: delegate),
                 .separator(),
                 item("Services", nil, submenu: services),
