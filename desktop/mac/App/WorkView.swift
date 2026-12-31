@@ -31,6 +31,10 @@ struct WorkView: View {
         VStack(alignment: .leading, spacing: 0) {
             if work.phase == .none {
                 Spacer()
+                if let overview = work.overview {
+                    ProjectStart(overview: overview, works: works)
+                        .padding(.bottom, 22)
+                }
                 trouble.padding(.bottom, 12)
             } else if let result = work.result, !how {
                 heading(result).padding(.bottom, 12)

@@ -146,6 +146,28 @@ fn a_result_the_user_changes_comes_true() {
 }
 
 #[test]
+fn the_first_file_in_an_empty_folder_can_be_kept() {
+    let place = Place::new("empty");
+    let project = place.project();
+    fs::remove_dir_all(&project).unwrap();
+    fs::create_dir(&project).unwrap();
+    let mut core = Core::start(&place, vec![code("write('main.py', 'print(42)\\n')")]);
+    core.send(json!({"type": "open", "dir": project}));
+    core.until("map");
+    core.send(json!({"type": "ask", "text": "Make the file."}));
+    let over = core.until_event(&["over", "failed"]);
+    assert_eq!(over["type"], "over", "{over}");
+    let map = core.until("map");
+    assert!(!project.join("main.py").exists());
+    core.send(json!({"type": "keep", "work": map["work"]}));
+    assert_eq!(core.until("closed")["kept"], 1);
+    assert_eq!(
+        fs::read_to_string(project.join("main.py")).unwrap(),
+        "print(42)\n"
+    );
+}
+
+#[test]
 fn a_folder_without_git_is_worked_in_and_left_without_git() {
     let place = Place::new("plain");
     let project = place.project();

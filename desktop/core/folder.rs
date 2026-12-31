@@ -95,6 +95,13 @@ impl Folder {
             .args(["-c", "core.safecrlf=false"])
             .args(["-c", "advice.addEmbeddedRepo=false"])
             .args(["add", "-A"]))?;
+        // Git can leave the index unwritten when there was nothing to add.
+        if !next.try_exists()? {
+            run(self
+                .command()
+                .env("GIT_INDEX_FILE", &next)
+                .args(["read-tree", "--empty"]))?;
+        }
         fs::rename(&next, &index)?;
         Ok(index)
     }

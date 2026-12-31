@@ -60,6 +60,7 @@ final class Work: Identifiable {
 
     /// The map of it that was shown last.
     @ObservationIgnored private(set) var map: Project?
+    private(set) var overview: ProjectOverview?
     /// The file or folder the agent is at, and those it was at.
     @ObservationIgnored private(set) var place: String?
     @ObservationIgnored private(set) var places: [String] = []
@@ -147,6 +148,7 @@ final class Work: Identifiable {
 
     func take(_ map: Project) {
         self.map = map
+        if phase == .none { overview = ProjectOverview(map) }
         // The files that differ in the project itself are not a work's.
         changes = map.parts.flatMap(\.files).reduce(into: [:]) { $0[$1.id] = $1.change }
         revision += 1

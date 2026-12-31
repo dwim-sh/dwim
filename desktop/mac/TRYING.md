@@ -6,6 +6,17 @@ Return to Welcome with ⇧⌘0 without closing any projects.
 
 ## First session
 
+Compare the two starts on the same project, alternating which one comes
+first. Return to Welcome with ⇧⌘0 between attempts.
+
+- **Project:** open a folder. Check that the overview describes the files
+  on the map. Try Show me around, Run it and View map. Only the first two
+  need a model.
+- **Idea or error:** paste a problem before choosing a folder. Switch to
+  Project and back. Cancel the folder chooser, then attach the project
+  and press Start. Check that a previous project draft survives. Repeat
+  with a new empty folder and an idea.
+
 Give a participant their own project and a goal: “Find where this app
 starts, then ask for one change you can check. Leave the project as it was.”
 Let them choose the change. Observe whether they can start without help,

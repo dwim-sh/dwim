@@ -27,6 +27,7 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
     private var isSmall = false
     /// The width of a window that has room for the list and the map.
     private static let roomy: CGFloat = 760
+    private let start = StartingPoint()
     private lazy var empty = invitation()
 
     init(core: Core, appearance: Appearance, setup: ModelSetup) {
@@ -194,7 +195,26 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
     }
 
     private func invitation() -> NSView {
-        NSHostingView(rootView: Welcome(setup: setup) { [weak self] in self?.open($0) })
+        NSHostingView(rootView: Welcome(
+            setup: setup, start: start,
+            open: { [weak self] in self?.open($0).works.new() },
+            send: { [weak self] in self?.begin($0, text: $1) }))
+    }
+
+    /// Keep the idea on Welcome if the folder cannot be opened.
+    private func begin(_ folder: URL, text: String) {
+        let pane = open(folder)
+        let submit = { [weak pane, start] in
+            guard let pane else { return }
+            pane.works.start(text)
+            if start.folder == folder,
+                start.text.trimmingCharacters(in: .whitespacesAndNewlines) == text
+            {
+                start.text = ""
+                start.folder = nil
+            }
+        }
+        if pane.works.next.map != nil { submit() } else { pane.onShown = { _ in submit() } }
     }
 
     // MARK: Menu

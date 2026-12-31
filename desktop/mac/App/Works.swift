@@ -86,6 +86,17 @@ final class Works {
         write()
     }
 
+    /// Start a whole-project request without attaching an earlier map
+    /// selection or consuming a draft left in this project.
+    func start(_ text: String) {
+        let draft = next.draft
+        new()
+        about = nil
+        next.draft = text
+        ask()
+        next.draft = draft
+    }
+
     /// Runs the program that is shown once more.
     func runAgain() {
         guard let name = shown.name else { return }
