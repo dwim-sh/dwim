@@ -24,6 +24,7 @@ final class Works {
     @ObservationIgnored var onShow: (() -> Void)?
     /// Told when the agent of a work is done.
     @ObservationIgnored var onDone: (() -> Void)?
+    var needsSetup: () -> Bool = { false }
     /// Asked for already, and not yet given a name by the core.
     @ObservationIgnored private var unnamed: [Work] = []
     @ObservationIgnored private var prepared = false

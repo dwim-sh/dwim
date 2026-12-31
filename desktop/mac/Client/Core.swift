@@ -14,6 +14,33 @@ public struct Core: Sendable {
             .appending(path: "dwim-desktop")
     }
 
+    /// Runs one setup request. Keep keys out of process arguments and
+    /// read progress while the model is still downloading.
+    public func setup(_ data: Data, progress: @Sendable (Data) async -> Void) async throws -> Data {
+        let process = Process()
+        let input = Pipe()
+        let output = Pipe()
+        process.executableURL = program
+        process.arguments = ["setup"]
+        process.standardInput = input
+        process.standardOutput = output
+        try process.run()
+        return try await withTaskCancellationHandler {
+            try input.fileHandleForWriting.write(contentsOf: data)
+            try input.fileHandleForWriting.close()
+            var last: Data?
+            for try await line in output.fileHandleForReading.bytes.lines {
+                last = Data(line.utf8)
+                if let last { await progress(last) }
+            }
+            try Task.checkCancellation()
+            guard let last else { throw CocoaError(.fileReadUnknown) }
+            return last
+        } onCancel: {
+            if process.isRunning { process.terminate() }
+        }
+    }
+
     /// The colour themes to choose from, the system's first.
     public func themes() async -> [Theme] {
         let program = program

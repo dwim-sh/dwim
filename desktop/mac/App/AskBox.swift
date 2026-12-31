@@ -21,12 +21,18 @@ struct AskBox: View {
                         .lineLimit(1)
                         .truncationMode(.head)
                 }
+                if works.needsSetup() {
+                    Button("Set up a model…", systemImage: "cpu") {
+                        NSApp.sendAction(#selector(AppDelegate.showSettings(_:)), to: nil, from: nil)
+                    }
+                    .buttonStyle(.plain)
+                }
                 TextField(prompt, text: Bindable(work).draft, axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(.system(size: 15))
                     .lineLimit(1...12)
                     .focused($writing)
-                    .onSubmit(works.ask)
+                    .onSubmit(send)
                     .onKeyPress(keys: [.return], phases: .down) { key in
                         guard key.modifiers.contains(.shift) else { return .ignored }
                         NSApp.sendAction(
@@ -38,7 +44,7 @@ struct AskBox: View {
                     .onChange(of: work.draft) { works.prepare() }
             }
             .frame(minHeight: 28)
-            Button(action: works.ask) {
+            Button(action: send) {
                 Image(systemName: "arrow.up.circle.fill")
                     .resizable()
                     .frame(width: 26, height: 26)
@@ -55,6 +61,14 @@ struct AskBox: View {
         .overlay(shape.strokeBorder(Color(nsColor: theme.color(.link)).opacity(0.5)))
         .onChange(of: works.calls, initial: true) { _, new in
             if new > 0 || work.phase == .none { writing = true }
+        }
+    }
+
+    private func send() {
+        if works.needsSetup() {
+            NSApp.sendAction(#selector(AppDelegate.showSettings(_:)), to: nil, from: nil)
+        } else {
+            works.ask()
         }
     }
 

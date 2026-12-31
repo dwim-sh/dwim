@@ -6,9 +6,10 @@ import SwiftUI
 final class SettingsWindow {
     private let window: NSWindow
 
-    init(appearance: Appearance) {
+    init(appearance: Appearance, setup: ModelSetup) {
         window = NSWindow(
-            contentViewController: NSHostingController(rootView: Settings(appearance: appearance)))
+            contentViewController: NSHostingController(
+                rootView: Settings(appearance: appearance, setup: setup)))
         window.title = "Settings"
         window.styleMask = [.titled, .closable]
         window.isReleasedWhenClosed = false
@@ -22,9 +23,11 @@ final class SettingsWindow {
 
 private struct Settings: View {
     @Bindable var appearance: Appearance
+    let setup: ModelSetup
 
     var body: some View {
         Form {
+            ModelForm(setup: setup)
             Section {
                 picker("Light theme", $appearance.light, dark: false)
                 picker("Dark theme", $appearance.dark, dark: true)
@@ -34,8 +37,7 @@ private struct Settings: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 420)
-        .fixedSize()
+        .frame(width: 510, height: 550)
     }
 
     private func picker(_ title: String, _ name: Binding<String>, dark: Bool) -> some View {

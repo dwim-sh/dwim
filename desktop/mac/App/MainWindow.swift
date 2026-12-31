@@ -18,6 +18,7 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
     private let projects = OpenProjects()
     private let core: Core
     private let appearance: Appearance
+    private let setup: ModelSetup
     private let window: NSWindow
     private let middle = NSView()
     private var side: NSSplitViewItem?
@@ -28,7 +29,8 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
     private static let roomy: CGFloat = 760
     private lazy var empty = invitation()
 
-    init(core: Core, appearance: Appearance) {
+    init(core: Core, appearance: Appearance, setup: ModelSetup) {
+        self.setup = setup
         self.core = core
         self.appearance = appearance
         window = NSWindow(
@@ -94,6 +96,9 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
             return pane
         }
         let pane = ProjectPane(folder, core: core, appearance: appearance)
+        if Projects.remembers {
+            pane.works.needsSetup = { [setup] in setup.status?.first != false }
+        }
         pane.onTitle = { [weak self, weak pane] in
             if let self, pane === projects.shown { title() }
         }
@@ -180,17 +185,7 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
     }
 
     private func invitation() -> NSView {
-        NSHostingView(
-            rootView: ContentUnavailableView {
-                Label("Open a Project", systemImage: "folder")
-            } description: {
-                Text("Choose the folder with your code.")
-            } actions: {
-                Button("Open…") {
-                    NSApp.sendAction(#selector(AppDelegate.openProject(_:)), to: nil, from: nil)
-                }
-                .buttonStyle(.borderedProminent)
-            })
+        NSHostingView(rootView: Welcome(setup: setup))
     }
 
     // MARK: Menu

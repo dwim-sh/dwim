@@ -5,8 +5,9 @@ import Client
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let core = Core()
     private lazy var appearance = Appearance(core: core)
-    private lazy var window = MainWindow(core: core, appearance: appearance)
-    private lazy var settings = SettingsWindow(appearance: appearance)
+    private lazy var setup = ModelSetup(core: core)
+    private lazy var window = MainWindow(core: core, appearance: appearance, setup: setup)
+    private lazy var settings = SettingsWindow(appearance: appearance, setup: setup)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = MainMenu.make(delegate: self)
@@ -20,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Rehearsal.run(in: panes[panes.count - 1], Array(arguments.dropFirst(2)))
         } else {
             Projects.remembers = true
+            setup.run("status")
             let named = arguments.first.flatMap { $0.hasPrefix("-") ? nil : URL(filePath: $0) }
             let last = NSDocumentController.shared.recentDocumentURLs.prefix(1)
             let before = Projects.open.filter { FileManager.default.fileExists(atPath: $0.path) }
@@ -28,6 +30,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         NSApp.activate()
     }
+
+    func applicationWillTerminate(_ notification: Notification) { setup.cancel() }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
 
@@ -47,5 +51,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func showSettings(_ sender: Any?) {
         settings.show()
+    }
+
+    @objc func tryExample(_ sender: Any?) {
+        do {
+            let folder = URL.applicationSupportDirectory.appending(path: "Dwim/Examples")
+                .appending(path: UUID().uuidString).appending(path: "Greeting")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try "echo 'Hello, world!'\n".write(
+                to: folder.appending(path: "say.sh"), atomically: true, encoding: .utf8)
+            let pane = window.open(folder)
+            pane.onShown = { [weak pane] _ in
+                guard let pane else { return }
+                pane.onShown = nil
+                pane.works.shown.draft = "sh say.sh"
+                pane.works.ask()
+            }
+        } catch {
+            NSApp.presentError(error)
+        }
     }
 }
