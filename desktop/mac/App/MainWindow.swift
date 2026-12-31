@@ -197,19 +197,20 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
         NSHostingView(rootView: Welcome(setup: setup) { [weak self] in self?.tryExample($0) })
     }
 
-    private func tryExample(_ greeting: Greeting) {
+    private func tryExample(_ report: SalesReport) {
         do {
             let folder = URL.applicationSupportDirectory.appending(path: "Dwim/Examples")
-                .appending(path: UUID().uuidString).appending(path: "Greeting")
+                .appending(path: UUID().uuidString).appending(path: "Ridgeline Supply")
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try "echo 'Hello, world!'\n".write(
-                to: folder.appending(path: "say.sh"), atomically: true, encoding: .utf8)
+            try report.csv.write(
+                to: folder.appending(path: "orders.csv"), atomically: true, encoding: .utf8)
             let pane = open(folder)
+            pane.works.exampleFolder = folder
             pane.onShown = { [weak pane] _ in
                 guard let pane else { return }
                 let work = pane.works.shown
-                work.greeting = greeting
-                work.draft = greeting.request
+                work.report = report
+                work.draft = report.request
                 pane.works.ask()
             }
         } catch {

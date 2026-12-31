@@ -17,7 +17,7 @@ final class Work: Identifiable {
 
     /// What the core calls it, once it has said so.
     var name: String?
-    var greeting: Greeting?
+    var report: SalesReport?
     /// What it is called on screen.
     var title = ""
     private(set) var phase = Phase.none

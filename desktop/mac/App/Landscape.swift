@@ -1,8 +1,9 @@
 import SwiftUI
 
-/// Three prints of the same valley, with the light changing over the lake.
+/// The sample shop's landscape, with the light changing over the lake.
 struct Landscape: View {
-    let time: Greeting.Time
+    enum Time { case morning, evening, night }
+    let time: Time
 
     private var sky: [Color] {
         switch time {
