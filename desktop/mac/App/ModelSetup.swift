@@ -40,6 +40,7 @@ final class ModelSetup {
     private(set) var models: [String] = []
     private(set) var error: String?
     private(set) var progress = ""
+    private(set) var fraction: Double?
     private(set) var saved = false
     private var task: Task<Void, Never>?
     var model = "" { didSet { saved = false } }
@@ -55,6 +56,15 @@ final class ModelSetup {
     init(core: Core) { self.core = core }
 
     var busy: Bool { task != nil }
+    var location: String {
+        switch provider {
+        case "local", "endpoint": provider
+        default: "cloud"
+        }
+    }
+    var cloud: [Provider] {
+        status?.choices.filter { $0.id != "local" && $0.id != "endpoint" } ?? []
+    }
     var choice: Provider? { status?.choices.first { $0.id == provider } }
     var bytes: Int64? { choice?.models.first { $0.name == model }?.bytes }
     var summary: String {
@@ -87,6 +97,7 @@ final class ModelSetup {
         guard !busy else { return }
         saved = false
         error = nil
+        fraction = nil
         progress = action == "discover" ? "Finding models…" : "Checking settings…"
         let request = Request(action: action, provider: provider, model: model,
                               url: url, key: key, reuse: reuse)
@@ -121,35 +132,60 @@ final class ModelSetup {
 
     private func downloading(_ done: Int64, of total: Int64?) {
         progress = "Downloading " + ByteCountFormatter.string(fromByteCount: done, countStyle: .file)
-        if let total, total > 0 { progress += " · \(100 * done / total)%" }
+        if let total, total > 0 {
+            fraction = min(1, Double(done) / Double(total))
+            progress += " · \(100 * done / total)%"
+        }
     }
 }
 
 struct ModelForm: View {
     @Bindable var setup: ModelSetup
 
+    private var canSave: Bool {
+        guard !setup.model.isEmpty, !setup.saved else { return false }
+        return setup.location != "cloud" || setup.choice?.hasKey == true
+            || !setup.key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var body: some View {
         Section {
-            if let status = setup.status, let choice = setup.choice {
+            if let choice = setup.choice {
                 Group {
                     Picker("Run the agent", selection: Binding(
-                        get: { setup.provider }, set: { setup.choose($0) })
+                        get: { setup.location },
+                        set: { id in
+                            if id == "cloud" {
+                                let current = setup.cloud.first { $0.id == setup.status?.provider }
+                                if let provider = current ?? setup.cloud.first { setup.choose(provider.id) }
+                            } else {
+                                setup.choose(id)
+                            }
+                        })
                     ) {
-                        ForEach(status.choices) { item in
-                            Text(item.id == "local" ? "On this Mac" :
-                                 item.id == "endpoint" ? "Your own server" : item.name).tag(item.id)
-                        }
+                        Text("\(Image(systemName: "laptopcomputer")) This Mac").tag("local")
+                        Text("\(Image(systemName: "server.rack")) Server").tag("endpoint")
+                        Text("\(Image(systemName: "cloud")) Cloud").tag("cloud")
                     }
+                    .labelsHidden().pickerStyle(.segmented).controlSize(.large)
                     if choice.id == "endpoint" {
                         server(choice)
                     } else {
+                        if setup.location == "cloud" {
+                            Picker("Provider", selection: Binding(
+                                get: { setup.provider }, set: { setup.choose($0) })
+                            ) {
+                                ForEach(setup.cloud) { Text($0.name).tag($0.id) }
+                            }
+                        }
                         Picker("Model", selection: $setup.model) {
                             ForEach(choice.models, id: \.name) { Text($0.title).tag($0.name) }
                         }
                         if let bytes = setup.bytes {
-                            Text(bytes == 0 ? "Already on this Mac. No API key needed." :
-                                "Download \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)) from Hugging Face. Runs locally without a key.")
-                                .foregroundStyle(.secondary)
+                            Label(bytes == 0 ? "Already downloaded" :
+                                "\(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)) from Hugging Face",
+                                systemImage: bytes == 0 ? "checkmark.circle" : "arrow.down.circle")
+                            Text("Runs on this Mac. No API key needed.").foregroundStyle(.secondary)
                         } else {
                             SecureField(choice.hasKey ? "API key (blank keeps existing)" : "API key",
                                         text: $setup.key)
@@ -161,8 +197,9 @@ struct ModelForm: View {
                 .disabled(setup.busy)
             }
             if setup.busy {
+                if let fraction = setup.fraction { ProgressView(value: fraction) }
                 HStack {
-                    ProgressView().controlSize(.small)
+                    if setup.fraction == nil { ProgressView().controlSize(.small) }
                     Text(setup.progress)
                     Spacer()
                     if setup.provider == "local", setup.status != nil {
@@ -173,22 +210,30 @@ struct ModelForm: View {
                 Button("Retry") { setup.run("status") }
             } else {
                 HStack {
-                    if setup.saved { Label("Saved for new requests", systemImage: "checkmark.circle") }
-                    Spacer()
-                    Button((setup.bytes ?? 0) > 0 ? "Download & Use" : "Use Model") {
-                        setup.run("save")
+                    if setup.saved {
+                        Label("Saved for new requests", systemImage: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(setup.model.isEmpty || setup.saved)
+                    Spacer()
+                    if setup.saved {
+                        Button("Done") { NSApp.keyWindow?.performClose(nil) }
+                            .keyboardShortcut(.defaultAction)
+                    } else {
+                        Button((setup.bytes ?? 0) > 0 ? "Download & Use" : "Use Model") {
+                            setup.run("save")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!canSave)
+                    }
                 }
             }
             if let error = setup.error {
                 Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
             }
         } header: {
-            Text(setup.summary)
+            Text("Agent model")
         } footer: {
-            Text("Dwim shares these settings and private key files with the command line. Existing sessions keep their model.")
+            Text("The app and CLI share model settings and private key files. Existing sessions keep their model.")
         }
     }
 

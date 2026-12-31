@@ -21,10 +21,12 @@ to reach setup and the greeting while keeping projects open.
 Give a participant this goal, without naming the controls: **“Make the
 example greet you by name. Check that it works, then leave it as it was.”**
 
-The expected route is Try a greeting → edit `Hello, world!` → Make It
-Print This → Run Again → Discard. Repeat with Keep and check `sh say.sh`
-in the example folder. A model that never shows the result is a failure
-worth recording separately from someone who didn't know it was editable.
+Choose a time of day and enter a name. The preview should change without
+a model. Open setup, save a model and return. The greeting should still be
+there. Apply with Dwim → compare the actual output → Run Again → Discard.
+Repeat with Keep and check `sh say.sh` in the example folder. Try typing
+over the result and choosing Make It Print This, too. Record a missing
+result separately from someone who didn't know it was editable.
 
 For a repeatable run after configuring a model, use a throwaway folder:
 

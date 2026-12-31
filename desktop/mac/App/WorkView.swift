@@ -29,8 +29,14 @@ struct WorkView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if let greeting = work.greeting, !how, work.phase != .none {
+                example(greeting).padding(.bottom, 18)
+            }
             if work.phase == .none {
                 Spacer()
+                if let kept = works.greetingKept {
+                    finished(kept: kept).padding(.bottom, 22)
+                }
                 trouble.padding(.bottom, 12)
             } else if let result = work.result, !how {
                 heading(result).padding(.bottom, 12)
@@ -63,6 +69,53 @@ struct WorkView: View {
     }
 
     // MARK: A program
+
+    private func finished(kept: Bool) -> some View {
+        VStack(spacing: 10) {
+            Image(systemName: kept ? "checkmark.circle.fill" : "arrow.uturn.backward.circle")
+                .font(.system(size: 32)).foregroundStyle(kept ? Color.green : Color.secondary)
+            Text(kept ? "Changes saved to Greeting" : "The original greeting is unchanged")
+                .font(.title2.weight(.semibold))
+            HStack {
+                Button("Back to Welcome", systemImage: "house") {
+                    NSApp.sendAction(#selector(AppDelegate.showWelcome(_:)), to: nil, from: nil)
+                }
+                Button("Open Project…", systemImage: "folder") {
+                    NSApp.sendAction(#selector(AppDelegate.openProject(_:)), to: nil, from: nil)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func example(_ greeting: Greeting) -> some View {
+        let result = work.result
+        let matches = result?.command == "sh say.sh" && result?.ok == true
+            && result?.printed == greeting.output
+        let waiting = work.phase == .working || result?.running == true
+        return HStack(spacing: 12) {
+            Landscape(time: greeting.time)
+                .frame(width: 100, height: 62).clipShape(.rect(cornerRadius: 10))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(greeting.output).font(.title3.weight(.semibold)).lineLimit(1)
+                if waiting {
+                    Text("Requested output · Working in a copy").foregroundStyle(.secondary)
+                } else if work.isEdited {
+                    Text("Make It Print This asks Dwim to update the code again.").foregroundStyle(.secondary)
+                } else if result?.wanted == true {
+                    Text("Original preview · Your latest edits are below.").foregroundStyle(.secondary)
+                } else if matches {
+                    Label("Output matches. Keep saves the change to the example.", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                } else if result?.command == "sh say.sh" {
+                    Text("The output differs from the preview. Edit the result below to try again.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Ask Dwim to show “sh say.sh” to check the greeting.").foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
 
     private func heading(_ result: Client.Result) -> some View {
         HStack(spacing: 10) {
@@ -168,7 +221,7 @@ struct WorkView: View {
             Button("Back to the Result", systemImage: "chevron.left") { how = false }
                 .padding(.bottom, 14)
         }
-        if !work.asked.isEmpty { request }
+        if !work.asked.isEmpty && (how || work.asked != work.greeting?.request) { request }
         if work.phase == .working {
             steps(Array(work.steps.dropLast(work.lastSaid ? 0 : 1)))
             now.padding(.vertical, 14)

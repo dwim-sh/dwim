@@ -31,13 +31,15 @@ private struct Settings: View {
             Section {
                 picker("Light theme", $appearance.light, dark: false)
                 picker("Dark theme", $appearance.dark, dark: true)
+            } header: {
+                Text("Appearance")
             } footer: {
                 Text("Dwim uses the one that matches your Mac’s appearance.")
                     .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
-        .frame(width: 510, height: 550)
+        .frame(width: 510, height: 560)
     }
 
     private func picker(_ title: String, _ name: Binding<String>, dark: Bool) -> some View {

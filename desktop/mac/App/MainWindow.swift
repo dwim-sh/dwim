@@ -89,7 +89,7 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
 
     /// Returns to setup and the example while projects stay open in the sidebar.
     func welcome() {
-        side?.isCollapsed = false
+        side?.isCollapsed = projects.all.isEmpty
         present(nil)
         show()
     }
@@ -117,6 +117,7 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
             alert.informativeText = reason
             alert.beginSheetModal(for: window)
         }
+        if projects.all.isEmpty && !isSmall { side?.isCollapsed = false }
         projects.all.append(pane)
         present(pane)
         remember()
@@ -141,6 +142,7 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
 
     /// Puts the map of `pane` in the window, or how to open a project.
     private func present(_ pane: ProjectPane?) {
+        if projects.all.isEmpty { side?.isCollapsed = true }
         projects.shown = pane
         let view = pane?.view ?? empty
         middle.subviews.forEach { $0.removeFromSuperview() }
@@ -192,7 +194,27 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
     }
 
     private func invitation() -> NSView {
-        NSHostingView(rootView: Welcome(setup: setup))
+        NSHostingView(rootView: Welcome(setup: setup) { [weak self] in self?.tryExample($0) })
+    }
+
+    private func tryExample(_ greeting: Greeting) {
+        do {
+            let folder = URL.applicationSupportDirectory.appending(path: "Dwim/Examples")
+                .appending(path: UUID().uuidString).appending(path: "Greeting")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try "echo 'Hello, world!'\n".write(
+                to: folder.appending(path: "say.sh"), atomically: true, encoding: .utf8)
+            let pane = open(folder)
+            pane.onShown = { [weak pane] _ in
+                guard let pane else { return }
+                let work = pane.works.shown
+                work.greeting = greeting
+                work.draft = greeting.request
+                pane.works.ask()
+            }
+        } catch {
+            NSApp.presentError(error)
+        }
     }
 
     // MARK: Menu

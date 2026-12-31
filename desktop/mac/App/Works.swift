@@ -13,6 +13,8 @@ final class Works {
     private(set) var shown: Work
     /// The one to come, which has what the user writes for it.
     private(set) var next: Work
+    /// The core has finished keeping or discarding the example.
+    private(set) var greetingKept: Bool?
     /// The part, file or lines selected, which what is asked is about.
     var about: String?
     /// Whether the map is shown, and not the work.
@@ -109,6 +111,7 @@ final class Works {
 
     func ask() {
         guard shown.canAsk else { return }
+        if shown === next { greetingKept = nil }
         send(.ask(shown.text, about: about, of: shown.name))
         shown.begin()
         (mapped, about) = (false, nil)
@@ -178,7 +181,8 @@ final class Works {
             named(name)?.take(blocks)
         case .result(let name, let result):
             named(name)?.take(result)
-        case .closed(let name, _):
+        case .closed(let name, let kept):
+            if named(name)?.greeting != nil { greetingKept = kept != nil }
             remove(named(name))
         case .refused(let name, let files):
             named(name)?.refuse(files)

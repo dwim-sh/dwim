@@ -55,23 +55,4 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func showWelcome(_ sender: Any?) { window.welcome() }
-
-    @objc func tryExample(_ sender: Any?) {
-        do {
-            let folder = URL.applicationSupportDirectory.appending(path: "Dwim/Examples")
-                .appending(path: UUID().uuidString).appending(path: "Greeting")
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try "echo 'Hello, world!'\n".write(
-                to: folder.appending(path: "say.sh"), atomically: true, encoding: .utf8)
-            let pane = window.open(folder)
-            pane.onShown = { [weak pane] _ in
-                guard let pane else { return }
-                pane.onShown = nil
-                pane.works.shown.draft = "sh say.sh"
-                pane.works.ask()
-            }
-        } catch {
-            NSApp.presentError(error)
-        }
-    }
 }
