@@ -33,17 +33,18 @@ pub struct Copy {
     project: PathBuf,
     /// The directory that has the copy, and all that belongs to it.
     home: PathBuf,
-    /// The project as it was when it was copied: a tree in the ledger.
+    /// The project as the copy last had it, before anything was done in
+    /// the copy: a tree in the ledger.
     base: String,
 }
 
 /// What came of taking the changes back.
 #[derive(Debug, PartialEq)]
-pub enum Kept {
+pub enum Landed {
     /// The project has them, in this many files.
     Files(usize),
     /// Nothing was written: these files were changed in the project too
-    /// since it was copied, in the same places.
+    /// since the copy had them, in the same places.
     Refused(Vec<String>),
 }
 
@@ -126,7 +127,7 @@ impl Copy {
         self.home.join("ledger")
     }
 
-    /// The project as it was when it was copied, as the ledger names it.
+    /// The project as the copy last had it, as the ledger names it.
     pub fn base(&self) -> &str {
         &self.base
     }
@@ -135,10 +136,10 @@ impl Copy {
     /// nothing. A file that also changed in the project since is merged,
     /// unless both changed the same lines. What the project has staged
     /// stays as it is.
-    pub fn keep(&self) -> Result<Kept> {
+    pub fn land(&self) -> Result<Landed> {
         fs::copy(self.ledger().join("index"), self.ledger().join("after"))?;
         let after = self.record(&self.dir(), "after")?;
-        let changed = self.changed(&after)?;
+        let changed = self.changed(&self.base, &after)?;
         let now = self.entries(changed.iter().map(|(path, ..)| path.as_str()))?;
 
         let mut refused = Vec::new();
@@ -157,12 +158,38 @@ impl Copy {
             }
         }
         if !refused.is_empty() {
-            return Ok(Kept::Refused(refused));
+            return Ok(Landed::Refused(refused));
         }
         // What goes, goes first: a folder may come where a file was.
         plan.sort_by_key(|(_, becomes)| !matches!(becomes, Becomes::Nothing));
-        self.write(&plan)?;
-        Ok(Kept::Files(plan.len()))
+        write(&self.project, &plan)?;
+        Ok(Landed::Files(plan.len()))
+    }
+
+    /// Makes the copy what the project is now, once the project has all
+    /// that was done in the copy, and returns the files that differed. If
+    /// one cannot be written, the copy goes on as it was.
+    pub fn catch_up(&mut self) -> Result<Vec<String>> {
+        for index in ["now", "after"] {
+            fs::copy(self.ledger().join("index"), self.ledger().join(index))?;
+        }
+        let now = self.record(&self.project, "now")?;
+        let after = self.record(&self.dir(), "after")?;
+        let mut plan: Vec<(&str, Becomes)> = Vec::new();
+        let changed = self.changed(&after, &now)?;
+        for (path, had, has) in &changed {
+            if had.0 == FOLDER || has.0 == FOLDER {
+                continue;
+            }
+            plan.push((path, read(&self.project.join(path), &has.0)?));
+        }
+        plan.sort_by_key(|(_, becomes)| !matches!(becomes, Becomes::Nothing));
+        let files = match write(&self.dir(), &plan) {
+            Ok(()) => plan.iter().map(|(path, _)| path.to_string()).collect(),
+            Err(_) => Vec::new(),
+        };
+        self.base = self.record(&self.dir(), "index")?;
+        Ok(files)
     }
 
     /// Whether the project still is as it was when it was copied.
@@ -305,16 +332,16 @@ impl Copy {
         Ok(tree.trim().to_string())
     }
 
-    /// The files that differ from the base in the tree `after`, each with
-    /// what it was and is.
-    fn changed(&self, after: &str) -> Result<Vec<(String, Entry, Entry)>> {
+    /// The files that differ between two trees, each with what it was in
+    /// `before` and is in `after`.
+    fn changed(&self, before: &str, after: &str) -> Result<Vec<(String, Entry, Entry)>> {
         let listed = run(self.git(&self.dir(), "after").args([
             "diff-tree",
             "-r",
             "-z",
             "--no-renames",
             "--full-index",
-            &self.base,
+            before,
             after,
         ]))?;
         let mut fields = listed.split('\0');
@@ -401,87 +428,6 @@ impl Copy {
             .then(|| Becomes::File(merged.stdout, entries[2].0 == RUNS)))
     }
 
-    /// Makes each file of the project what `plan` says, or, if one cannot
-    /// be written, leaves them all as they were.
-    fn write(&self, plan: &[(&str, Becomes)]) -> Result<()> {
-        let mut were: Vec<(&str, Becomes)> = Vec::new();
-        for (path, becomes) in plan {
-            let written = self
-                .look(path)
-                .and_then(|was| {
-                    were.push((path, was));
-                    self.put(path, becomes)
-                })
-                .map_err(|e| format!("{path}: {e}"));
-            if let Err(e) = written {
-                for (path, was) in were.iter().rev() {
-                    let _ = self.put(path, was);
-                }
-                return Err(e.into());
-            }
-        }
-        Ok(())
-    }
-
-    /// What the project has at `path`.
-    fn look(&self, path: &str) -> Result<Becomes> {
-        let full = self.project.join(path);
-        match fs::symlink_metadata(&full) {
-            Err(_) => Ok(Becomes::Nothing),
-            Ok(found) if found.is_dir() => Err("a folder is there".into()),
-            Ok(found) if found.is_symlink() => read(&full, LINK),
-            Ok(found) if found.permissions().mode() & 0o100 != 0 => read(&full, RUNS),
-            Ok(_) => read(&full, "100644"),
-        }
-    }
-
-    /// Makes the project's file at `path` what `becomes` says.
-    fn put(&self, path: &str, becomes: &Becomes) -> Result<()> {
-        let full = self.project.join(path);
-        let folders: Vec<&Path> = full
-            .ancestors()
-            .skip(1)
-            .take_while(|folder| *folder != self.project)
-            .collect();
-        // What is written through a link could land anywhere.
-        if folders.iter().any(|folder| folder.is_symlink()) {
-            return Err("its folder is a link to another place".into());
-        }
-        let parent = folders.first().copied().unwrap_or(&self.project);
-        let partial = parent.join(format!(".dwim-{}", std::process::id()));
-        match becomes {
-            Becomes::Nothing => {
-                if fs::symlink_metadata(&full).is_ok() {
-                    fs::remove_file(&full)?;
-                }
-                for folder in folders {
-                    if fs::remove_dir(folder).is_err() {
-                        break;
-                    }
-                }
-                return Ok(());
-            }
-            Becomes::Link(to) => {
-                fs::create_dir_all(parent)?;
-                symlink(to, &partial)?;
-            }
-            Becomes::File(bytes, runs) => {
-                fs::create_dir_all(parent)?;
-                fs::write(&partial, bytes)?;
-                let mode = fs::symlink_metadata(&full)
-                    .ok()
-                    .filter(|found| found.is_file())
-                    .map_or(0o644, |found| found.permissions().mode() & 0o777);
-                let mode = if *runs { mode | 0o111 } else { mode & !0o111 };
-                fs::set_permissions(&partial, fs::Permissions::from_mode(mode))?;
-            }
-        }
-        fs::rename(&partial, &full).map_err(|e| {
-            let _ = fs::remove_file(&partial);
-            e.into()
-        })
-    }
-
     /// A directory of the project's own git.
     fn project_git(&self, which: &str) -> Result<PathBuf> {
         let dir = run(Command::new("git")
@@ -525,6 +471,88 @@ impl Copy {
             .write_all(input)?;
         said(child.wait_with_output()?)
     }
+}
+
+/// Makes each file under `top` what `plan` says, or, if one cannot
+/// be written, leaves them all as they were.
+fn write(top: &Path, plan: &[(&str, Becomes)]) -> Result<()> {
+    let mut were: Vec<(&str, Becomes)> = Vec::new();
+    for (path, becomes) in plan {
+        let written = look(top, path)
+            .and_then(|was| {
+                were.push((path, was));
+                put(top, path, becomes)
+            })
+            .map_err(|e| format!("{path}: {e}"));
+        if let Err(e) = written {
+            for (path, was) in were.iter().rev() {
+                let _ = put(top, path, was);
+            }
+            return Err(e.into());
+        }
+    }
+    Ok(())
+}
+
+/// What is at `path` under `top`.
+fn look(top: &Path, path: &str) -> Result<Becomes> {
+    let full = top.join(path);
+    match fs::symlink_metadata(&full) {
+        Err(_) => Ok(Becomes::Nothing),
+        Ok(found) if found.is_dir() => Err("a folder is there".into()),
+        Ok(found) if found.is_symlink() => read(&full, LINK),
+        Ok(found) if found.permissions().mode() & 0o100 != 0 => read(&full, RUNS),
+        Ok(_) => read(&full, "100644"),
+    }
+}
+
+/// Makes the file at `path` under `top` what `becomes` says.
+fn put(top: &Path, path: &str, becomes: &Becomes) -> Result<()> {
+    let full = top.join(path);
+    let folders: Vec<&Path> = full
+        .ancestors()
+        .skip(1)
+        .take_while(|folder| *folder != top)
+        .collect();
+    // What is written through a link could land anywhere.
+    if folders.iter().any(|folder| folder.is_symlink()) {
+        return Err("its folder is a link to another place".into());
+    }
+    let parent = folders.first().copied().unwrap_or(top);
+    let partial = parent.join(format!(".dwim-{}", std::process::id()));
+    // The agent can write in the copy: one it left there is not followed.
+    let _ = fs::remove_file(&partial);
+    match becomes {
+        Becomes::Nothing => {
+            if fs::symlink_metadata(&full).is_ok() {
+                fs::remove_file(&full)?;
+            }
+            for folder in folders {
+                if fs::remove_dir(folder).is_err() {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        Becomes::Link(to) => {
+            fs::create_dir_all(parent)?;
+            symlink(to, &partial)?;
+        }
+        Becomes::File(bytes, runs) => {
+            fs::create_dir_all(parent)?;
+            fs::File::create_new(&partial)?.write_all(bytes)?;
+            let mode = fs::symlink_metadata(&full)
+                .ok()
+                .filter(|found| found.is_file())
+                .map_or(0o644, |found| found.permissions().mode() & 0o777);
+            let mode = if *runs { mode | 0o111 } else { mode & !0o111 };
+            fs::set_permissions(&partial, fs::Permissions::from_mode(mode))?;
+        }
+    }
+    fs::rename(&partial, &full).map_err(|e| {
+        let _ = fs::remove_file(&partial);
+        e.into()
+    })
 }
 
 /// Deletes the directory `dir` in a process of its own, which gives way to
@@ -638,7 +666,7 @@ mod tests {
     }
 
     #[test]
-    fn what_is_done_in_the_copy_is_in_the_project_once_kept() {
+    fn what_is_done_in_the_copy_is_in_the_project_once_it_lands() {
         let project = Project::new("kept");
         let copy = project.copy();
         let dir = copy.dir();
@@ -657,7 +685,7 @@ mod tests {
         run(Command::new("git").arg("-C").arg(&dir).args(["add", "-A"])).unwrap();
         assert_eq!(project.read("src/a").unwrap(), lines(&[]));
 
-        assert_eq!(copy.keep().unwrap(), Kept::Files(4));
+        assert_eq!(copy.land().unwrap(), Landed::Files(4));
         assert!(!copy.is_current().unwrap());
         assert_eq!(project.read("src/a").unwrap(), lines(&[2]));
         assert_eq!(project.read("src/gone"), None);
@@ -678,12 +706,12 @@ mod tests {
         fs::write(copy.dir().join("draft"), "from the copy\n").unwrap();
         project.write("src/a", &lines(&[8]));
         project.write("draft", "from the project\n");
-        assert_eq!(copy.keep().unwrap(), Kept::Refused(vec!["draft".into()]));
+        assert_eq!(copy.land().unwrap(), Landed::Refused(vec!["draft".into()]));
         assert_eq!(project.read("src/a").unwrap(), lines(&[8]));
         assert_eq!(project.read("draft").unwrap(), "from the project\n");
 
         project.write("draft", "not committed\n");
-        assert_eq!(copy.keep().unwrap(), Kept::Files(2));
+        assert_eq!(copy.land().unwrap(), Landed::Files(2));
         assert_eq!(project.read("src/a").unwrap(), lines(&[1, 8]));
         assert_eq!(project.read("draft").unwrap(), "from the copy\n");
     }
@@ -698,7 +726,7 @@ mod tests {
         // The folder it belongs in leads out of the project.
         fs::create_dir(project.0.join("elsewhere")).unwrap();
         symlink(project.0.join("elsewhere"), project.dir().join("z")).unwrap();
-        assert!(copy.keep().is_err());
+        assert!(copy.land().is_err());
         assert_eq!(project.read("draft").unwrap(), "not committed\n");
         assert!(!project.0.join("elsewhere/file").exists());
     }
@@ -714,5 +742,48 @@ mod tests {
         assert_eq!(git(&["branch", "--show-current"]).unwrap(), "b\n");
         let own = git(&["rev-parse", "--absolute-git-dir"]).unwrap();
         assert!(Path::new(own.trim()).starts_with(copy.dir()), "{own}");
+    }
+
+    #[test]
+    fn what_comes_next_starts_from_the_project_as_it_is() {
+        let project = Project::new("next");
+        let mut copy = project.copy();
+        fs::write(copy.dir().join("src/a"), lines(&[2])).unwrap();
+        assert_eq!(copy.land().unwrap(), Landed::Files(1));
+
+        // The user goes on with the line that the agent wrote.
+        let edited = lines(&[2]).replace("line 2, changed", "line 2, mine");
+        project.write("src/a", &edited);
+        project.write("new", "new\n");
+        fs::remove_file(project.dir().join("src/gone")).unwrap();
+        assert_eq!(copy.catch_up().unwrap(), ["src/gone", "new", "src/a"]);
+        assert!(copy.is_current().unwrap());
+        assert!(!copy.dir().join("src/gone").exists());
+
+        let more = edited.replace("line 2, mine", "line 2, ours");
+        fs::write(copy.dir().join("src/a"), &more).unwrap();
+        assert_eq!(copy.land().unwrap(), Landed::Files(1));
+        assert_eq!(project.read("src/a").unwrap(), more);
+        assert_eq!(project.read("new").unwrap(), "new\n");
+    }
+
+    #[test]
+    fn catching_up_does_not_write_through_links_in_the_copy() {
+        let project = Project::new("links");
+        let mut copy = project.copy();
+        let outside = project.0.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("file"), "safe\n").unwrap();
+        let partial = format!(".dwim-{}", std::process::id());
+        symlink(outside.join("file"), copy.dir().join(partial)).unwrap();
+        project.write("draft", "more\n");
+        copy.catch_up().unwrap();
+        assert_eq!(fs::read_to_string(outside.join("file")).unwrap(), "safe\n");
+
+        fs::remove_dir_all(copy.dir().join("src")).unwrap();
+        symlink(&outside, copy.dir().join("src")).unwrap();
+        project.write("src/file", "more\n");
+        copy.catch_up().unwrap();
+        assert_eq!(fs::read_to_string(outside.join("file")).unwrap(), "safe\n");
     }
 }

@@ -1,4 +1,4 @@
-//! A whole change, asked for, made and kept as an app has it done, by the
+//! A whole change, asked for, made and landed as an app has it done, by the
 //! messages alone, with a server that plays the model.
 
 #![cfg(target_vendor = "apple")]
@@ -89,7 +89,7 @@ fn discovery_uses_only_the_key_for_that_server_and_does_not_switch_models() {
 }
 
 #[test]
-fn a_change_reaches_the_project_only_once_kept() {
+fn a_change_is_in_the_project_once_the_agent_is_done() {
     let place = Place::new("kept");
     let outside = place.project().join("escaped");
     let mut core = Core::start(
@@ -107,17 +107,25 @@ fn a_change_reaches_the_project_only_once_kept() {
     let read = core.until_event(&["doing"]);
     assert_eq!(read["what"], "Running code");
     assert_eq!(core.until_event(&["doing"])["file"], "main.rs");
+    let made = place.project().join("made.txt");
+    assert!(!made.exists());
+    assert_eq!(core.until("landed")["count"], 1);
+    assert_eq!(fs::read_to_string(&made).unwrap(), "made\n");
     let over = core.until_event(&["over", "failed"]);
     assert_eq!(over["type"], "over", "{over}");
     let map = core.until("map");
     assert_eq!(changed(&map), ["made.txt"], "{map}");
-    assert!(!place.project().join("made.txt").exists());
     assert!(!outside.exists(), "the agent wrote outside its copy");
 
-    core.send(json!({"type": "keep", "work": map["work"]}));
-    assert_eq!(core.until("closed")["kept"], 1);
-    let made = fs::read_to_string(place.project().join("made.txt"));
-    assert_eq!(made.unwrap(), "made\n");
+    // More is asked in the same work, after the user went on with the file.
+    fs::write(&made, "mine\n").unwrap();
+    core.send(json!({"type": "ask", "work": map["work"], "text": "And more."}));
+    assert_eq!(core.until("work")["landed"], false);
+    core.until("landed");
+    core.until_event(&["over"]);
+    core.send(json!({"type": "delete", "work": map["work"]}));
+    core.until("closed");
+    assert!(made.exists());
 }
 
 #[test]
@@ -142,11 +150,11 @@ fn a_result_the_user_changes_comes_true() {
     let came_true = (0..8).any(|_| states(&core.until_result()) == rows);
     assert!(came_true, "it never printed what was wanted");
     let project = fs::read_to_string(place.project().join("say.sh"));
-    assert_eq!(project.unwrap(), "echo one\necho two\n");
+    assert_eq!(project.unwrap(), "echo one\necho three\n");
 }
 
 #[test]
-fn the_first_file_in_an_empty_folder_can_be_kept() {
+fn the_first_file_in_an_empty_folder_lands() {
     let place = Place::new("empty");
     let project = place.project();
     fs::remove_dir_all(&project).unwrap();
@@ -155,12 +163,7 @@ fn the_first_file_in_an_empty_folder_can_be_kept() {
     core.send(json!({"type": "open", "dir": project}));
     core.until("map");
     core.send(json!({"type": "ask", "text": "Make the file."}));
-    let over = core.until_event(&["over", "failed"]);
-    assert_eq!(over["type"], "over", "{over}");
-    let map = core.until("map");
-    assert!(!project.join("main.py").exists());
-    core.send(json!({"type": "keep", "work": map["work"]}));
-    assert_eq!(core.until("closed")["kept"], 1);
+    assert_eq!(core.until("landed")["count"], 1);
     assert_eq!(
         fs::read_to_string(project.join("main.py")).unwrap(),
         "print(42)\n"
@@ -190,8 +193,6 @@ fn a_folder_without_git_is_worked_in_and_left_without_git() {
     assert_eq!(over["type"], "over", "{over}");
     let map = core.until("map");
     assert_eq!(changed(&map), ["made.txt"], "{map}");
-    core.send(json!({"type": "keep", "work": map["work"]}));
-    assert_eq!(core.until("closed")["kept"], 1);
     assert!(project.join("made.txt").exists());
     assert_eq!(
         fs::read_to_string(project.join(".runs/log")).unwrap(),
@@ -201,7 +202,7 @@ fn a_folder_without_git_is_worked_in_and_left_without_git() {
 }
 
 #[test]
-fn work_is_there_after_the_app_was_quit_and_gone_once_discarded() {
+fn work_that_was_stopped_does_not_land_and_is_there_until_deleted() {
     let place = Place::new("left");
     let calls = || {
         vec![
@@ -226,18 +227,19 @@ fn work_is_there_after_the_app_was_quit_and_gone_once_discarded() {
     let work = core.until("work");
     assert_eq!(work["asked"], "Make the file.");
     assert_eq!(work["working"], false);
+    assert_eq!(work["landed"], false);
     let files = core.until("changed")["files"].take();
     assert_eq!(files["made.txt"]["added"], 1, "{files}");
     core.send(json!({"type": "show", "work": work["work"]}));
     assert_eq!(changed(&core.until("map")), ["made.txt"]);
-    core.send(json!({"type": "discard", "work": work["work"]}));
-    assert_eq!(core.until("closed")["kept"], Value::Null);
+    core.send(json!({"type": "delete", "work": work["work"]}));
+    core.until("closed");
     assert_eq!(changed(&core.until("map")), [""; 0]);
     assert!(!place.project().join("made.txt").exists());
 }
 
 #[test]
-fn two_works_go_on_at_once_and_each_is_kept_on_its_own() {
+fn two_works_go_on_at_once_and_both_land() {
     let place = Place::new("two");
     let mut core = Core::start(
         &place,
@@ -284,11 +286,6 @@ fn two_works_go_on_at_once_and_each_is_kept_on_its_own() {
         }
     };
     assert_eq!(changed(&map).len(), 1, "{map}");
-    for work in [&second, &first] {
-        core.send(json!({"type": "keep", "work": work}));
-        let closed = core.until("closed");
-        assert_eq!((&closed["work"], &closed["kept"]), (work, &json!(1)));
-    }
     let made = fs::read_dir(place.project()).unwrap();
     let made = made.filter(|file| {
         let name = file.as_ref().unwrap().file_name();

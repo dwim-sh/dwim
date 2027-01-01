@@ -1,9 +1,9 @@
-//! A work: something asked of the agent, done in a copy of the project,
-//! and then kept or discarded. It knows nothing of parts and maps, nor of
-//! who asks.
+//! A work: something asked of the agent, done in a copy of the project.
+//! What it did lands in the project when it is done, and more can be asked
+//! after that. It knows nothing of parts and maps, nor of who asks.
 //!
-//! A work is on the disk until it is kept or discarded, so it is still
-//! there after the app was quit.
+//! A work is on the disk until it is deleted, so it is still there after
+//! the app was quit.
 
 pub mod agent;
 mod copy;
@@ -24,7 +24,7 @@ use std::{
 use dwim::sys::process;
 use serde::{Deserialize, Serialize};
 
-pub use crate::work::copy::Kept;
+pub use crate::work::copy::Landed;
 use crate::{
     sys::{self, Writable},
     work::{
@@ -105,6 +105,9 @@ struct Notes {
     /// The command whose result is shown.
     #[serde(default)]
     shows: Option<String>,
+    /// Whether the project has all that was done.
+    #[serde(default)]
+    landed: bool,
     /// The process that has the work open.
     owner: u32,
 }
@@ -117,6 +120,7 @@ pub struct Work {
     said: String,
     wanted: Option<Wanted>,
     shows: Option<String>,
+    landed: bool,
     agent: Option<Running>,
 }
 
@@ -153,6 +157,7 @@ impl Work {
                 said: String::new(),
                 wanted: None,
                 shows: None,
+                landed: false,
                 agent: None,
             };
             work.note()?;
@@ -164,8 +169,8 @@ impl Work {
         made
     }
 
-    /// The works in `project` that were neither kept nor discarded, those of
-    /// `works` that no other process has open, the oldest first. What was
+    /// The works in `project` that were not deleted, those of `works` that
+    /// no other process has open, the oldest first. What was
     /// left in `works` by a process that ended too soon is deleted.
     pub fn unfinished(project: &Path, works: &Path) -> Vec<Self> {
         let (Ok(project), Ok(homes)) = (project.canonicalize(), fs::read_dir(works)) else {
@@ -199,6 +204,7 @@ impl Work {
                     said: notes.said,
                     wanted: notes.wanted,
                     shows: notes.shows,
+                    landed: notes.landed,
                     agent: None,
                 };
                 if work.note().is_ok() {
@@ -308,6 +314,14 @@ impl Work {
     /// `on_event` is told what it does, from another thread; after an
     /// [`Event::Over`] or [`Event::Failed`] it waits to be asked more.
     pub fn say(&mut self, text: &str, on_event: impl FnMut(Event) + Send + 'static) -> Result<()> {
+        // Whatever the user did since is what it goes on from.
+        let edited = if self.landed {
+            self.copy.catch_up()?
+        } else {
+            Vec::new()
+        };
+        self.landed = false;
+        self.note()?;
         let mut message = text.to_string();
         if self
             .agent
@@ -328,6 +342,8 @@ impl Work {
                 );
             }
             self.agent = Some(self.start(on_event)?);
+        } else if !edited.is_empty() {
+            message = format!("{}\n\n{text}", changed_since(&edited));
         }
         self.order(&Order::Say { text: message })?;
         self.asked.push(text.to_string());
@@ -342,11 +358,18 @@ impl Work {
         self.order(&Order::Stop)
     }
 
-    /// Takes what was done to the project. The work is still there, for
-    /// [`Work::remove`] to do away with.
-    pub fn keep(&mut self) -> Result<Kept> {
-        self.end();
-        self.copy.keep()
+    /// Takes what was done to the project, while the agent waits. What is
+    /// asked next goes on from there.
+    pub fn land(&mut self) -> Result<Landed> {
+        let landed = self.copy.land()?;
+        self.landed = matches!(landed, Landed::Files(_));
+        self.note()?;
+        Ok(landed)
+    }
+
+    /// Whether the project has all that was done.
+    pub fn has_landed(&self) -> bool {
+        self.landed
     }
 
     /// Does away with the work and all that was done in it.
@@ -440,6 +463,7 @@ impl Work {
             said: self.said.clone(),
             wanted: self.wanted.clone(),
             shows: self.shows.clone(),
+            landed: self.landed,
             ..Notes::new(self.copy.project(), self.copy.base())
         };
         note(self.copy.home(), &notes)
@@ -457,6 +481,7 @@ impl Notes {
             said: String::new(),
             wanted: None,
             shows: None,
+            landed: false,
             owner: std::process::id(),
         }
     }
@@ -466,6 +491,17 @@ impl Notes {
 /// a part, a file or lines of one.
 pub fn about(place: &str, text: &str) -> String {
     format!("About `{place}`: {text}")
+}
+
+/// What the agent is told of `files` that are not as it left them.
+fn changed_since(files: &[String]) -> String {
+    const MOST: usize = 20;
+    let named = files[..files.len().min(MOST)].join("`, `");
+    let more = match files.len().saturating_sub(MOST) {
+        0 => String::new(),
+        more => format!(" and {more} more"),
+    };
+    format!("The user has since changed `{named}`{more}. Read them again before you rely on them.")
 }
 
 /// What the user wrote of `asked`, without the place that [`about`] added.

@@ -32,9 +32,9 @@ use crate::{
 };
 
 /// What the agent is told of where it works.
-const WHERE: &str = "You work in a copy of the user's project. The user sees every change \
-you make there, and chooses to keep or discard it all once you are done: there is no need to \
-commit. The user follows the work by what you say, not by your thoughts or your code. So each \
+const WHERE: &str = "You work in a copy of the user's project. What you changed there \
+is put in the project once you are done, so leave it whole, and do not commit. The user may \
+change the project in between. The user follows the work by what you say, not by your thoughts or your code. So each \
 time before you use a tool, first write one short sentence, of at most fifteen words, in plain \
 language: what you do now and why. How the step before it came out is shown to the user \
 already. Name what it means for the request rather than commands or line numbers. Files outside \

@@ -20,7 +20,7 @@ use crate::{
     project::{self, Source},
     prose,
     work::{
-        self, Event, Kept, Kind, Work,
+        self, Event, Kind, Landed, Work,
         result::{self, Printed, Row, State as Is, Wanted},
         steps::Steps,
     },
@@ -190,7 +190,10 @@ impl Bridge {
             Request::Ask { work, text, about } => {
                 let text = about.map_or(text.clone(), |place| work::about(&place, &text));
                 match work {
-                    Some(id) => self.say(&id, &text)?,
+                    Some(id) => {
+                        self.say(&id, &text)?;
+                        self.look_at(&id);
+                    }
                     None => self.begin(text)?,
                 }
             }
@@ -204,10 +207,7 @@ impl Bridge {
                 if let Some(State::Making(_)) = self.jobs.get(&work).map(|job| &job.state) {
                     // Nothing was done yet. Its copy is deleted once made.
                     self.jobs.remove(&work);
-                    send(&Message::Closed {
-                        work: &work,
-                        kept: None,
-                    });
+                    send(&Message::Closed { work: &work });
                     self.leave(&work);
                 } else {
                     let program = self.jobs.get(&work).and_then(|job| job.program.as_ref());
@@ -223,14 +223,13 @@ impl Bridge {
                     }
                 }
             }
-            Request::Keep { work } => match self.work(&work)?.keep()? {
-                Kept::Files(files) => self.close(&work, Some(files))?,
-                Kept::Refused(files) => send(&Message::Refused {
-                    work: &work,
-                    files: &files,
-                }),
-            },
-            Request::Discard { work } => self.close(&work, None)?,
+            Request::Delete { work } => {
+                self.work(&work)?;
+                send(&Message::Closed { work: &work });
+                let gone = self.drop_job(work.clone());
+                self.leave(&work);
+                gone?;
+            }
         }
         Ok(())
     }
@@ -284,6 +283,7 @@ impl Bridge {
             name: work::without_place(&asked),
             asked: work::without_place(&asked),
             said: "",
+            landed: false,
             working: true,
         });
         match self.jobs.get_mut(&id).map(|job| &mut job.state) {
@@ -320,6 +320,7 @@ impl Bridge {
         }
         self.tell(id, true);
         self.tell_result(id);
+        self.look_at(id);
         Ok(())
     }
 
@@ -476,6 +477,10 @@ impl Bridge {
     /// Passes on what the agent of a work did, and has what changed read
     /// again if that may have changed a file.
     fn follow(&mut self, id: &str, event: &Event) {
+        // That it is over is told once the project has what was done.
+        if matches!(event, Event::Over { stopped: false }) {
+            self.land(id);
+        }
         let Some(job) = self.jobs.get_mut(id) else {
             return;
         };
@@ -548,17 +553,27 @@ impl Bridge {
         }
     }
 
-    /// Does away with a work that is over.
-    fn close(&mut self, id: &str, kept: Option<usize>) -> Result<()> {
-        self.work(id)?;
-        send(&Message::Closed { work: id, kept });
-        let gone = self.drop_job(id.to_string());
-        self.leave(id);
-        // The project itself has changed.
-        if kept.is_some() && self.shown.is_none() {
-            self.look(false);
+    /// Puts what was done in a work in the project: all of it or, if the
+    /// user changed the same lines, nothing.
+    fn land(&mut self, id: &str) {
+        match self.work(id).and_then(Work::land) {
+            Ok(Landed::Files(count)) => {
+                send(&Message::Landed { work: id, count });
+                // The project itself has changed.
+                if count > 0 && self.shown.is_none() {
+                    self.look(false);
+                }
+            }
+            Ok(Landed::Refused(files)) => send(&Message::Refused {
+                work: id,
+                files: &files,
+            }),
+            Err(e) => send(&Message::Failed {
+                to: "land",
+                work: Some(id),
+                reason: e.to_string(),
+            }),
         }
-        gone
     }
 
     fn drop_job(&mut self, id: String) -> Result<()> {
@@ -596,6 +611,7 @@ impl Bridge {
                     .filter(|text| work.wanted().is_none_or(|w| w.request() != **text))
                     .map_or("", |text| work::without_place(text)),
                 said: work.said(),
+                landed: work.has_landed(),
                 working,
             });
             send(&Message::Prose {
@@ -706,8 +722,7 @@ impl Request {
             Request::Want { work, .. } => ("want", Some(work.clone())),
             Request::Rename { work, .. } => ("rename", Some(work.clone())),
             Request::Stop { work } => ("stop", Some(work.clone())),
-            Request::Keep { work } => ("keep", Some(work.clone())),
-            Request::Discard { work } => ("discard", Some(work.clone())),
+            Request::Delete { work } => ("delete", Some(work.clone())),
         }
     }
 }

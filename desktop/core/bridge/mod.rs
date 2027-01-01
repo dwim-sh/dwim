@@ -54,10 +54,8 @@ pub enum Request {
     Rename { work: String, name: String },
     /// Stop what the agent is doing.
     Stop { work: String },
-    /// Take what the agent did to the project.
-    Keep { work: String },
-    /// Do away with what the agent did.
-    Discard { work: String },
+    /// Do away with the work. What it did to the project stays.
+    Delete { work: String },
 }
 
 /// What the core tells an app.
@@ -81,14 +79,15 @@ pub enum Message<'a> {
     Code(&'a Code),
     /// The colour themes to choose from.
     Themes { themes: &'a [Theme] },
-    /// There is a work in the project, neither kept nor discarded: what it
-    /// is called, what was asked last and what the agent said to it, and
-    /// whether the agent is at it.
+    /// There is a work in the project: what it is called, what was asked
+    /// last and what the agent said to it, whether the project has what was
+    /// done, and whether the agent is at it.
     Work {
         work: &'a str,
         name: &'a str,
         asked: &'a str,
         said: &'a str,
+        landed: bool,
         working: bool,
     },
     /// What the agent of a work does.
@@ -120,12 +119,13 @@ pub enum Message<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         problem: Option<&'a str>,
     },
-    /// The work is over: how many files of the project it changed, if it
-    /// was kept.
-    Closed { work: &'a str, kept: Option<usize> },
-    /// The work was not kept, and is still there: these files changed in
-    /// the project too.
+    /// The project has what was done in a work, in this many files.
+    Landed { work: &'a str, count: usize },
+    /// The project does not have what was done: these files changed there
+    /// too, in the same lines.
     Refused { work: &'a str, files: &'a [String] },
+    /// The work is gone.
+    Closed { work: &'a str },
     /// What was asked could not be done.
     Failed {
         to: &'static str,
