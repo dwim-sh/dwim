@@ -27,15 +27,10 @@ Installing, GPU drivers, the weights, and the server are in
 - **One test**: `cargo test <name>`
 - **Lint**: `cargo clippy --all-targets -- -D warnings`
 - **Format**: `cargo fmt --check`
-- **`desktop/`**: `cargo clippy -p dwim-desktop --all-targets -- -D warnings`
-  and `cargo test -p dwim-desktop`; on a Mac, `make mac` builds
-  `target/Dwim.app`, `make mac-test` tests it and `make mac-fmt` checks
-  its format. `make mac-dist` makes the disk image to publish, without
-  what is in `App/Driving`. `Dwim --measure DIR`, the program in the
-  app, moves over a project's map and prints how long its frames took:
-  they have 8 ms. `Dwim --rehearse DIR TEXT PICTURES` asks the agent for
-  `TEXT` in the project, which it changes, and leaves a picture of the
-  window a second.
+- **Desktop core**: `cargo clippy -p dwim-desktop --all-targets -- -D warnings`
+  and `cargo test -p dwim-desktop`.
+- **Mac app**: `make mac`, `make mac-test`, `make mac-fmt`. See
+  `desktop/mac/TRYING.md` for running the app.
 - **Code against its Lean spec**: `make difftest-compaction`,
   `make difftest-read`
 
@@ -105,15 +100,12 @@ are the binaries.
   `vulkan` (WGSL kernels, compiled by `build.rs`) and `metal`
 - `sys/` - what is asked of the operating system: `darwin/`, `linux/`,
   and `unix/` for what both do the same way
-- `desktop/` - the desktop apps. `core/` is a package of its own, all but
-  the drawing: `project` (parts, files, links and changes, from the files
-  and git; a file in `languages/` for each language links are read from),
-  `work` (the agent, in a copy of the project that it cannot write outside
-  of, and what it did put in the project once it is done), `themes`, `sys`, and `bridge`,
-  the messages to the apps: `project` and `work` do not know of each
-  other, and git is never run on the copy's own `.git`. `mac/` is the Mac's
-  app in Swift: `Map` draws, with a file in `Layers/` for each thing drawn
-  on it, `Client` talks to the core, `App` is the windows
+- `desktop/core/` - the `dwim-desktop` crate. `project` reads files, links
+  and changes. `work` runs the agent in an isolated copy and brings back
+  completed changes. Only `bridge` connects the two. Never run git on
+  the copy's own `.git`.
+- `desktop/mac/` - the Swift app. `App` owns the windows, `Map` draws the
+  project, `Code` shows files and `Client` talks to the core.
 - `specs/` - Lean specs, a file for each Rust file they specify
 - `evals/` - the benchmark runners
 - `third_party/` - references to read, not built

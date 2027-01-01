@@ -1,13 +1,17 @@
 #!/bin/sh
-# Makes the disk image that people download: builds the app, signs it, has
-# Apple notarize it, and staples Apple's answer to it, so that it opens on
-# a Mac that is offline.
+# `make mac-dist` builds a disk image for local testing. To publish, install
+# a Developer ID Application certificate and save a notary profile once:
+#
+#     security find-identity -v -p codesigning
+#     xcrun notarytool store-credentials dwim --apple-id EMAIL --team-id TEAM
+#
+# Bump the version in desktop/core/Cargo.toml, update Cargo.lock and commit.
+# To sign and notarize the app and disk image:
 #
 #     DWIM_SIGN_IDENTITY="Developer ID Application: NAME (TEAM)" \
-#     DWIM_NOTARY_PROFILE=dwim scripts/mac-dist
+#     DWIM_NOTARY_PROFILE=dwim make mac-dist
 #
-# CONTRIBUTING.md says how to get the two. Without them the image is made
-# all the same, to try, and macOS refuses it on other Macs.
+# Download the image on another Mac and follow desktop/mac/TRYING.md.
 
 set -eu
 

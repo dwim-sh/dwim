@@ -60,9 +60,14 @@ separately from time spent finding controls.
 - While the agent works, change the line that it changes. Nothing of yours
   should be overwritten, and the request should name the file.
 
-Run `make mac-test` for Swift tests and `cargo test -p dwim-desktop`
-for the desktop core, including scripted discovery and isolated changes.
+## Automated checks
 
-`Dwim --rehearse-start PICTURES "down,return,home,fix it" FOLDER…`, the
-program in the app that `make mac` builds, goes through Welcome by itself
-and leaves a picture of the window after each key.
+Run `make mac-test` for Swift tests and `cargo test -p dwim-desktop`
+for the desktop core. The development build also accepts these arguments
+to `target/Dwim.app/Contents/MacOS/Dwim`:
+
+- `--rehearse-start PICTURES "down,return,home,fix it" FOLDER…` saves a
+  picture after each step through Welcome.
+- `--measure DIR` moves over the map and reports frame times (budget: 8 ms).
+- `--rehearse DIR TEXT PICTURES` sends `TEXT` to the agent and saves a
+  picture each second. Use a scratch project: the agent can change `DIR`.
