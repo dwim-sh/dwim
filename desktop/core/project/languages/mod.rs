@@ -2,13 +2,15 @@
 //! and a line in [`LANGUAGES`]; files of any other are on the map without
 //! links.
 
+mod python;
 mod rust;
+mod script;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::project::parts;
 
-/// Which part uses which.
+/// Which uses which, of files or of parts.
 pub type Links = BTreeSet<(String, String)>;
 
 /// A programming language.
@@ -24,15 +26,14 @@ trait Language: Sync {
     fn uses(&self, files: &BTreeMap<&str, &str>) -> Vec<(String, String)>;
 }
 
-static LANGUAGES: [&dyn Language; 1] = [&rust::Rust];
+static LANGUAGES: [&dyn Language; 3] = [&rust::Rust, &script::Script, &python::Python];
 
 /// Whether the file at `path` is code, as its name has it, and not code
 /// that comes from elsewhere.
 pub fn is_code(path: &str) -> bool {
-    const ENDINGS: [&str; 30] = [
-        "rs", "ts", "tsx", "js", "jsx", "mjs", "py", "go", "swift", "c", "cc", "cpp", "h", "hpp",
-        "m", "mm", "java", "kt", "rb", "cs", "vue", "svelte", "css", "scss", "metal", "wgsl", "cu",
-        "lean", "sh", "sql",
+    const OTHER: &[&str] = &[
+        "go", "swift", "c", "cc", "cpp", "h", "hpp", "m", "mm", "java", "kt", "rb", "cs", "css",
+        "scss", "metal", "wgsl", "cu", "lean", "sh", "sql",
     ];
     const ELSEWHERE: [&str; 5] = [
         "third_party",
@@ -41,8 +42,10 @@ pub fn is_code(path: &str) -> bool {
         "node_modules",
         "dist",
     ];
-    path.rsplit_once('.')
-        .is_some_and(|(_, ending)| ENDINGS.contains(&ending))
+    (has_links(path)
+        || path
+            .rsplit_once('.')
+            .is_some_and(|(_, ending)| OTHER.contains(&ending)))
         && !path.split('/').any(|folder| ELSEWHERE.contains(&folder))
 }
 
@@ -59,8 +62,8 @@ pub fn about(path: &str, text: &str) -> Option<String> {
         .about(text)
 }
 
-/// Which of the parts `folders` uses which, from what `files` import.
-pub fn links(files: &BTreeMap<String, String>, folders: &[String]) -> Links {
+/// Which of `files` uses which, from what they import.
+pub fn uses(files: &BTreeMap<String, String>) -> Links {
     LANGUAGES
         .iter()
         .flat_map(|language| {
@@ -71,12 +74,42 @@ pub fn links(files: &BTreeMap<String, String>, folders: &[String]) -> Links {
                 .collect();
             language.uses(&own)
         })
+        .filter(|(from, to)| from != to)
+        .collect()
+}
+
+/// Which of the parts `folders` uses which, where files have the links
+/// `uses`.
+pub fn links(uses: &Links, folders: &[String]) -> Links {
+    uses.iter()
         .map(|(from, to)| {
             (
-                parts::folder(&from, folders).to_string(),
-                parts::folder(&to, folders).to_string(),
+                parts::folder(from, folders).to_string(),
+                parts::folder(to, folders).to_string(),
             )
         })
         .filter(|(from, to)| from != to)
         .collect()
+}
+
+/// The path that `name` is from `folder`; `None` if it leaves the project.
+fn join(folder: &str, name: &str) -> Option<String> {
+    let mut path: Vec<&str> = folder.split('/').filter(|step| !step.is_empty()).collect();
+    for step in name.split('/') {
+        match step {
+            "" | "." => {}
+            ".." => {
+                path.pop()?;
+            }
+            _ => path.push(step),
+        }
+    }
+    Some(path.join("/"))
+}
+
+/// `folder`, and each folder around it up to the top of the project.
+fn around(folder: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(folder), |folder| {
+        (!folder.is_empty()).then(|| folder.rsplit_once('/').map_or("", |(around, _)| around))
+    })
 }

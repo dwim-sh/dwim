@@ -74,11 +74,19 @@ public final class Labels {
     }
 
     /// What a file called `name` is called where there is `room`: its path in
-    /// its part, or its own name; `nil` if neither has the room.
+    /// its part, or as much as there is room for of what tells it from others.
     public func file(_ name: String, in room: CGFloat) -> String? {
-        if width(name, .file) <= room { return name }
-        let own = String(name.split(separator: "/").last ?? "")
-        return width(own, .file) <= room ? own : nil
+        width(name, .file) <= room ? name : cut(Self.short(name), .file, to: room)
+    }
+
+    /// The own name of the file at `path`, after its folder's where many files
+    /// have that name.
+    public static func short(_ path: String) -> String {
+        let common: Set = ["mod", "lib", "main", "index", "__init__", "page", "layout", "route"]
+        let names = path.split(separator: "/")
+        let own = names.last ?? ""
+        let isCommon = common.contains(String(own.prefix { $0 != "." }))
+        return names.suffix(isCommon ? 2 : 1).joined(separator: "/")
     }
 
     /// Puts `text` in `layer` with its top left at `point`. The layer is

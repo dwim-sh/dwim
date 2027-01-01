@@ -59,6 +59,38 @@ private let size = CGSize(width: 1000, height: 700)
 }
 
 @MainActor
+@Test func followingImportsRestoresTheViewAndBranchesFromHistory() throws {
+    let map = MapView(layers: [LinksLayer(), AttentionLayer()])
+    map.frame = CGRect(origin: .zero, size: size)
+    let files = ["a.ts", "b.ts", "c.ts"].enumerated().map { index, id in
+        File(
+            id: id, name: id, lines: 1,
+            frame: Frame(CGRect(x: CGFloat(index) / 3, y: 0, width: 1.0 / 3, height: 1)))
+    }
+    let part = Part(
+        id: "", name: "top", lines: 3, frame: Frame(CGRect(origin: .zero, size: size)), files: files)
+    map.show(Project(name: "web", parts: [part], links: [], uses: [["a.ts", "b.ts"], ["a.ts", "c.ts"]]))
+    map.go(to: "a.ts")
+    let before = map.camera
+    let links = try #require(map.links)
+    map.go(to: try #require(links.uses("a.ts").first))
+    #expect(map.id(of: map.selected) == "b.ts")
+    #expect(links.usedBy("b.ts") == ["a.ts"])
+    map.goBack()
+    #expect(map.camera == before)
+    #expect(map.id(of: map.selected) == "a.ts")
+    map.goForward()
+    #expect(map.id(of: map.selected) == "b.ts")
+    map.goBack()
+    map.go(to: "c.ts")
+    #expect(!map.canGoForward)
+    map.showAll(nil)
+    #expect(map.fitted && map.selected == nil)
+    map.goBack()
+    #expect(map.id(of: map.selected) == "c.ts")
+}
+
+@MainActor
 @Test func aDoubleClickGoesInAndEscapeComesBackOut() throws {
     let whole = Frame(CGRect(x: 0, y: 0, width: 1, height: 1))
     let part = { (name: String, x: CGFloat) in

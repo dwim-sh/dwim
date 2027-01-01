@@ -7,6 +7,9 @@ public struct Theme: Sendable, Equatable {
         case background, part, file, text, quiet, link, selected, changed, added, removed, agent
         case comment, string, keyword, number
         case newLink = "new_link"
+        /// The links to what something uses, and from what uses it.
+        case uses
+        case usedBy = "used_by"
     }
 
     public let name: String
@@ -37,6 +40,8 @@ public struct Theme: Sendable, Equatable {
         case .quiet: .secondaryLabelColor
         case .link: .tertiaryLabelColor
         case .newLink: .systemPurple
+        case .uses: .systemBlue
+        case .usedBy: .systemOrange
         case .selected: .controlAccentColor
         case .agent: .systemOrange
         case .comment: .secondaryLabelColor

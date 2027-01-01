@@ -29,6 +29,8 @@ pub struct Map {
     pub name: String,
     pub parts: Vec<Part>,
     pub links: Vec<Link>,
+    /// Which file uses which, by their paths.
+    pub uses: Links,
     /// Whether it is in git, so that what changed since a commit is known.
     pub tracked: bool,
     /// How many files git has that are gone from the disk.
@@ -165,8 +167,9 @@ pub fn map(source: &Source, last: Option<&Map>) -> Result<Map> {
         .map(|(path, change)| (path.as_str(), change.added.max(change.removed)))
         .collect();
     let folders = parts::more_folders(folders, &others);
-    let old: Links = languages::links(&before, &folders);
-    let links: Vec<Link> = languages::links(&files, &folders)
+    let old = languages::links(&languages::uses(&before), &folders);
+    let uses = languages::uses(&files);
+    let links: Vec<Link> = languages::links(&uses, &folders)
         .into_iter()
         .map(|(from, to)| Link {
             new: git.has_history() && !old.contains(&(from.clone(), to.clone())),
@@ -217,6 +220,7 @@ pub fn map(source: &Source, last: Option<&Map>) -> Result<Map> {
             .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
         parts,
         links,
+        uses,
         tracked: git.has_history(),
         missing: gone.len(),
     })

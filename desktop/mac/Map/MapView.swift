@@ -31,9 +31,16 @@ public final class MapView: NSView {
     }
     /// The file whose content is shown, or will be once it is reached.
     private var entered: String?
+    /// A direct jump chooses its destination even when a tiny file cannot
+    /// fill the window at maximum zoom, or a folder has just one file.
+    private var focused = false
     /// The room at the bottom that something else is over.
     public var covered: CGFloat = 0 {
         didSet { if covered != oldValue { needsLayout = true } }
+    }
+    /// Space below the window toolbar reserved for navigation.
+    public var header: CGFloat = 0 {
+        didSet { needsLayout = true }
     }
     /// The room at the bottom that the content of a file stays clear of.
     public var contentCovered: CGFloat = 0 {
@@ -41,10 +48,27 @@ public final class MapView: NSView {
     }
     public private(set) var camera = Camera(center: .zero, scale: 1)
     public private(set) var selected: Place? {
-        didSet { if selected != oldValue { onSelect?(selected) } }
+        didSet {
+            if selected != oldValue {
+                onSelect?(selected)
+                onNavigate?()
+            }
+        }
     }
     /// Told when something else is selected.
     public var onSelect: ((Place?) -> Void)?
+    public var onNavigate: (() -> Void)?
+    /// What uses what in the project.
+    public private(set) var links: Links?
+    /// Where the user was, to go back to, and came back from.
+    private var past: [Stop] = []
+    private var future: [Stop] = []
+    private struct Stop {
+        let selected: String?
+        let focused: Bool
+        /// None where all of the project was shown.
+        let camera: Camera?
+    }
     /// Told how long each frame took to prepare, in seconds.
     public var onFrame: ((CFTimeInterval) -> Void)?
 
@@ -77,10 +101,17 @@ public final class MapView: NSView {
         let (wasPointed, wasSelected) = (id(of: pointed), id(of: selected))
         if self.project == nil { warm() }
         self.project = project
+        links = Links(project)
+        if !again { (past, future) = ([], []) }
         // What was a place in the last map may be another in this one.
         pointed = again ? wasPointed.flatMap(Geometry.places(project)) : nil
         selected = again ? wasSelected.flatMap(Geometry.places(project)) : nil
-        if !again { fitted = true }
+        if !again {
+            journey = nil
+            fitted = true
+        }
+        if selected == nil { focused = false }
+        onNavigate?()
         without { layers.forEach { $0.show(project) } }
         paint()
         attend()
@@ -93,9 +124,7 @@ public final class MapView: NSView {
 
     /// What the part or file at `place` is called in the project.
     public func id(of place: Place?) -> String? {
-        guard let place, let project else { return nil }
-        let part = project.parts[place.part]
-        return place.file.map { part.files[$0].id } ?? part.id
+        place.flatMap { project?.id(of: $0) }
     }
 
     /// Has the layers drawn again, after one was told of something new.
@@ -114,12 +143,20 @@ public final class MapView: NSView {
     /// The camera that shows all of the project.
     private var whole: Camera {
         guard let project, !project.parts.isEmpty else { return Camera(center: .zero, scale: 1) }
-        return camera(showing: Geometry.bounds(of: project), margin: 28, most: 2)
+        return camera(showing: Geometry.bounds(of: project), in: room, margin: 28, most: 2)
     }
 
     /// The camera that shows `rect` in the middle of what the toolbar
     /// leaves, no larger than `most`.
-    public func camera(showing rect: CGRect, margin: CGFloat, most: CGFloat = 40) -> Camera {
+    public func camera(showing rect: CGRect, margin: CGFloat) -> Camera {
+        var clear = room
+        clear.size.height = max(clear.height - max(contentCovered - covered, 0), 1)
+        return camera(showing: rect, in: clear, margin: margin, most: 40)
+    }
+
+    private func camera(
+        showing rect: CGRect, in room: CGRect, margin: CGFloat, most: CGFloat
+    ) -> Camera {
         var camera = Camera(showing: rect, in: room.size, margin: margin)
         camera.scale = min(camera.scale, most)
         camera.center.x -= (room.midX - bounds.midX) / camera.scale
@@ -131,15 +168,20 @@ public final class MapView: NSView {
     private var room: CGRect {
         let insets = safeAreaInsets
         return CGRect(
-            x: insets.left, y: insets.top,
+            x: insets.left, y: insets.top + header,
             width: max(bounds.width - insets.left - insets.right, 1),
-            height: max(bounds.height - insets.top - covered, 1))
+            height: max(bounds.height - insets.top - header - covered, 1))
     }
 
     private var scales: ClosedRange<CGFloat> { whole.scale * 0.5...max(whole.scale * 0.5, 40) }
 
     /// Shows all of the project.
     @objc public func showAll(_ sender: Any?) {
+        guard !fitted || selected != nil else { return }
+        leave()
+        selected = nil
+        pointed = nil
+        attend()
         go(to: whole)
         fitted = true
     }
@@ -150,9 +192,52 @@ public final class MapView: NSView {
     /// Goes to the part or file called `id`.
     public func go(to id: String) {
         guard let place = project.flatMap({ Geometry.places($0)(id) }) else { return }
+        leave()
         selected = place
         attend()
         go(to: place)
+    }
+
+    /// Marks the part or file called `id` as if it was pointed at.
+    public func point(at id: String?) {
+        pointed = id.flatMap { id in project.flatMap { Geometry.places($0)(id) } }
+        attend()
+    }
+
+    public var canGoBack: Bool { !past.isEmpty }
+    public var canGoForward: Bool { !future.isEmpty }
+
+    /// Goes to where the user was before, as it was left.
+    public func goBack() {
+        guard let stop = past.popLast() else { return }
+        future.append(here)
+        go(to: stop)
+    }
+
+    public func goForward() {
+        guard let stop = future.popLast() else { return }
+        past.append(here)
+        go(to: stop)
+    }
+
+    private var here: Stop {
+        Stop(selected: id(of: selected), focused: focused, camera: fitted ? nil : journey?.to ?? camera)
+    }
+
+    /// Keeps where the user is, who is about to go elsewhere.
+    private func leave() {
+        past.append(here)
+        future = []
+        onNavigate?()
+    }
+
+    private func go(to stop: Stop) {
+        selected = stop.selected.flatMap { id in project.flatMap { Geometry.places($0)(id) } }
+        attend()
+        go(to: stop.camera ?? whole)
+        focused = stop.focused && selected != nil
+        fitted = stop.camera == nil
+        onNavigate?()
     }
 
     /// Goes to `place`, so that it fills most of the view.
@@ -162,10 +247,12 @@ public final class MapView: NSView {
         let frame =
             place.file.map { Geometry.frame(of: part.files[$0], in: part) } ?? part.frame.rect
         go(to: camera(showing: frame, margin: place.file == nil ? 44 : 28))
+        focused = selected == place
     }
 
     /// Goes to `end`, smoothly unless the user has asked for less motion.
     public func go(to end: Camera) {
+        focused = false
         fitted = false
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, window != nil else {
             set(end)
@@ -177,6 +264,7 @@ public final class MapView: NSView {
 
     /// Looks through `camera` from the next frame on.
     public func set(_ camera: Camera) {
+        focused = false
         journey = nil
         fitted = false
         self.camera = camera
@@ -228,7 +316,7 @@ public final class MapView: NSView {
         labels.begin()
         labels.pixels = window?.backingScaleFactor ?? 2
         let view = Viewport(
-            camera: camera, size: bounds.size, top: safeAreaInsets.top, left: safeAreaInsets.left,
+            camera: camera, size: bounds.size, top: room.minY, left: safeAreaInsets.left,
             labels: labels)
         let transform = camera.transform(in: bounds.size)
         without {
@@ -266,15 +354,21 @@ public final class MapView: NSView {
         let middle = toward.world(CGPoint(x: room.midX, y: room.midY), in: bounds.size)
         var tile = CGRect.null
         var file: String?
-        if let place = Geometry.place(at: middle, in: project), let at = place.file {
+        let destination = focused ? selected : Geometry.place(at: middle, in: project)
+        if !fitted, let place = destination, let at = place.file {
             let part = project.parts[place.part]
             tile = toward.screen(Geometry.frame(of: part.files[at], in: part), in: bounds.size)
-            if tile.width > room.width * 0.45 || tile.height > room.height * 0.6 {
+            if focused || tile.width > room.width * 0.45 || tile.height > room.height * 0.6 {
                 file = part.files[at].id
             }
         }
         if file != entered {
             entered = file
+            // Zooming into a file is choosing it, as a double click is.
+            if file != nil, !focused {
+                selected = destination
+                attend()
+            }
             // Asked for on the way there, to be there on arrival.
             if let file { content.open(file) } else { content.close() }
         }
@@ -371,6 +465,7 @@ public final class MapView: NSView {
         if event.clickCount == 2 {
             enter(at: point)
         } else {
+            focused = false
             selected = place(at: point)
             attend()
         }
@@ -383,6 +478,15 @@ public final class MapView: NSView {
     public override func mouseExited(with event: NSEvent) {
         pointed = nil
         attend()
+    }
+
+    /// The buttons on the side of a mouse go back and forward.
+    public override func otherMouseUp(with event: NSEvent) {
+        switch event.buttonNumber {
+        case 3: goBack()
+        case 4: goForward()
+        default: super.otherMouseUp(with: event)
+        }
     }
 
     public override func updateTrackingAreas() {
@@ -402,18 +506,20 @@ public final class MapView: NSView {
         case .rightArrow?: pan(-step, 0)
         case .upArrow?: pan(0, step)
         case .downArrow?: pan(0, -step)
-        case .carriageReturn?: if let selected { go(to: selected) }
+        case .carriageReturn?: if let id = id(of: selected) { go(to: id) }
         default: super.keyDown(with: event)
         }
     }
 
     /// Escape goes back out: from a file to its part, and then to all.
     public override func cancelOperation(_ sender: Any?) {
-        if let place = selected, place.file != nil {
+        if fitted {
+            selected = nil
+        } else if let place = selected, place.file != nil {
+            leave()
             selected = Place(part: place.part)
             go(to: Place(part: place.part))
         } else {
-            selected = nil
             showAll(sender)
         }
         attend()
@@ -441,6 +547,7 @@ public final class MapView: NSView {
         }
         let part = camera.screen(project.parts[place.part].frame.rect, in: bounds.size)
         let near = part.width > bounds.width * 0.6 || part.height > bounds.height * 0.6
+        leave()
         selected = near ? place : Place(part: place.part)
         attend()
         if let selected { go(to: selected) }

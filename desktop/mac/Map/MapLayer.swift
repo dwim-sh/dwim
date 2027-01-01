@@ -86,6 +86,13 @@ public struct Place: Equatable, Sendable {
     }
 }
 
+extension Project {
+    /// What the part or file at `place` is called.
+    func id(of place: Place) -> String {
+        place.file.map { parts[place.part].files[$0].id } ?? parts[place.part].id
+    }
+}
+
 /// Where things are on the map.
 public enum Geometry {
     /// The room around a part's files.
