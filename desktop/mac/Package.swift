@@ -14,6 +14,7 @@ let package = Package(
         .target(name: "Code", dependencies: ["Client", "Map", "Theme"], path: "Code"),
         .executableTarget(
             name: "Dwim", dependencies: ["Client", "Code", "Map", "Theme"], path: "App"),
-        .testTarget(name: "Tests", dependencies: ["Client", "Code", "Map", "Theme"], path: "Tests"),
+        .testTarget(
+            name: "Tests", dependencies: ["Client", "Code", "Dwim", "Map", "Theme"], path: "Tests"),
     ]
 )

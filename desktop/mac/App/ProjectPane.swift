@@ -20,8 +20,6 @@ final class ProjectPane: NSObject, Identifiable {
     /// The code in the work, where that on the map is another.
     private let changed = CodeCard()
     private let connection: Connection
-    private let panel: NSHostingView<AnyView>
-    private let work: NSHostingView<WorkView>
     /// Told when the project is on the screen.
     var onShown: ((Project) -> Void)?
 
@@ -32,8 +30,6 @@ final class ProjectPane: NSObject, Identifiable {
     /// What is shown of it, in a line.
     private(set) var subtitle = ""
     private var isOpen = true
-    /// The room at the bottom of the map that is for asking.
-    private static let room: CGFloat = 76
 
     init(_ folder: URL, core: Core, appearance: Appearance) {
         self.folder = folder
@@ -46,38 +42,58 @@ final class ProjectPane: NSObject, Identifiable {
         let works = Works { connection.send($0) }
         self.works = works
         let map = map
-        panel = NSHostingView(
-            rootView: AnyView(
-                AskBox(works: works, leave: { map.window?.makeFirstResponder(map) })
-                    .modifier(ThemedColors(appearance: appearance))
-                    .shadow(color: .black.opacity(0.16), radius: 14, y: 5)
-                    .padding(EdgeInsets(top: 0, leading: 16, bottom: 16, trailing: 16))))
-        work = NSHostingView(
+        let page = NSHostingView(
             rootView: WorkView(
-                works: works, card: changed, appearance: appearance,
-                discard: { NSApp.sendAction(#selector(MainWindow.discardWork(_:)), to: nil, from: nil) },
-                leave: { map.window?.makeFirstResponder(nil) }))
-        work.sizingOptions = []
+                works: works, card: changed, map: map,
+                leave: {
+                    if works.mapped {
+                        map.window?.makeFirstResponder(map)
+                        return
+                    }
+                    if works.shown.reading == nil { map.window?.makeFirstResponder(nil) }
+                    works.shown.reading = nil
+                }
+            )
+            .modifier(ThemedPage(appearance: appearance)))
+        page.sizingOptions = []
         super.init()
-        lay(panel)
-        map.covered = Self.room
-        for view in [map, work] {
-            view.frame = self.view.bounds
-            view.autoresizingMask = [.width, .height]
-            self.view.addSubview(view)
+        let bar = NSHostingView(rootView: MapBar(map).modifier(ThemedColors(appearance: appearance)))
+        bar.sizingOptions = []
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        map.addSubview(bar)
+        map.header = 42
+        map.covered = WritingSurface.minimumHeight + WritingSurface.bottom
+        NSLayoutConstraint.activate([
+            bar.topAnchor.constraint(equalTo: map.safeAreaLayoutGuide.topAnchor),
+            bar.leadingAnchor.constraint(equalTo: map.safeAreaLayoutGuide.leadingAnchor),
+            bar.trailingAnchor.constraint(equalTo: map.safeAreaLayoutGuide.trailingAnchor),
+            bar.heightAnchor.constraint(equalToConstant: map.header),
+        ])
+        map.onNavigate = { [weak map, weak bar] in
+            guard let map else { return }
+            bar?.rootView = MapBar(map).modifier(ThemedColors(appearance: appearance))
         }
+        page.frame = view.bounds
+        page.autoresizingMask = [.width, .height]
+        view.addSubview(page)
         turn()
         works.onShow = { [weak self] in self?.showWork() }
         works.onDone = { NSApp.requestUserAttention(.informationalRequest) }
         watch()
-        map.onSelect = { [weak self] _ in self?.select() }
+        map.onSelect = { [weak self] _ in self?.selectOnMap() }
         map.content = code
         code.onNeed = { connection.send(.code($0)) }
         changed.onNeed = { connection.send(.code($0)) }
-        changed.onSelect = { [weak self] file, lines in
-            self?.works.about = lines.map { Self.place($0, of: file) }
+        changed.onSelect = { file, lines in
+            guard !works.mapped, works.shown.reading == file else { return }
+            works.shown.about = lines.map { Self.place($0, of: file) }
         }
-        code.onSelect = { [weak self] file, lines in self?.select(lines, of: file) }
+        for card in [code, changed] { card.onAsk = { works.write() } }
+        code.onSelect = { [weak self] file, lines in
+            guard let self, works.mapped else { return }
+            guard let lines else { return selectOnMap() }
+            works.shown.about = Self.place(lines, of: file)
+        }
         appearance.follow(map)
         appearance.follow(changed)
         Task { [weak self] in
@@ -93,6 +109,13 @@ final class ProjectPane: NSObject, Identifiable {
     func close() {
         isOpen = false
         connection.close()
+    }
+
+    /// Puts the project first of those used last, if it is read and on the
+    /// screen. One that only came back with the app was not used.
+    func noteUse() {
+        guard Projects.remembers, view.window != nil, works.next.map != nil else { return }
+        NSDocumentController.shared.noteNewRecentDocumentURL(folder)
     }
 
     /// Reads again what may have changed while the user was elsewhere.
@@ -118,9 +141,9 @@ final class ProjectPane: NSObject, Identifiable {
         } onChange: { [weak self] in
             Task { @MainActor in self?.turn() }
         }
-        work.isHidden = mapped
-        map.isHidden = !mapped
-        if mapped { map.window?.makeFirstResponder(map) } else { works.write() }
+        if !(view.window?.firstResponder is WritingView) {
+            if mapped { map.window?.makeFirstResponder(map) } else { works.write() }
+        }
         name()
     }
 
@@ -130,13 +153,12 @@ final class ProjectPane: NSObject, Identifiable {
         if let project = works.shown.map { show(project) }
         name()
         follow()
-        select()
     }
 
     /// Says beside the project's name what is not said in the window.
     private func name() {
         let work = works.shown
-        if work.phase == .none {
+        if work.phase == .blank {
             subtitle = work.map.map(Self.summary) ?? ""
         } else {
             subtitle = works.mapped ? work.title : ""
@@ -149,35 +171,6 @@ final class ProjectPane: NSObject, Identifiable {
         name()
     }
 
-    /// Puts the panel at the bottom of the map, as tall as it needs to be.
-    private func lay(_ panel: NSView) {
-        map.addSubview(panel)
-        panel.postsFrameChangedNotifications = true
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(panelResized), name: NSView.frameDidChangeNotification,
-            object: panel)
-        panel.isHidden = true
-        panel.translatesAutoresizingMaskIntoConstraints = false
-        let wide = panel.widthAnchor.constraint(
-            equalTo: map.safeAreaLayoutGuide.widthAnchor)
-        // Its width is not that of the text in it.
-        panel.setContentHuggingPriority(NSLayoutConstraint.Priority(1), for: .horizontal)
-        // Less than what holds the window and the sidebar at their sizes.
-        wide.priority = NSLayoutConstraint.Priority(200)
-        NSLayoutConstraint.activate([
-            wide,
-            panel.widthAnchor.constraint(
-                lessThanOrEqualTo: map.safeAreaLayoutGuide.widthAnchor),
-            panel.widthAnchor.constraint(lessThanOrEqualToConstant: 700 + 32),
-            panel.centerXAnchor.constraint(equalTo: map.safeAreaLayoutGuide.centerXAnchor),
-            panel.bottomAnchor.constraint(equalTo: map.bottomAnchor),
-            panel.topAnchor.constraint(
-                greaterThanOrEqualTo: map.safeAreaLayoutGuide.topAnchor, constant: 8),
-        ])
-    }
-
-    @objc private func panelResized() { map.contentCovered = panel.frame.height }
-
     private func hear(_ message: Message) {
         works.hear(message)
         switch message {
@@ -185,10 +178,7 @@ final class ProjectPane: NSObject, Identifiable {
             // One that was asked for before another work was shown is late.
             guard work == works.shown.name else { return }
             show(project)
-            panel.isHidden = false
-            if Projects.remembers {
-                NSDocumentController.shared.noteNewRecentDocumentURL(folder)
-            }
+            noteUse()
             onShown?(project)
             onShown = nil
         case .code(let code):
@@ -209,16 +199,10 @@ final class ProjectPane: NSObject, Identifiable {
         map.refresh()
     }
 
-    private func select() {
+    private func selectOnMap() {
+        guard works.mapped else { return }
         let id = map.id(of: map.selected)
-        works.about = id == "" ? nil : id
-    }
-
-    /// What is asked next is about the lines that are selected, if any are,
-    /// and else about what is selected on the map.
-    private func select(_ lines: ClosedRange<Int>?, of file: String) {
-        guard let lines else { return select() }
-        works.about = Self.place(lines, of: file)
+        works.shown.about = id == "" ? nil : id
     }
 
     private static func place(_ lines: ClosedRange<Int>, of file: String) -> String {
@@ -235,9 +219,14 @@ final class ProjectPane: NSObject, Identifiable {
         return "\(count)  +\(change.added) −\(change.removed)" + missing
     }
 
-    /// Whether what is in a file is shown, and going between its changes.
-    var isReading: Bool { works.mapped ? !code.isHidden : works.shown.file != nil }
+    /// Whether there are changes to go between, in the file that is shown
+    /// or the first of those that changed.
+    var isReading: Bool { works.mapped ? !code.isHidden : works.shown.changed.files > 0 }
     func goToChange(forward: Bool) {
+        if !works.mapped, works.shown.reading == nil {
+            works.shown.reading = works.shown.files.first?.path
+            return
+        }
         (works.mapped ? code : changed).goToChange(forward: forward)
     }
 }

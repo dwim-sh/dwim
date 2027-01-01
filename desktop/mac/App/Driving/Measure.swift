@@ -1,3 +1,4 @@
+#if !PUBLISHED
 import AppKit
 import Client
 import Map
@@ -96,7 +97,7 @@ final class Measure {
         let part = project.parts.max { $0.change?.added ?? 0 < $1.change?.added ?? 0 }
         var views = [("all", path[0])]
         if let part {
-                views.append(("part", map.camera(showing: part.frame.rect, margin: 44)))
+            views.append(("part", map.camera(showing: part.frame.rect, margin: 44)))
             if let file = part.files.first {
                 views.append(
                     (
@@ -123,3 +124,4 @@ extension Part {
         return changes.isEmpty ? nil : changes.reduce(Change(added: 0, removed: 0), +)
     }
 }
+#endif

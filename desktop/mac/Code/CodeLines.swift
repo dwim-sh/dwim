@@ -23,6 +23,10 @@ final class CodeLines: NSView {
 
     /// Told the numbers of the lines that are selected.
     var onSelect: ((ClosedRange<Int>?) -> Void)?
+    /// Told that the user wants to ask about them.
+    var onAsk: (() -> Void)?
+    /// The path of the file.
+    var name: () -> String = { "" }
 
     private static let height: CGFloat = 18
     private static let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
@@ -178,8 +182,49 @@ final class CodeLines: NSView {
     @objc func copy(_ sender: Any?) {
         guard let selected else { return NSSound.beep() }
         let text = lines[selected].map { $0.pieces.map(\.text).joined() }.joined(separator: "\n")
+        putOnPasteboard(text + "\n")
+    }
+
+    /// What can be done with the lines that are selected, or with the one
+    /// that is clicked.
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard !lines.isEmpty else { return nil }
+        window?.makeFirstResponder(self)
+        let at = line(at: event)
+        if selected?.contains(at) != true {
+            anchor = at
+            selected = at...at
+        }
+        let menu = NSMenu()
+        menu.allowsContextMenuPlugIns = false
+        menu.addItem(withTitle: "Copy", action: #selector(copy(_:)), keyEquivalent: "c")
+        // A line that was removed is nowhere to be asked about.
+        if numbers(of: selected) != nil {
+            let one = selected?.count == 1
+            let ask = menu.addItem(
+                withTitle: one ? "Ask About This Line" : "Ask About These Lines",
+                action: #selector(ask(_:)), keyEquivalent: "")
+            ask.image = NSImage(systemSymbolName: "text.bubble", accessibilityDescription: nil)
+            menu.addItem(.separator())
+            menu.addItem(
+                withTitle: "Copy Location", action: #selector(copyLocation(_:)), keyEquivalent: "")
+        }
+        menu.items.forEach { $0.target = self }
+        return menu
+    }
+
+    @objc private func ask(_ sender: Any?) { onAsk?() }
+
+    /// Copies where the lines are, as `path:12-14`.
+    @objc private func copyLocation(_ sender: Any?) {
+        guard let numbers = numbers(of: selected) else { return }
+        let end = numbers.count == 1 ? "" : "-\(numbers.upperBound)"
+        putOnPasteboard("\(name()):\(numbers.lowerBound)\(end)")
+    }
+
+    private func putOnPasteboard(_ text: String) {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text + "\n", forType: .string)
+        NSPasteboard.general.setString(text, forType: .string)
     }
 
     override func selectAll(_ sender: Any?) {

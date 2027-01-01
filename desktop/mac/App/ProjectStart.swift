@@ -20,9 +20,17 @@ struct ProjectOverview {
             }
         }
         languages = lines.keys.sorted {
-            let a = lines[$0, default: 0], b = lines[$1, default: 0]
+            let a = lines[$0, default: 0]
+            let b = lines[$1, default: 0]
             return a == b ? $0 < $1 : a > b
         }.prefix(3).map { $0 }
+    }
+
+    /// The project in a line.
+    var summary: String {
+        if count == 0 { return "No files on the map yet" }
+        let files = count == 1 ? "1 file" : "\(count.formatted()) files"
+        return (["\(files) on the map"] + languages).joined(separator: "  ·  ")
     }
 
     private static let names = [
@@ -33,6 +41,7 @@ struct ProjectOverview {
     ]
 }
 
+/// What can be done in a project at once, without a word written.
 struct ProjectStart: View {
     let overview: ProjectOverview
     let works: Works
@@ -46,46 +55,24 @@ struct ProjectStart: View {
         """
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 12) {
-                Image(nsImage: NSWorkspace.shared.icon(for: .folder))
-                    .resizable().frame(width: 50, height: 50).accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(overview.name).font(.title.weight(.semibold))
-                        .lineLimit(1).truncationMode(.middle)
-                    Text(summary).foregroundStyle(.secondary).lineLimit(2)
-                }
-                Spacer()
-            }
-            if overview.count > 0 && works.shown.text.isEmpty {
-                HStack(spacing: 10) {
-                    Button("Show me around", systemImage: "safari") {
-                        suggest(Self.tour)
-                    }
-                    Button("Run it", systemImage: "play") {
-                        suggest(Self.run)
-                    }
-                    Button("View map", systemImage: "map") { works.mapped = true }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.large)
+        if overview.count > 0 {
+            VStack(spacing: 2) {
+                StartRow(
+                    icon: "safari", title: "Show me around",
+                    detail: "What it does and which files to read first"
+                ) { suggest(Self.tour) }
+                StartRow(
+                    icon: "play", title: "Run it", detail: "Find how it starts and show the result"
+                ) { suggest(Self.run) }
+                StartRow(
+                    icon: "map", title: "View map", detail: "Every file and what it links to",
+                    hint: "⇧⌘M"
+                ) { works.mapped = true }
             }
         }
     }
 
-    private var summary: String {
-        if overview.count == 0 { return "No files on the map yet. What would you like to build?" }
-        let count = overview.count == 1 ? "1 file" : "\(overview.count.formatted()) files"
-        return (["\(count) on the map"] + overview.languages).joined(separator: "  ·  ")
-    }
-
-    func suggest(_ text: String) {
-        if works.needsSetup() {
-            works.shown.draft = text
-            works.write()
-            NSApp.sendAction(#selector(AppDelegate.showSettings(_:)), to: nil, from: nil)
-        } else {
-            works.start(text)
-        }
+    private func suggest(_ text: String) {
+        if !works.suggest(text) { NSApp.showSettings() }
     }
 }

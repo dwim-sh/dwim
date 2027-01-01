@@ -6,25 +6,19 @@ import Observation
 /// of it, as the window shows it.
 @MainActor @Observable
 final class Work: Identifiable {
-    enum Phase {
-        /// Nothing was asked yet.
-        case none
-        case working
-        /// The agent is done, or was stopped, and the user is to say what
-        /// becomes of what it did.
-        case waiting
-    }
-
     /// What the core calls it, once it has said so.
     var name: String?
     /// What it is called on screen.
     var title = ""
-    private(set) var phase = Phase.none
+    private(set) var phase = Phase.blank
     private(set) var asked = ""
     /// What the agent does now, in a few words.
-    private(set) var now = ""
+    var now: String { phase == .stopping ? "Stopping" : doing }
+    private var doing = ""
     /// The steps it has taken since it was asked. The last one goes on.
     private(set) var steps: [Taken] = []
+    /// The steps the agent said, as they are to be shown, by their place.
+    private(set) var prose: [Int: [Block]] = [:]
     /// A sentence of what it thinks, which stays long enough to be read.
     private(set) var thought = ""
     /// The last line that the command it runs has printed.
@@ -43,20 +37,22 @@ final class Work: Identifiable {
     var edited: String?
     /// Whether the user edits what is printed though not all has come true.
     var again = false
-    private(set) var stopped = false
     /// What went wrong, if something did.
     private(set) var problem: String?
+    /// Whether the project has what was done.
+    private(set) var landed = false
     /// What changed, by the paths of the files.
     private(set) var changes: [String: Change] = [:]
     /// Goes up when what is in the files may have changed.
     private(set) var revision = 0
-    /// The changed file the user chose to look at.
-    var chosen: String?
+    private var opened: String?
     /// Whether the user has seen it since the agent was done.
     var seen = true
 
     /// What the user is writing.
     var draft = ""
+    /// The part, file or lines attached to this draft.
+    var about: String?
 
     /// The map of it that was shown last.
     @ObservationIgnored private(set) var map: Project?
@@ -70,45 +66,71 @@ final class Work: Identifiable {
     @ObservationIgnored private var acted = false
     @ObservationIgnored private var thinking = ""
     @ObservationIgnored private var turned = Date.distantPast
-    /// The file it changed last.
-    private var written: String?
 
     var changed: (files: Int, change: Change) {
         (changes.count, changes.values.reduce(Change(added: 0, removed: 0), +))
     }
 
-    /// The changed file to show: the one the user chose, or the agent
-    /// changed last, or where most is changed.
-    var file: String? {
-        for path in [chosen, written] {
-            if let path, changes[path] != nil { return path }
-        }
-        return changes.max { ($0.value.added, $1.key) < ($1.value.added, $0.key) }?.key
+    /// The changed files, the one where most is changed first.
+    var files: [(path: String, change: Change)] {
+        changes.sorted {
+            let (one, other) = ($0.value.added + $0.value.removed, $1.value.added + $1.value.removed)
+            return one == other ? $0.key < $1.key : one > other
+        }.map { ($0.key, $0.value) }
     }
 
-    var canAsk: Bool {
-        phase != .working && !text.isEmpty
+    /// The changed file that is read, in place of the page, if one is.
+    var reading: String? {
+        get { opened.flatMap { changes[$0] == nil ? nil : $0 } }
+        set { opened = newValue }
     }
+
+    /// What goes on right now: what it prints or thinks, if it does.
+    var meanwhile: String {
+        if phase == .stopping { return now }
+        return [printed, thought].first { !$0.isEmpty } ?? now
+    }
+
+    var canAsk: Bool { phase.after(.ask) != nil && !text.isEmpty }
+    var canStop: Bool { phase.after(.stop) != nil }
+    var canDelete: Bool { phase.after(.delete) != nil }
 
     var text: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+    /// Goes to the phase that `event` leads to. Says whether there is one.
+    @discardableResult
+    private func move(_ event: Phase.Event) -> Bool {
+        guard let next = phase.after(event) else { return false }
+        phase = next
+        return true
+    }
+
     /// The agent is asked for what was written.
     func begin() {
-        asked = text
-        if title.isEmpty { title = asked }
-        draft = ""
-        phase = .working
+        begin(prompt: text)
+    }
+
+    /// Only sending the prompt consumes it. An edit to program output is
+    /// a separate request and leaves the next prompt ready to finish.
+    private func begin(prompt: String?) {
+        guard move(.ask) else { return }
+        asked = prompt ?? ""
+        if let prompt {
+            if title.isEmpty { title = prompt }
+            draft = ""
+            about = nil
+        }
         seen = true
-        (said, problem, stopped, lastSaid) = ("", nil, false, false)
+        (said, problem, lastSaid, landed) = ("", nil, false, false)
         acted = false
-        (steps, thought, thinking, chosen, written) = ([], "", "", nil, nil)
-        (blocks, again) = ([], false)
+        (steps, thought, thinking, opened) = ([], "", "", nil)
+        (blocks, prose, again) = ([], [:], false)
         turn(to: "Getting ready")
     }
 
     /// Whether what is printed can be edited.
     var canEdit: Bool {
-        guard let result, phase != .working, !result.running else { return false }
+        guard let result, phase.isWaiting, !result.running else { return false }
         return again || result.off == 0
     }
 
@@ -117,22 +139,24 @@ final class Work: Identifiable {
 
     /// The agent is asked for what the user made of the result.
     func want() {
-        begin()
-        asked = ""
+        begin(prompt: nil)
         edited = nil
     }
 
-    func stopping() { turn(to: "Stopping") }
+    /// The agent is told to stop. Says whether it was at it.
+    func stop() -> Bool { move(.stop) }
 
-    /// What went wrong is not to be told any longer.
-    func settle() { problem = nil }
+    /// It is to be deleted. Says whether it can be.
+    func delete() -> Bool { move(.delete) }
+
+    /// The project has what was done.
+    func land() { landed = true }
 
     /// Nothing came of it: what was asked can be asked again.
     func fail(_ reason: String) {
+        guard move(.unstarted) else { return }
         if draft.isEmpty { draft = asked }
-        phase = .none
-        title = ""
-        problem = reason
+        (name, title, problem) = (nil, "", reason)
     }
 
     // MARK: Told by the core
@@ -140,15 +164,17 @@ final class Work: Identifiable {
     func take(_ note: WorkNote) {
         name = note.id
         title = note.name
-        guard phase == .none else { return }
+        // One that was left from before is as the core says.
+        guard move(.ask) else { return }
         asked = note.asked
         said = note.said
-        phase = note.working ? .working : .waiting
+        landed = note.landed
+        if !note.working { move(.end(stopped: false)) }
     }
 
     func take(_ map: Project) {
         self.map = map
-        if phase == .none { overview = ProjectOverview(map) }
+        if phase == .blank { overview = ProjectOverview(map) }
         // The files that differ in the project itself are not a work's.
         changes = map.parts.flatMap(\.files).reduce(into: [:]) { $0[$1.id] = $1.change }
         revision += 1
@@ -165,22 +191,35 @@ final class Work: Identifiable {
         // What the user has written is about what was printed then.
         if result.printed != self.result?.printed, !isEdited { edited = nil }
         self.result = result
-        if result.wanted, phase == .waiting, result.off == 0 { again = false }
+        if result.wanted, phase.isWaiting, result.off == 0 { again = false }
     }
 
     func take(_ step: Taken, at: Int) {
         if at < steps.count { steps[at] = step } else { steps.append(step) }
+        // What it said last is this step, now that it acts on it.
+        let start = saying.prefix { !$0.isNewline }
+        if prose[at] == nil, !start.isEmpty, step.text.hasPrefix(start) {
+            prose[at] = blocks
+        }
     }
 
     func refuse(_ files: [String]) {
         problem =
-            "Not kept: you changed the same lines in \(files.formatted(.list(type: .and))). "
-            + "Nothing in your project was touched."
+            "Not in your project: you changed the same lines in "
+            + "\(files.formatted(.list(type: .and))). Nothing was overwritten."
     }
 
-    func trouble(_ reason: String) {
+    /// The core could not do what it was asked `to`. Only what the phase
+    /// is about changes that: a work goes on if it cannot be renamed.
+    func trouble(_ reason: String, to: String) {
         problem = reason
-        if phase == .working { phase = .waiting }
+        switch to {
+        case "ask", "want", "stop": move(.end(stopped: false))
+        case "delete": move(.restore)
+        // Nobody is there any more to go on with it.
+        case "core": if !move(.end(stopped: true)) { move(.restore) }
+        default: break
+        }
     }
 
     func hear(_ event: AgentEvent) {
@@ -205,16 +244,14 @@ final class Work: Identifiable {
             acted = true
             turn(to: Self.words(for: step))
             go(to: step.file)
-            if step.kind == .write { written = step.file }
         case .printing(let line): printed = line
         case .over(let stopped):
-            self.stopped = stopped
-            phase = .waiting
+            move(.end(stopped: stopped))
             seen = false
             go(to: nil)
         case .failed(let reason):
             problem = reason.prefix(1).uppercased() + reason.dropFirst()
-            phase = .waiting
+            move(.end(stopped: false))
             seen = false
             go(to: nil)
             // To send again, once what was wrong is not.
@@ -229,8 +266,8 @@ final class Work: Identifiable {
     }
 
     private func turn(to words: String) {
-        guard now != words else { return }
-        now = words
+        guard doing != words else { return }
+        doing = words
         (printed, thought, thinking) = ("", "", "")
     }
 
@@ -238,7 +275,7 @@ final class Work: Identifiable {
     /// only when there was time to read it.
     private func think(_ text: String) {
         thinking = String((thinking + text).suffix(600))
-        guard turned.timeIntervalSinceNow < -3 else { return }
+        guard turned.timeIntervalSinceNow < -6 else { return }
         let ends = thinking.indices.filter { at in
             let after = thinking.index(after: at)
             return thinking[at].isNewline

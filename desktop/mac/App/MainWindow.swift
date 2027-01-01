@@ -64,8 +64,12 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
         let list = NSHostingController(
             rootView: Sidebar(
                 projects: projects,
+                newRequest: { [weak self] in self?.newWork(nil) },
+                open: { [weak self] in
+                    if let folder = Projects.choose() { self?.open(folder) }
+                },
                 show: { [weak self] in self?.show($0, $1) },
-                discard: { [weak self] in self?.discard($0, in: $1) },
+                delete: { [weak self] in self?.delete($0, in: $1) },
                 close: { [weak self] in self?.close($0) },
                 moved: { [weak self] in self?.remember() }))
         list.sizingOptions = []
@@ -95,6 +99,17 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
         show()
     }
 
+    #if !PUBLISHED
+    /// Goes through Welcome by itself, with a picture of each step.
+    func rehearse(_ arguments: [String]) {
+        // The size it is given here is not to be kept.
+        window.setFrameAutosaveName("")
+        start.offer(arguments.dropFirst(2).map { URL(filePath: $0) })
+        welcome()
+        StartRehearsal.run(in: window, arguments)
+    }
+    #endif
+
     /// Opens the project in `folder`, or goes to it if it is open.
     @discardableResult
     func open(_ folder: URL) -> ProjectPane {
@@ -105,7 +120,7 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
         }
         let pane = ProjectPane(folder, core: core, appearance: appearance)
         if Projects.remembers {
-            pane.works.needsSetup = { [setup] in setup.status?.first != false }
+            pane.works.needsSetup = { [setup] in !setup.isReady }
         }
         pane.onTitle = { [weak self, weak pane] in
             if let self, pane === projects.shown { title() }
@@ -144,12 +159,14 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
     /// Puts the map of `pane` in the window, or how to open a project.
     private func present(_ pane: ProjectPane?) {
         if projects.all.isEmpty { side?.isCollapsed = true }
+        if pane == nil { offer() }
         projects.shown = pane
         let view = pane?.view ?? empty
         middle.subviews.forEach { $0.removeFromSuperview() }
         view.frame = middle.bounds
         view.autoresizingMask = [.width, .height]
         middle.addSubview(view)
+        pane?.noteUse()
         if pane?.works.mapped == true {
             window.makeFirstResponder(pane?.map)
         } else {
@@ -162,6 +179,14 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
         window.title = projects.shown?.look.name ?? "Dwim"
         window.subtitle = projects.shown?.subtitle ?? ""
         window.representedURL = projects.shown?.folder
+        for item in window.toolbar?.items ?? [] where item.itemIdentifier == Self.map {
+            item.isHidden = projects.shown == nil
+            let mapped = works?.mapped == true
+            let label = mapped ? "Show Request" : "Show Map"
+            item.image = NSImage(
+                systemSymbolName: mapped ? "text.bubble" : "map", accessibilityDescription: label)
+            item.toolTip = "\(label) (⇧⌘M)"
+        }
     }
 
     private func remember() {
@@ -194,11 +219,21 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
         projects.shown?.look()
     }
 
+    /// Has Welcome list the projects used last, then others that are open.
+    private func offer() {
+        guard Projects.remembers else { return }
+        let recent = Projects.existing(NSDocumentController.shared.recentDocumentURLs)
+        start.offer(recent + projects.all.map(\.folder))
+    }
+
     private func invitation() -> NSView {
-        NSHostingView(rootView: Welcome(
-            setup: setup, start: start,
-            open: { [weak self] in self?.open($0).works.new() },
-            send: { [weak self] in self?.begin($0, text: $1) }))
+        NSHostingView(
+            rootView: Welcome(
+                setup: setup, start: start,
+                open: { [weak self] in self?.open($0).works.new() },
+                send: { [weak self] in self?.begin($0, text: $1) }
+            )
+            .modifier(ThemedPage(appearance: appearance)))
     }
 
     /// Keep the idea on Welcome if the folder cannot be opened.
@@ -207,12 +242,7 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
         let submit = { [weak pane, start] in
             guard let pane else { return }
             pane.works.start(text)
-            if start.folder == folder,
-                start.text.trimmingCharacters(in: .whitespacesAndNewlines) == text
-            {
-                start.text = ""
-                start.folder = nil
-            }
+            start.clear(text)
         }
         if pane.works.next.map != nil { submit() } else { pane.onShown = { _ in submit() } }
     }
@@ -224,46 +254,55 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
     @objc func reload(_ sender: Any?) { projects.shown?.look(again: true) }
     @objc func toggleMap(_ sender: Any?) { works?.mapped.toggle() }
     @objc func showAll(_ sender: Any?) { projects.shown?.map.showAll(sender) }
+    @objc func mapBack(_ sender: Any?) { projects.shown?.map.goBack() }
+    @objc func mapForward(_ sender: Any?) { projects.shown?.map.goForward() }
     @objc func write(_ sender: Any?) { works?.write() }
-    @objc func newWork(_ sender: Any?) { works?.new() }
+    @objc func askAbout(_ sender: NSMenuItem) {
+        if let text = sender.representedObject as? String { works?.quote(text) }
+    }
+    @objc func newWork(_ sender: Any?) {
+        start.newRequest()
+        welcome()
+    }
     @objc func nextWork(_ sender: Any?) { works?.step(1) }
     @objc func previousWork(_ sender: Any?) { works?.step(-1) }
     @objc func nextChange(_ sender: Any?) { projects.shown?.goToChange(forward: true) }
     @objc func previousChange(_ sender: Any?) { projects.shown?.goToChange(forward: false) }
     @objc func stopWork(_ sender: Any?) { works?.stop() }
-    @objc func keepWork(_ sender: Any?) { works?.keep() }
     @objc func closeProject(_ sender: Any?) { projects.shown.map(close) }
     @objc func goToProject(_ sender: NSMenuItem) { present(projects.all[sender.tag]) }
 
-    @objc func discardWork(_ sender: Any?) {
-        if let pane = projects.shown { discard(pane.works.shown, in: pane) }
+    @objc func deleteWork(_ sender: Any?) {
+        if let pane = projects.shown { delete(pane.works.shown, in: pane) }
     }
 
-    /// Discards what the agent did once the user has said so again: it
-    /// cannot be brought back.
-    private func discard(_ work: Work, in pane: ProjectPane) {
+    /// Deletes a work, once the user has said so again if that would lose
+    /// changes that the project does not have.
+    private func delete(_ work: Work, in pane: ProjectPane) {
         let files = work.changed.files
-        guard files > 0 else { return pane.works.discard(work) }
+        guard files > 0, !work.landed else { return pane.works.delete(work) }
         let alert = NSAlert()
-        alert.messageText =
-            files == 1 ? "Discard the changes to 1 file?" : "Discard the changes to \(files) files?"
-        alert.informativeText = "Your project stays as it is. You can’t undo this."
-        alert.addButton(withTitle: "Discard").hasDestructiveAction = true
+        alert.messageText = "Delete this request?"
+        alert.informativeText =
+            "Its changes to \(files == 1 ? "1 file" : "\(files) files") are not in your project and will be lost."
+        alert.addButton(withTitle: "Delete").hasDestructiveAction = true
         alert.addButton(withTitle: "Cancel")
         alert.beginSheetModal(for: window) { answer in
-            if answer == .alertFirstButtonReturn { pane.works.discard(work) }
+            if answer == .alertFirstButtonReturn { pane.works.delete(work) }
         }
     }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(newWork(_:)) { return true }
         if item.action == #selector(goToProject(_:)) { return projects.all.indices.contains(item.tag) }
         guard let pane = projects.shown else { return false }
         let work = pane.works.shown
         return switch item.action {
         case #selector(showAll(_:)): pane.works.mapped
-        case #selector(stopWork(_:)): work.phase == .working
-        case #selector(keepWork(_:)): work.phase == .waiting && work.changed.files > 0
-        case #selector(discardWork(_:)): work.phase == .waiting
+        case #selector(mapBack(_:)): pane.works.mapped && pane.map.canGoBack
+        case #selector(mapForward(_:)): pane.works.mapped && pane.map.canGoForward
+        case #selector(stopWork(_:)): work.canStop
+        case #selector(deleteWork(_:)): work.canDelete
         case #selector(nextChange(_:)), #selector(previousChange(_:)): pane.isReading
         default: true
         }
@@ -273,10 +312,9 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
 
     private static let map = NSToolbarItem.Identifier("map")
     private static let home = NSToolbarItem.Identifier("home")
-    private static let add = NSToolbarItem.Identifier("add")
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.toggleSidebar, Self.home, .flexibleSpace, Self.add, .sidebarTrackingSeparator, .flexibleSpace, Self.map]
+        [.toggleSidebar, Self.home, .sidebarTrackingSeparator, .flexibleSpace, Self.map]
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -287,40 +325,29 @@ final class MainWindow: NSObject, NSToolbarDelegate, NSWindowDelegate, NSMenuIte
         _ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
         willBeInsertedIntoToolbar flag: Bool
     ) -> NSToolbarItem? {
-        if id == Self.home {
-            let item = NSToolbarItem(itemIdentifier: id)
-            item.label = "Welcome"
-            item.toolTip = "Welcome to Dwim (⇧⌘0)"
-            item.image = NSImage(systemSymbolName: "house", accessibilityDescription: item.label)
+        switch id {
+        case Self.home:
+            let item = button(id, "Welcome", "house", tip: "Welcome to Dwim (⇧⌘0)")
             item.action = #selector(AppDelegate.showWelcome(_:))
             item.target = NSApp.delegate
             return item
-        }
-        if id == Self.add {
-            let item = NSMenuToolbarItem(itemIdentifier: id)
-            item.label = "Add"
-            item.toolTip = "Open a project, or ask for something new"
-            item.image = NSImage(systemSymbolName: "plus", accessibilityDescription: item.label)
-            item.showsIndicator = false
-            let menu = NSMenu()
-            menu.addItem(
-                withTitle: "New Request", action: #selector(newWork(_:)), keyEquivalent: ""
-            ).target = self
-            menu.addItem(
-                withTitle: "Open Project…", action: #selector(AppDelegate.openProject(_:)),
-                keyEquivalent: "")
-            item.menu = menu
+        case Self.map:
+            let item = button(id, "Map", "map", tip: "Show or hide the map (⇧⌘M)")
+            item.isBordered = true
+            item.action = #selector(toggleMap(_:))
+            item.target = self
             return item
+        default: return nil
         }
+    }
+
+    private func button(
+        _ id: NSToolbarItem.Identifier, _ label: String, _ symbol: String, tip: String
+    ) -> NSToolbarItem {
         let item = NSToolbarItem(itemIdentifier: id)
-        item.isBordered = true
-        item.label = "Map"
-        item.toolTip = "Show or hide the map (⇧⌘M)"
-        item.image = NSImage(
-            systemSymbolName: "map",
-            accessibilityDescription: item.label)
-        item.target = self
-        item.action = #selector(toggleMap(_:))
+        item.label = label
+        item.toolTip = tip
+        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
         return item
     }
 }

@@ -13,8 +13,6 @@ final class Works {
     private(set) var shown: Work
     /// The one to come, which has what the user writes for it.
     private(set) var next: Work
-    /// The part, file or lines selected, which what is asked is about.
-    var about: String?
     /// Whether the map is shown, and not the work.
     var mapped = false
     /// Goes up when the user wants to write.
@@ -24,6 +22,7 @@ final class Works {
     @ObservationIgnored var onShow: (() -> Void)?
     /// Told when the agent of a work is done.
     @ObservationIgnored var onDone: (() -> Void)?
+    /// Whether there is no model to ask yet.
     var needsSetup: () -> Bool = { false }
     /// Asked for already, and not yet given a name by the core.
     @ObservationIgnored private var unnamed: [Work] = []
@@ -38,14 +37,15 @@ final class Works {
 
     /// Whether the agent is at any of them, and whether any is done and was
     /// not looked at since.
-    var isWorking: Bool { all.contains { $0.phase == .working } }
+    var isWorking: Bool { all.contains { $0.phase.isWorking } }
     var isDone: Bool { all.contains { !$0.seen } }
 
     /// The files that changed in the shown work and in another one, with
-    /// what the others are called.
+    /// what the others are called. What has landed is the project's.
     var shared: [String: [String]] {
         var shared: [String: [String]] = [:]
-        for work in all where work !== shown {
+        guard !shown.landed else { return shared }
+        for work in all where work !== shown && !work.landed {
             for path in work.changes.keys where shown.changes[path] != nil && shown !== next {
                 shared[path, default: []].append(work.title)
             }
@@ -62,10 +62,23 @@ final class Works {
 
     func write() { calls += 1 }
 
+    /// Has what the user writes be about `text`, which is put before it.
+    func quote(_ text: String) {
+        let lines = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            .components(separatedBy: .newlines)
+        guard lines != [""] else { return }
+        let quoted = lines.count == 1 ? "“\(lines[0])” " : lines.map { "> " + $0 + "\n" }.joined()
+        let before = shown.draft
+        let isOpen = before.isEmpty || before.last?.isWhitespace == true
+        shown.draft = before + (isOpen ? "" : lines.count == 1 ? " " : "\n") + quoted
+        write()
+    }
+
     /// Shows `work`, or the project.
     func show(_ work: Work?) {
         let work = work ?? next
         work.seen = true
+        mapped = false
         guard work !== shown else { return }
         shown = work
         if work === next || work.name != nil { send(.show(work.name)) }
@@ -81,7 +94,6 @@ final class Works {
 
     /// Goes to where something new is asked for.
     func new() {
-        mapped = false
         show(nil)
         write()
     }
@@ -89,12 +101,24 @@ final class Works {
     /// Start a whole-project request without attaching an earlier map
     /// selection or consuming a draft left in this project.
     func start(_ text: String) {
-        let draft = next.draft
+        let draft = (next.draft, next.about)
         new()
-        about = nil
+        next.about = nil
         next.draft = text
         ask()
-        next.draft = draft
+        (next.draft, next.about) = draft
+    }
+
+    /// Asks for `text`, or has it ready to send where nothing is written
+    /// while there is no model to ask. Says whether it was asked.
+    func suggest(_ text: String) -> Bool {
+        guard needsSetup() else {
+            start(text)
+            return true
+        }
+        if shown.text.isEmpty { shown.draft = text }
+        write()
+        return false
     }
 
     /// Runs the program that is shown once more.
@@ -120,9 +144,9 @@ final class Works {
 
     func ask() {
         guard shown.canAsk else { return }
-        send(.ask(shown.text, about: about, of: shown.name))
+        send(.ask(shown.text, about: shown.about, of: shown.name))
         shown.begin()
-        (mapped, about) = (false, nil)
+        mapped = false
         if shown === next { place() }
     }
 
@@ -143,20 +167,13 @@ final class Works {
     }
 
     func stop() {
-        guard shown.phase == .working, let name = shown.name else { return }
-        shown.stopping()
-        send(.stop(name))
+        // One without a name yet is stopped once it has one.
+        if shown.stop(), let name = shown.name { send(.stop(name)) }
     }
 
-    func keep() {
-        guard shown.phase == .waiting, let name = shown.name else { return }
-        shown.settle()
-        send(.keep(name))
-    }
-
-    func discard(_ work: Work) {
-        guard work.phase == .waiting, let name = work.name else { return }
-        send(.discard(name))
+    func delete(_ work: Work) {
+        guard let name = work.name, work.delete() else { return }
+        send(.delete(name))
     }
 
     // MARK: Told by the core
@@ -167,7 +184,9 @@ final class Works {
             if let work = named(note.id) {
                 work.take(note)
             } else if !unnamed.isEmpty {
-                unnamed.removeFirst().take(note)
+                let work = unnamed.removeFirst()
+                work.take(note)
+                if work.phase == .stopping { send(.stop(note.id)) }
             } else {
                 let work = Work()
                 work.take(note)
@@ -180,7 +199,7 @@ final class Works {
         case .agent(let name, let event):
             guard let work = named(name) else { return }
             work.hear(event)
-            guard work.phase == .waiting, !work.seen else { return }
+            guard work.phase.isWaiting, !work.seen else { return }
             if work === shown { work.seen = true }
             onDone?()
         case .step(let name, let at, let step):
@@ -189,23 +208,36 @@ final class Works {
             named(name)?.take(blocks)
         case .result(let name, let result):
             named(name)?.take(result)
-        case .closed(let name, _):
+        case .landed(let name):
+            named(name)?.land()
+        case .closed(let name):
             remove(named(name))
         case .refused(let name, let files):
             named(name)?.refuse(files)
         case .failed("copy", let name, let reason):
-            // Without a copy there is nothing to keep, only to ask again.
-            guard let work = name.flatMap(named) else { return }
-            work.fail(reason)
-            work.name = nil
-            all.removeAll { $0 === work }
-            next = work
-            if work !== shown { show(work) }
-        case .failed(_, let name, let reason):
-            (name.flatMap(named) ?? shown).trouble(reason)
+            if let work = name.flatMap(named) { takeBack(work, reason) }
+        case .failed("ask", nil, let reason) where !unnamed.isEmpty:
+            takeBack(unnamed.removeFirst(), reason)
+        case .failed("core", _, let reason):
+            for work in all where work !== shown { work.trouble(reason, to: "core") }
+            shown.trouble(reason, to: "core")
+        case .failed(let to, let name, let reason):
+            (name.flatMap(named) ?? shown).trouble(reason, to: to)
         case .themes, .code:
             break
         }
+    }
+
+    /// A work that could not start is the one to come again. What was
+    /// written for that one is still to be sent.
+    private func takeBack(_ work: Work, _ reason: String) {
+        let wasWriting = shown === next
+        work.fail(reason)
+        if !next.text.isEmpty { work.draft += "\n\n" + next.draft }
+        all.removeAll { $0 === work }
+        next = work
+        // A late failure must not pull the user out of a different request.
+        if wasWriting { show(work) }
     }
 
     private func named(_ name: String) -> Work? { all.first { $0.name == name } }
@@ -215,6 +247,7 @@ final class Works {
         all.removeAll { $0 === work }
         // The core goes back to the project by itself.
         if work === shown {
+            mapped = false
             shown = next
             onShow?()
         }

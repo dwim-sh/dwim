@@ -4,76 +4,54 @@ import Code
 import SwiftUI
 import Theme
 
-extension EnvironmentValues {
-    /// The colours to draw in.
-    var theme: Theme {
-        get { self[ThemeKey.self] }
-        set { self[ThemeKey.self] = newValue }
-    }
-}
-
-private struct ThemeKey: EnvironmentKey {
-    static let defaultValue = Theme.system
-}
-
 /// What the agent writes, in the colours of the theme. All of it can be
 /// selected at once, as in a document.
 struct Prose: NSViewRepresentable {
-    let blocks: [Block]
-    /// Whether to stay at the end as more comes.
-    var following = false
+    enum Content: Equatable {
+        case blocks([Block])
+        /// A sentence of the agent, with its code told from its words.
+        case line(String)
+        /// What the user wrote, as it was written.
+        case asked(String)
+    }
+
+    let content: Content
+    /// The most lines that are shown, if not all are.
+    var most = 0
     @Environment(\.theme) private var theme
 
     final class Seen {
-        var blocks: [Block] = []
+        var content: Content?
         var theme: Theme?
     }
 
     func makeCoordinator() -> Seen { Seen() }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let text = NSTextView(usingTextLayoutManager: false)
+        let text = ReadingView(usingTextLayoutManager: false)
         text.isEditable = false
-        text.drawsBackground = false
         text.textContainerInset = .zero
         text.textContainer?.lineFragmentPadding = 0
-        text.textContainer?.widthTracksTextView = true
-        text.isVerticallyResizable = true
-        text.autoresizingMask = .width
+        text.textContainer?.show(most: most)
         text.linkTextAttributes = [:]
-        let scroll = NSScrollView()
-        scroll.documentView = text
-        scroll.drawsBackground = false
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
-        scroll.verticalScrollElasticity = .none
-        return scroll
+        return PassingScroll(around: text)
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let seen = context.coordinator
         guard let text = scroll.documentView as? NSTextView,
-            seen.blocks != blocks || seen.theme != theme
+            seen.content != content || seen.theme != theme
         else { return }
-        (seen.blocks, seen.theme) = (blocks, theme)
-        text.textStorage?.setAttributedString(Letters(theme).write(blocks))
+        (seen.content, seen.theme) = (content, theme)
+        text.textStorage?.setAttributedString(Letters(theme).write(content))
         text.selectedTextAttributes = [
             .backgroundColor: theme.color(.selected).withAlphaComponent(0.3)
         ]
-        if following { text.scrollToEndOfDocument(nil) }
     }
 
     func sizeThatFits(_ size: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
         guard let width = size.width, width.isFinite, width > 0 else { return nil }
-        // Measured on its own, for the view not to be laid out by it.
-        let storage = NSTextStorage(attributedString: Letters(theme).write(blocks))
-        let layout = NSLayoutManager()
-        let container = NSTextContainer(size: CGSize(width: width, height: .greatestFiniteMagnitude))
-        container.lineFragmentPadding = 0
-        layout.addTextContainer(container)
-        storage.addLayoutManager(layout)
-        layout.ensureLayout(for: container)
-        let height = layout.usedRect(for: container).height.rounded(.up) + 1
+        let height = Letters(theme).write(content).height(in: width, most: most).rounded(.up) + 1
         return CGSize(width: width, height: min(height, size.height ?? height))
     }
 
@@ -85,7 +63,7 @@ struct Prose: NSViewRepresentable {
         var line =
             (try? AttributedString(markdown: whole, options: options)) ?? AttributedString(whole)
         for run in line.runs where run.inlinePresentationIntent?.contains(.code) == true {
-            line[run.range].foregroundColor = Color(nsColor: theme.color(.string))
+            line[run.range].foregroundColor = theme.tint(.string)
         }
         return line
     }
@@ -103,7 +81,36 @@ private struct Letters {
 
     init(_ theme: Theme) { self.theme = theme }
 
-    func write(_ blocks: [Block]) -> NSAttributedString {
+    func write(_ content: Prose.Content) -> NSAttributedString {
+        switch content {
+        case .blocks(let blocks): return write(blocks)
+        case .asked(let text): return NSAttributedString(string: text, attributes: style(Self.strong, .text))
+        case .line(let text):
+            let line = NSMutableAttributedString()
+            let written = Prose.line(text, theme)
+            for run in written.runs {
+                let intent = run.inlinePresentationIntent ?? []
+                let code = intent.contains(.code)
+                let font =
+                    code
+                    ? NSFont.monospacedSystemFont(ofSize: Self.size - 1.5, weight: .regular)
+                    : intent.contains(.stronglyEmphasized)
+                        ? Self.strong
+                        : intent.contains(.emphasized) ? Self.slanted : Self.plain
+                line.append(
+                    NSAttributedString(
+                        string: String(written[run.range].characters),
+                        attributes: style(font, code ? .string : .text)))
+            }
+            return line
+        }
+    }
+
+    private func style(_ font: NSFont, _ color: Theme.Role) -> [NSAttributedString.Key: Any] {
+        [.font: font, .foregroundColor: theme.color(color), .paragraphStyle: Self.paragraph()]
+    }
+
+    private func write(_ blocks: [Block]) -> NSAttributedString {
         let all = NSMutableAttributedString()
         for (at, block) in blocks.enumerated() {
             let style = Self.paragraph()
@@ -111,7 +118,7 @@ private struct Letters {
             switch block {
             case .heading(let level, let spans):
                 let font = NSFont.systemFont(
-                    ofSize: [20, 18, 16][min(level, 3) - 1], weight: .semibold)
+                    ofSize: [17, 16, 15][min(level, 3) - 1], weight: .semibold)
                 if at > 0 { style.paragraphSpacingBefore = 12 }
                 style.paragraphSpacing = 6
                 all.append(line(spans, style, font: font, color: .keyword))
@@ -154,6 +161,12 @@ private struct Letters {
                 style.maximumLineHeight = 4
                 all.append(line([], style))
             }
+        }
+        // The end of the last line would be an empty one under it.
+        switch blocks.last {
+        case .text, .item, .heading:
+            all.deleteCharacters(in: NSRange(location: all.length - 1, length: 1))
+        default: break
         }
         return all
     }

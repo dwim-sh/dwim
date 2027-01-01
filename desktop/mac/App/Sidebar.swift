@@ -29,8 +29,10 @@ final class ProjectLook {
 /// All the projects that are open, each with its works under it.
 struct Sidebar: View {
     @Bindable var projects: OpenProjects
+    let newRequest: () -> Void
+    let open: () -> Void
     let show: (ProjectPane, Work?) -> Void
-    let discard: (Work, ProjectPane) -> Void
+    let delete: (Work, ProjectPane) -> Void
     let close: (ProjectPane) -> Void
     /// Told when the projects are in another order.
     let moved: () -> Void
@@ -39,15 +41,36 @@ struct Sidebar: View {
     @FocusState private var typing: Bool
 
     var body: some View {
-        List(selection: chosen) {
-            ForEach(projects.all) { pane in
-                project(pane)
-                if pane.look.unfolded {
-                    ForEach(pane.works.all) { row($0, in: pane) }
+        VStack(spacing: 0) {
+            actions
+            Divider().padding(.horizontal, 12)
+            List(selection: chosen) {
+                ForEach(projects.all) { pane in
+                    project(pane)
+                    if pane.look.unfolded {
+                        ForEach(pane.works.all) { row($0, in: pane) }
+                    }
                 }
             }
+            .listStyle(.sidebar)
         }
-        .listStyle(.sidebar)
+    }
+
+    private var actions: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Button(action: open) {
+                Label("Open Project…", systemImage: "folder.badge.plus")
+            }
+            .help("Open Project (⌘O)")
+            Button(action: newRequest) {
+                Label("New Request", systemImage: "square.and.pencil")
+            }
+            .help("New Request (⌘N)")
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 22)
+        .padding(.vertical, 14)
     }
 
     /// The row that is chosen: that of a work, or of a project.
@@ -96,10 +119,7 @@ struct Sidebar: View {
         .tag(ObjectIdentifier(pane.works.next))
         .help(pane.folder.path(percentEncoded: false))
         .contextMenu {
-            Button("New Request") {
-                show(pane, nil)
-                pane.works.new()
-            }
+            Button("New Request", action: newRequest)
             Divider()
             Menu("Color") { colors(pane.look) }
             Button("Show in Finder") {
@@ -164,31 +184,34 @@ struct Sidebar: View {
                 renaming = ObjectIdentifier(work)
                 typing = true
             }
-            if work.phase == .waiting {
+            if work.canDelete {
                 Divider()
-                Button("Discard…", role: .destructive) { discard(work, pane) }
+                Button("Delete Request", role: .destructive) { delete(work, pane) }
             }
         }
     }
 
     @ViewBuilder private func icon(_ work: Work) -> some View {
-        if work.phase == .working {
+        if work.phase.isWorking {
             ProgressView().controlSize(.mini)
         } else if work.problem != nil {
             Image(systemName: "exclamationmark.triangle.fill").symbolRenderingMode(.multicolor)
         } else if !work.seen {
             Image(systemName: "circle.fill").foregroundStyle(.tint).imageScale(.small)
         } else {
-            Image(systemName: work.changes.isEmpty ? "text.bubble" : "plus.forwardslash.minus")
+            Image(systemName: work.changes.isEmpty ? "text.bubble" : "doc.badge.plus")
                 .foregroundStyle(.secondary)
+                .symbolRenderingMode(.hierarchical)
         }
     }
 
     private func state(_ work: Work) -> String {
-        if work.phase == .working { return work.now }
+        if work.phase.isWorking { return work.now }
         if work.problem != nil { return "Needs you" }
         let (files, change) = work.changed
-        let start = work.stopped ? "Stopped" : files == 0 ? "Answered" : "Ready to check"
+        let start =
+            work.phase.wasStopped
+            ? "Stopped" : files == 0 ? "Answered" : work.landed ? "Done" : "Not in your project"
         return files == 0 ? start : "\(start)  +\(change.added) −\(change.removed)"
     }
 }

@@ -21,6 +21,13 @@ final class SettingsWindow {
     }
 }
 
+extension NSApplication {
+    /// Shows the settings, where a model is set up.
+    func showSettings() {
+        sendAction(#selector(AppDelegate.showSettings(_:)), to: nil, from: nil)
+    }
+}
+
 private struct Settings: View {
     @Bindable var appearance: Appearance
     let setup: ModelSetup

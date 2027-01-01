@@ -33,6 +33,9 @@ public final class CodeCard: NSView, FileContent {
     /// Told which lines are selected, by their numbers, and of which file.
     public var onSelect: ((String, ClosedRange<Int>?) -> Void)?
 
+    /// Told that the user wants to ask about the lines that are selected.
+    public var onAsk: (() -> Void)?
+
     /// Told whether a file is shown.
     public var onOpen: ((Bool) -> Void)?
 
@@ -88,6 +91,8 @@ public final class CodeCard: NSView, FileContent {
             guard let self, let file else { return }
             onSelect?(file, range)
         }
+        lines.onAsk = { [weak self] in self?.onAsk?() }
+        lines.name = { [weak self] in self?.file ?? "" }
     }
 
     @available(*, unavailable)

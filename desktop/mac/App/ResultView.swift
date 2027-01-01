@@ -16,7 +16,7 @@ struct ResultView: View {
                 lines: lines(of: result), editable: work.canEdit, theme: theme,
                 edit: { work.edited = $0 }, done: works.want
             )
-            .background(Color(nsColor: theme.color(.part)))
+            .background(theme.tint(.part))
             .clipShape(shape)
             .overlay(shape.strokeBorder(border(of: result), lineWidth: work.isEdited ? 2 : 1))
             .opacity(result.running && result.rows.isEmpty ? 0.5 : 1)
@@ -28,7 +28,7 @@ struct ResultView: View {
     }
 
     private func border(of result: Client.Result) -> Color {
-        Color(nsColor: theme.color(work.isEdited ? .selected : .link))
+        theme.tint(work.isEdited ? .selected : .link)
             .opacity(work.isEdited ? 1 : 0.5)
     }
 
@@ -81,26 +81,13 @@ private struct Surface: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSScrollView {
         let text = MarkedText(usingTextLayoutManager: false)
-        text.isRichText = false
-        text.allowsUndo = true
-        text.drawsBackground = false
-        text.isAutomaticQuoteSubstitutionEnabled = false
-        text.isAutomaticDashSubstitutionEnabled = false
-        text.isAutomaticTextReplacementEnabled = false
+        text.takePlainText()
         text.isAutomaticSpellingCorrectionEnabled = false
         text.isContinuousSpellCheckingEnabled = false
         text.textContainerInset = CGSize(width: 34, height: 14)
-        text.textContainer?.widthTracksTextView = true
-        text.isVerticallyResizable = true
-        text.autoresizingMask = .width
         text.delegate = text
         text.setAccessibilityLabel("What it prints")
-        let scroll = NSScrollView()
-        scroll.documentView = text
-        scroll.drawsBackground = false
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
-        return scroll
+        return PassingScroll(around: text)
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
@@ -209,10 +196,14 @@ private struct Surface: NSViewRepresentable {
             }
         }
 
+        override func menu(for event: NSEvent) -> NSMenu? { selectionMenu(for: event) }
+
         func textDidChange(_ notification: Notification) { edit?(string) }
 
         override func keyDown(with event: NSEvent) {
-            if event.keyCode == 36, event.modifierFlags.contains(.command) { done?() } else {
+            if event.keyCode == 36, event.modifierFlags.contains(.command) {
+                done?()
+            } else {
                 super.keyDown(with: event)
             }
         }

@@ -36,8 +36,8 @@ public struct Request: Encodable, Sendable {
         Request(type: "rename", work: work, name: name)
     }
     public static func stop(_ work: String) -> Request { Request(type: "stop", work: work) }
-    public static func keep(_ work: String) -> Request { Request(type: "keep", work: work) }
-    public static func discard(_ work: String) -> Request { Request(type: "discard", work: work) }
+    /// Do away with a work. What it did to the project stays.
+    public static func delete(_ work: String) -> Request { Request(type: "delete", work: work) }
     /// Show what is in the file at `path`.
     public static func code(_ path: String) -> Request { Request(type: "code", path: path) }
     /// Read the project's files again.
@@ -54,7 +54,7 @@ public enum Message: Sendable {
     case changed(work: String, files: [String: Change])
     case code(Code)
     case themes([Theme])
-    /// There is a work that is neither kept nor discarded.
+    /// There is a work in the project.
     case work(WorkNote)
     case agent(work: String, AgentEvent)
     /// A step the agent takes, by its place among those since something was
@@ -64,9 +64,12 @@ public enum Message: Sendable {
     case prose(work: String, [Block])
     /// What the command of a work prints.
     case result(work: String, Result)
-    /// The work is over: in how many files, if it was kept.
-    case closed(work: String, kept: Int?)
-    /// The work was not kept: these files changed in the project as well.
+    /// The project has what was done in a work.
+    case landed(work: String)
+    /// The work is gone.
+    case closed(work: String)
+    /// What was done is not in the project: the same lines of these files
+    /// changed there.
     case refused(work: String, [String])
     case failed(to: String, work: String?, reason: String)
 }
@@ -78,6 +81,8 @@ public struct WorkNote: Sendable {
     /// What was asked last, and what the agent said to it.
     public let asked: String
     public let said: String
+    /// Whether the project has what was done.
+    public let landed: Bool
     /// Whether the agent is at it.
     public let working: Bool
 }
@@ -196,7 +201,8 @@ extension Message {
             self = .work(
                 WorkNote(
                     id: fields.work ?? "", name: fields.name ?? "", asked: fields.asked ?? "",
-                    said: fields.said ?? "", working: fields.working ?? false))
+                    said: fields.said ?? "", landed: fields.landed ?? false,
+                    working: fields.working ?? false))
         case "agent":
             guard let event = fields.event?.event else { return nil }
             self = .agent(work: fields.work ?? "", event)
@@ -204,8 +210,10 @@ extension Message {
             self = .step(
                 work: fields.work ?? "", at: fields.at ?? 0,
                 Taken(text: fields.text ?? "", ok: fields.ok))
+        case "landed":
+            self = .landed(work: fields.work ?? "")
         case "closed":
-            self = .closed(work: fields.work ?? "", kept: fields.kept)
+            self = .closed(work: fields.work ?? "")
         case "refused":
             self = .refused(work: fields.work ?? "", fields.files ?? [])
         case "failed":
@@ -240,7 +248,7 @@ extension Message {
         let at: Int?
         let text: String?
         let ok: Bool?
-        let kept: Int?
+        let landed: Bool?
         let files: [String]?
         let to: String?
         let reason: String?

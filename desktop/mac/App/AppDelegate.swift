@@ -8,46 +8,68 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private lazy var setup = ModelSetup(core: core)
     private lazy var window = MainWindow(core: core, appearance: appearance, setup: setup)
     private lazy var settings = SettingsWindow(appearance: appearance, setup: setup)
+    /// The folders to open once the app has begun.
+    private var asked: [URL] = []
+    private var hasBegun = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.mainMenu = MainMenu.make(delegate: self)
         window.show()
-        let arguments = CommandLine.arguments.dropFirst()
-        if arguments.first == "--measure", let folder = arguments.dropFirst().first {
+        NSApp.activate()
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        #if !PUBLISHED
+        if drive(arguments) { return }
+        #endif
+        begin(arguments)
+    }
+
+    /// Opens what was open the last time, and shows Welcome unless the user
+    /// asked for a folder.
+    private func begin(_ arguments: [String]) {
+        Projects.remembers = true
+        setup.run("status")
+        if let named = arguments.first, !named.hasPrefix("-") { asked.append(URL(filePath: named)) }
+        // What was asked for is opened last, which is the one that is shown.
+        let folders = Projects.existing(Projects.open) + asked
+        hasBegun = true
+        folders.forEach { window.open($0) }
+        if arguments.first == "--welcome" || asked.isEmpty { window.welcome() }
+    }
+
+    #if !PUBLISHED
+    /// Has the app go through itself if the arguments ask for it. A
+    /// published app cannot be made to ask the agent for something by
+    /// whoever starts it.
+    private func drive(_ arguments: [String]) -> Bool {
+        guard let way = arguments.first, let folder = arguments.dropFirst().first else { return false }
+        switch way {
+        case "--measure":
             Measure.run(in: window.open(URL(filePath: folder)), into: arguments.dropFirst(2).first)
-        } else if arguments.first == "--rehearse", let folder = arguments.dropFirst().first {
+        case "--rehearse":
             // Several folders have a colon between them; it is done in the last.
             let panes = folder.split(separator: ":").map { window.open(URL(filePath: String($0))) }
             Rehearsal.run(in: panes[panes.count - 1], Array(arguments.dropFirst(2)))
-        } else {
-            Projects.remembers = true
+        case "--rehearse-start":
             setup.run("status")
-            let named = arguments.first.flatMap { $0.hasPrefix("-") ? nil : URL(filePath: $0) }
-            let last = NSDocumentController.shared.recentDocumentURLs.prefix(1)
-            let before = Projects.open.filter { FileManager.default.fileExists(atPath: $0.path) }
-            let folders = (before.isEmpty && named == nil ? Array(last) : before) + [named]
-            folders.compactMap { $0 }.forEach { window.open($0) }
-            if arguments.first == "--welcome" { window.welcome() }
+            window.rehearse(Array(arguments.dropFirst()))
+        default: return false
         }
-        NSApp.activate()
+        return true
     }
+    #endif
 
     func applicationWillTerminate(_ notification: Notification) { setup.cancel() }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { true }
 
-    /// A folder dropped on the app, or chosen from the recent ones.
+    /// A folder dropped on the app, or chosen from the recent ones. The one
+    /// that the app is started with comes before it has launched.
     func application(_ app: NSApplication, open urls: [URL]) {
-        urls.forEach { window.open($0) }
+        if hasBegun { urls.forEach { window.open($0) } } else { asked += urls }
     }
 
     @objc func openProject(_ sender: Any?) {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.message = "Choose a project's folder."
-        guard panel.runModal() == .OK, let folder = panel.url else { return }
-        window.open(folder)
+        if let folder = Projects.choose() { window.open(folder) }
     }
 
     @objc func showSettings(_ sender: Any?) {
@@ -55,4 +77,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func showWelcome(_ sender: Any?) { window.welcome() }
+
+    @objc func showSite(_ sender: Any?) { browse("https://dwim.sh") }
+    @objc func reportIssue(_ sender: Any?) { browse("https://github.com/dwim-sh/dwim/issues") }
+
+    /// The licenses of what the app is made of, which come with it.
+    @objc func showAcknowledgements(_ sender: Any?) {
+        Bundle.main.url(forResource: "Acknowledgements", withExtension: "txt")
+            .map { _ = NSWorkspace.shared.open($0) }
+    }
+
+    private func browse(_ address: String) {
+        URL(string: address).map { _ = NSWorkspace.shared.open($0) }
+    }
 }

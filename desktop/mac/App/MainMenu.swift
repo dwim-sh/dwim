@@ -13,8 +13,9 @@ enum MainMenu {
             [
                 item("About Dwim", #selector(NSApplication.orderFrontStandardAboutPanel(_:))),
                 .separator(),
-                item("Welcome to Dwim", #selector(AppDelegate.showWelcome(_:)), "0",
-                     [.command, .shift], target: delegate),
+                item(
+                    "Welcome to Dwim", #selector(AppDelegate.showWelcome(_:)), "0",
+                    [.command, .shift], target: delegate),
                 item("Settings…", #selector(AppDelegate.showSettings(_:)), ",", target: delegate),
                 .separator(),
                 item("Services", nil, submenu: services),
@@ -41,6 +42,9 @@ enum MainMenu {
         add(
             "Edit", to: menu,
             [
+                item("Undo", Selector(("undo:")), "z"),
+                item("Redo", Selector(("redo:")), "Z", [.command, .shift]),
+                .separator(),
                 item("Cut", #selector(NSText.cut(_:)), "x"),
                 item("Copy", #selector(NSText.copy(_:)), "c"),
                 item("Paste", #selector(NSText.paste(_:)), "v"),
@@ -58,6 +62,9 @@ enum MainMenu {
                 item(
                     "Show or Hide Map", #selector(MainWindow.toggleMap(_:)), "M",
                     [.command, .shift]),
+                item("Back in Map", #selector(MainWindow.mapBack(_:)), "\u{F702}", [.command, .option]),
+                item(
+                    "Forward in Map", #selector(MainWindow.mapForward(_:)), "\u{F703}", [.command, .option]),
                 item("Show All", #selector(MainWindow.showAll(_:)), "0"),
                 item("Zoom In", #selector(MapView.zoomIn(_:)), "+"),
                 item("Zoom Out", #selector(MapView.zoomOut(_:)), "-"),
@@ -82,8 +89,7 @@ enum MainMenu {
                 .separator(),
                 item("Stop", #selector(MainWindow.stopWork(_:)), "."),
                 .separator(),
-                item("Keep Changes", #selector(MainWindow.keepWork(_:)), "s"),
-                item("Discard Changes…", #selector(MainWindow.discardWork(_:)), "\u{8}"),
+                item("Delete Request", #selector(MainWindow.deleteWork(_:))),
             ])
         NSApp.windowsMenu = add(
             "Window", to: menu,
@@ -98,6 +104,15 @@ enum MainMenu {
                     item.tag = at
                     return item
                 })
+        // The menu the system puts its search of the others in.
+        NSApp.helpMenu = add(
+            "Help", to: menu,
+            [
+                item("Dwim Website", #selector(AppDelegate.showSite(_:)), target: delegate),
+                item("Report an Issue…", #selector(AppDelegate.reportIssue(_:)), target: delegate),
+                .separator(),
+                item("Acknowledgements", #selector(AppDelegate.showAcknowledgements(_:)), target: delegate),
+            ])
         return menu
     }
 

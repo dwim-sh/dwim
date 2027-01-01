@@ -20,6 +20,11 @@ enum Projects {
         set { kept.set(newValue.map(path), forKey: "openProjects") }
     }
 
+    /// Those of `folders` that are still there.
+    static func existing(_ folders: [URL]) -> [URL] {
+        folders.filter { FileManager.default.fileExists(atPath: path($0)) }
+    }
+
     /// The colour of the project in `folder`, by its place in the list: one
     /// that the fewest others have, unless the user chose it.
     static func color(of folder: URL) -> Int {
@@ -33,8 +38,10 @@ enum Projects {
         return color ?? 0
     }
 
-    private static var colorsKept =
-        kept.dictionary(forKey: "projectColors") as? [String: Int] ?? [:]
+    private static var colorsKept = Dictionary(
+        (kept.dictionary(forKey: "projectColors") as? [String: Int] ?? [:])
+            .map { (path(URL(filePath: $0)), $1) },
+        uniquingKeysWith: { one, _ in one })
     {
         didSet { if remembers { kept.set(colorsKept, forKey: "projectColors") } }
     }
@@ -43,7 +50,20 @@ enum Projects {
         colorsKept[path(folder)] = color
     }
 
+    /// Has the user choose a project's folder, or make one.
+    static func choose() -> URL? {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.message = "Choose the project to work in, or create a new folder."
+        panel.prompt = "Choose Folder"
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
+    /// The same for a folder however its path was written.
     static func path(_ folder: URL) -> String {
-        folder.standardizedFileURL.path(percentEncoded: false)
+        let path = folder.standardizedFileURL.path(percentEncoded: false)
+        return path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
     }
 }

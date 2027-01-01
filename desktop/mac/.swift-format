@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "lineLength": 110,
+  "indentation": { "spaces": 4 },
+  "indentConditionalCompilationBlocks": false,
+  "respectsExistingLineBreaks": true,
+  "rules": { "ReplaceForEachWithForLoop": false }
+}

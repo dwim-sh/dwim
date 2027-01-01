@@ -1,14 +1,63 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
-/// A draft stays here until a project opens successfully.
+/// What is written on Welcome and the project it is for. A draft stays
+/// here until that project opens.
 @MainActor @Observable
 final class StartingPoint {
-    var idea = false
     var text = ""
-    var folder: URL?
+    /// The projects to choose from, the last used first.
+    private(set) var projects: [URL] = []
+    /// Only a project the user has chosen can receive a request.
+    private(set) var folder: URL?
+    var calls = 0
+    var written: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    /// As many as can be seen at once.
+    private static let most = 5
+
+    /// Has `folders` to choose from, each once.
+    func offer(_ folders: [URL]) {
+        var seen = Set<String>()
+        let new = folders.filter { seen.insert(Projects.path($0)).inserted }
+        projects = Array(new.prefix(Self.most))
+        guard let folder else { return }
+        self.folder = nil
+        // One that a draft is for stays, wherever it is in the list.
+        if !written.isEmpty { pick(folder) }
+    }
+
+    func newRequest() {
+        folder = nil
+        calls += 1
+    }
+
+    func pick(_ folder: URL) {
+        let path = Projects.path(folder)
+        if let known = projects.first(where: { Projects.path($0) == path }) {
+            self.folder = known
+        } else {
+            projects = [folder] + projects.prefix(Self.most - 1)
+            self.folder = folder
+        }
+    }
+
+    /// Goes to the project under the one that is picked, or over it.
+    func step(_ by: Int) {
+        guard let at = projects.firstIndex(where: { $0 == folder }) else {
+            folder = projects.first
+            return
+        }
+        folder = projects[min(max(at + by, 0), projects.count - 1)]
+    }
+
+    /// `sent` was asked for. What was written since then stays.
+    func clear(_ sent: String) {
+        if written == sent { (text, folder) = ("", nil) }
+    }
 }
 
+/// Where to begin: write what is wanted, or go to a project. The project
+/// that is highlighted is the one that either is for.
 struct Welcome: View {
     let setup: ModelSetup
     @Bindable var start: StartingPoint
@@ -16,49 +65,36 @@ struct Welcome: View {
     let send: (URL, String) -> Void
     @State private var targeted = false
     @State private var invalidDrop = false
-    @FocusState private var writing: Bool
 
     var body: some View {
         GeometryReader { bounds in
             ScrollView {
-                VStack(spacing: 18) {
-                    Picker("Start with", selection: $start.idea) {
-                        Text("Project").tag(false)
-                        Text("Idea or error").tag(true)
-                    }
-                    .labelsHidden().pickerStyle(.segmented).fixedSize()
-                    .onChange(of: start.idea) { invalidDrop = false }
-                    if start.idea { canvas } else { project }
+                VStack(alignment: .leading, spacing: 0) {
+                    Spacer(minLength: 0).frame(maxHeight: StartPage.top)
+                    StartHeading(
+                        title: "What do you want to work on?",
+                        detail: "Changes go into your project once they’re done.")
+                    composer.padding(.bottom, 20)
+                    projects
                     if invalidDrop {
-                        Text("Choose a single folder, not a file.").foregroundStyle(.orange)
+                        Label("Drop a single folder, not a file.", systemImage: "exclamationmark.triangle")
+                            .symbolRenderingMode(.multicolor)
+                            .padding(StartPage.inset)
                     }
-                    Divider().frame(maxWidth: 320)
-                    Button(action: settings) {
-                        HStack(spacing: 6) {
-                            if setup.busy { ProgressView().controlSize(.small) }
-                            else { Image(systemName: "cpu") }
-                            Text(setup.busy ? setup.progress : setup.summary)
-                                .lineLimit(1).truncationMode(.middle)
-                            Image(systemName: "chevron.right").font(.caption)
-                        }
-                        .frame(maxWidth: 380)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.borderless)
-                    .help("Model settings (⌘,)")
+                    Spacer(minLength: 0)
                 }
-                .frame(maxWidth: 560)
-                .padding(24)
+                .frame(maxWidth: StartPage.width)
+                .padding(WritingSurface.pageInsets)
                 .frame(maxWidth: .infinity, minHeight: bounds.size.height)
-                .contentShape(Rectangle())
             }
+            .scrollBounceBehavior(.basedOnSize)
         }
-        .background(Color(nsColor: .windowBackgroundColor))
         .overlay {
             if targeted {
                 RoundedRectangle(cornerRadius: 18).strokeBorder(.tint, lineWidth: 3).padding(10)
             }
         }
+        .contentShape(Rectangle())
         .dropDestination(for: URL.self) { urls, _ in
             guard urls.count == 1, let folder = urls.first, folder.isFileURL,
                 (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
@@ -66,96 +102,112 @@ struct Welcome: View {
                 invalidDrop = true
                 return false
             }
-            invalidDrop = false
-            if start.idea { start.folder = folder } else { open(folder) }
+            choose(folder)
             return true
-        } isTargeted: { targeted = $0 }
-    }
-
-    private var project: some View {
-        VStack(spacing: 14) {
-            Image(nsImage: NSWorkspace.shared.icon(for: .folder))
-                .resizable().frame(width: 72, height: 72)
-                .accessibilityHidden(true)
-            Text("Open your project").font(.system(size: 28, weight: .semibold))
-            Text("Drop a folder here to explore the code, run it or ask for a change.")
-                .font(.title3).foregroundStyle(.secondary)
-                .multilineTextAlignment(.center).frame(maxWidth: 360)
-                .fixedSize(horizontal: false, vertical: true)
-            Button("Open Project…") {
-                NSApp.sendAction(#selector(AppDelegate.openProject(_:)), to: nil, from: nil)
-            }
-            .controlSize(.large).buttonStyle(.borderedProminent)
-            .help("Choose a project folder (⌘O)")
+        } isTargeted: {
+            targeted = $0
         }
     }
 
-    private var canvas: some View {
-        VStack(spacing: 16) {
-            Text("What are we making?").font(.system(size: 28, weight: .semibold))
-            VStack(alignment: .leading, spacing: 12) {
-                TextField("Describe an idea or paste an error…", text: $start.text, axis: .vertical)
-                    .font(.system(size: 17)).textFieldStyle(.plain)
-                    .lineLimit(3...7).focused($writing)
-                    .onAppear { writing = true }
-                    .onSubmit(advance)
-                    .onKeyPress(keys: [.return], phases: .down) { key in
-                        guard key.modifiers.contains(.shift) else { return .ignored }
-                        NSApp.sendAction(#selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)),
-                                         to: nil, from: nil)
-                        return .handled
-                    }
-                HStack {
-                    Button {
-                        chooseFolder()
-                    } label: {
-                        Label(start.folder?.lastPathComponent ?? "Add folder…", systemImage: "folder")
-                            .lineLimit(1).truncationMode(.middle)
-                    }
-                    .help(start.folder?.path(percentEncoded: false) ?? "Choose an existing folder or create one")
-                    Spacer()
-                    Button(actionTitle, action: advance)
-                        .buttonStyle(.borderedProminent)
-                        .disabled(text.isEmpty || setup.busy)
+    // MARK: Writing
+
+    private var composer: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            WritingField(
+                prompt: "Describe a change or an idea, or paste an error", text: $start.text,
+                calls: start.calls, send: advance, step: start.step
+            )
+            .onAppear { start.calls += 1 }
+            HStack(spacing: 12) {
+                model
+                Spacer(minLength: 0)
+                Button(action: advance) {
+                    Text(actionTitle).lineLimit(1).truncationMode(.middle)
                 }
+                .buttonStyle(ThemedButton(main: true))
+                .frame(maxWidth: 300, alignment: .trailing)
+                .layoutPriority(1)
+                .disabled(!start.written.isEmpty && setup.busy)
             }
-            .padding(16)
-            .background(.background, in: .rect(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(.primary.opacity(0.12)))
-            .shadow(color: .black.opacity(0.07), radius: 9, y: 3)
-            Text(start.folder == nil
-                ? "Drop a folder here or choose where to start. You can create a new folder."
-                : "Dwim works in a copy. You decide which changes to keep.")
-                .foregroundStyle(.secondary).multilineTextAlignment(.center)
         }
+        .modifier(WritingSurface())
+        .onTapGesture { start.calls += 1 }
     }
 
-    private var text: String { start.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var model: some View {
+        Button(action: NSApp.showSettings) {
+            HStack(spacing: 6) {
+                if setup.busy {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Image(systemName: "cpu")
+                }
+                Text(setup.busy ? setup.progress : setup.summary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Model settings (⌘,)")
+    }
+
+    /// What Return does now.
     private var actionTitle: String {
-        if start.folder == nil { return "Continue…" }
-        return setup.status?.first == false ? "Start" : "Set Up a Model…"
+        guard let name = start.folder?.lastPathComponent else {
+            return start.written.isEmpty ? "Open a Folder…" : "Choose a Folder…"
+        }
+        if start.written.isEmpty { return "Open \(name)" }
+        return setup.isReady ? "Start in \(name)" : "Set Up a Model…"
     }
 
     private func advance() {
-        guard !text.isEmpty, !setup.busy else { return }
         guard let folder = start.folder else { return chooseFolder() }
-        guard setup.status?.first == false else { return settings() }
-        send(folder, text)
+        if start.written.isEmpty { return open(folder) }
+        guard !setup.busy else { return }
+        guard setup.isReady else { return NSApp.showSettings() }
+        send(folder, start.written)
+    }
+
+    // MARK: Projects
+
+    private var projects: some View {
+        VStack(spacing: 2) {
+            ForEach(start.projects, id: \.self) { folder in
+                StartRow(
+                    icon: "folder.fill",
+                    tint: Color(nsColor: Projects.colors[Projects.color(of: folder)].color),
+                    title: folder.lastPathComponent, detail: Self.place(of: folder),
+                    chosen: folder == start.folder
+                ) { choose(folder) }
+                .help(folder.path(percentEncoded: false))
+            }
+            StartRow(
+                icon: "folder.badge.plus",
+                title: start.projects.isEmpty ? "Open a Folder…" : "Another Folder…",
+                detail: "or drop one anywhere here",
+                hint: start.folder == nil ? "↩" : "⌘O",
+                action: chooseFolder)
+        }
+    }
+
+    /// The folder a project is in, from the user's own.
+    private static func place(of folder: URL) -> String {
+        (folder.deletingLastPathComponent().path(percentEncoded: false) as NSString)
+            .abbreviatingWithTildeInPath
+    }
+
+    /// Goes to a project, or has what is written be for it.
+    private func choose(_ folder: URL) {
+        invalidDrop = false
+        if start.written.isEmpty { return open(folder) }
+        start.pick(folder)
+        start.calls += 1
     }
 
     private func chooseFolder() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.canCreateDirectories = true
-        panel.message = "Choose the project to work in, or create a new folder."
-        panel.prompt = "Choose Folder"
-        panel.directoryURL = start.folder
-        if panel.runModal() == .OK { start.folder = panel.url; invalidDrop = false }
-        writing = true
-    }
-
-    private func settings() {
-        NSApp.sendAction(#selector(AppDelegate.showSettings(_:)), to: nil, from: nil)
+        if let folder = Projects.choose() { choose(folder) }
     }
 }
