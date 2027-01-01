@@ -150,6 +150,50 @@ tag against `Cargo.toml`, builds Apple Silicon macOS and x86-64/ARM64
 Linux binaries, and publishes the GitHub release used by
 `https://dwim.sh/install.sh`.
 
+### The Mac app
+
+The app is published on its own, as a disk image signed with a Developer
+ID and notarized by Apple. It cannot be in the Mac App Store: an app there
+has to be in the App Sandbox, where it could not run the user's own
+compilers and tests or confine the agent with `sandbox-exec`.
+
+Once, on the Mac that publishes:
+
+1. Join the [Apple Developer Program](https://developer.apple.com/programs/).
+   Its Account Holder creates a **Developer ID Application** certificate
+   and adds it to the keychain. `security find-identity -v -p codesigning`
+   shows its name. Keep a backup of its private key.
+2. Make an app-specific password at <https://account.apple.com> and keep
+   it in the keychain, where `dwim` is the name of the profile. It asks for
+   the password:
+
+   ```
+   xcrun notarytool store-credentials dwim --apple-id EMAIL --team-id TEAM
+   ```
+
+For each release, set the version in `desktop/core/Cargo.toml`, which is
+the app's too and has to go up, run `cargo update --workspace`, commit, and:
+
+```
+DWIM_SIGN_IDENTITY="Developer ID Application: NAME (TEAM)" \
+DWIM_NOTARY_PROFILE=dwim make mac-dist
+```
+
+It leaves `target/Dwim-<version>.dmg` and its checksum. Before publishing,
+download the image with a browser on another Mac, or a new account, and go
+through [`desktop/mac/TRYING.md`](desktop/mac/TRYING.md): a file that was
+not downloaded is not checked by Gatekeeper. Without the two variables,
+`make mac-dist` makes an image that is only to try on this Mac.
+
+The bundle identifier, `sh.dwim.desktop`, is what macOS keeps settings and
+permissions by: it does not change once the app is published.
+
+The icon is drawn from the layers in `desktop/mac/Icon`. They are 1024
+points, to the edges and without the rounded shape, as Apple's
+[guidelines](https://developer.apple.com/design/human-interface-guidelines/app-icons)
+ask, so Icon Composer can take them for the dark and tinted icons of
+macOS 26. That needs Xcode and is not done yet.
+
 ## Maintenance
 
 Two agent skills help keep the codebase easy for both people and agents

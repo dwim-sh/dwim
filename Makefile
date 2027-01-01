@@ -62,6 +62,9 @@ help:
 	@echo '              against the specs with difftest'
 	@echo '  specs     - Check the Lean specs: examples and proofs'
 	@echo '  coverage-<subject> - Line coverage of a test (test, compaction, read)'
+	@echo '  mac       - Build the Mac app in target/Dwim.app'
+	@echo '  mac-test  - Test the Mac app; mac-fmt checks its format'
+	@echo '  mac-dist  - Make the disk image of the Mac app to publish'
 	@echo '  site      - Build the Lean specs as a web site'
 	@echo '  clean     - Remove build artifacts'
 
@@ -137,18 +140,17 @@ clean:
 
 .PHONY: help all install uninstall test check fmt clippy specs site clean FORCE
 
-# The desktop app for the Mac, with the core in it. It needs only the
-# command line tools, not Xcode.
-MAC_APP := target/Dwim.app
-.PHONY: mac mac-test
+# The desktop app for the Mac, with the core in it. `mac` is to work on it
+# and `mac-dist` makes the disk image to publish.
+.PHONY: mac mac-dist mac-test mac-fmt
 mac:
-	cargo build --release --locked -p dwim-desktop
-	swift build -c release --package-path desktop/mac
-	rm -rf $(MAC_APP)
-	mkdir -p $(MAC_APP)/Contents/MacOS
-	cp desktop/mac/Info.plist $(MAC_APP)/Contents/
-	cp desktop/mac/.build/release/Dwim target/release/dwim-desktop $(MAC_APP)/Contents/MacOS/
-	codesign --force --deep --sign - $(MAC_APP)
+	$(Q)scripts/mac-app
+
+mac-dist:
+	$(Q)scripts/mac-dist
+
+mac-fmt:
+	$(Q)cd desktop/mac && xcrun swift-format lint --strict --recursive App Client Code Icon Map Tests Theme
 
 # Without Xcode, Swift has to be told where its testing library is.
 TOOLS := $(shell xcode-select -p 2>/dev/null)/Library/Developer

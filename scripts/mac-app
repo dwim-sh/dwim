@@ -1,0 +1,72 @@
+#!/bin/sh
+# Builds the Mac app and puts it together in target/Dwim.app:
+#
+#     scripts/mac-app              # to work on it, signed for this Mac only
+#     scripts/mac-app --published  # to give to others; see scripts/mac-dist
+#
+# A published app is signed with the certificate that DWIM_SIGN_IDENTITY
+# names, has nothing in it of who built it, and leaves out what drives the
+# app for tests. Both have the hardened runtime, which Apple asks of a
+# published one, so that what it forbids is seen while working on the app.
+# It needs only the command line tools, not Xcode.
+
+set -eu
+
+cd "$(dirname "$0")/.."
+app=target/Dwim.app
+identity="${DWIM_SIGN_IDENTITY:--}"
+
+# The oldest macOS in Info.plist, for the core as well.
+MACOSX_DEPLOYMENT_TARGET="$(plutil -extract LSMinimumSystemVersion raw desktop/mac/Info.plist)"
+export MACOSX_DEPLOYMENT_TARGET
+
+case "${1-}" in
+--published)
+    # Messages of a panic name the files of the crates, which are in the
+    # home directory. The last rule that matches decides.
+    RUSTFLAGS="--remap-path-prefix=$HOME=/home --remap-path-prefix=$PWD=/dwim"
+    export RUSTFLAGS
+    rust=target/published swift=target/published/swift
+    cargo build --release --locked -p dwim-desktop --target-dir "$rust"
+    swift build -c release --package-path desktop/mac --scratch-path "$swift" -Xswiftc -DPUBLISHED
+    ;;
+"")
+    rust=target swift=desktop/mac/.build
+    cargo build --release --locked -p dwim-desktop
+    swift build -c release --package-path desktop/mac
+    ;;
+*)
+    echo "usage: scripts/mac-app [--published]" >&2
+    exit 1
+    ;;
+esac
+
+icon=target/Dwim.icns
+if [ ! -e $icon ] || [ -n "$(find desktop/mac/Icon -newer $icon)" ]; then
+    swift desktop/mac/Icon/draw.swift $icon
+fi
+
+rm -rf $app
+mkdir -p $app/Contents/MacOS $app/Contents/Resources
+cp "$rust/release/dwim-desktop" "$swift/release/Dwim" $app/Contents/MacOS/
+cp $icon $app/Contents/Resources/
+scripts/mac-licenses > $app/Contents/Resources/Acknowledgements.txt
+
+version="$(sed -n '/^\[package\]/,/^\[/ s/^version = "\(.*\)"$/\1/p' desktop/core/Cargo.toml)"
+cp desktop/mac/Info.plist $app/Contents/
+plutil -insert CFBundleShortVersionString -string "$version" $app/Contents/Info.plist
+plutil -insert CFBundleVersion -string "$version" $app/Contents/Info.plist
+
+if [ "${1-}" = --published ]; then
+    strip -S $app/Contents/MacOS/*
+fi
+
+# Apple's servers attest when a published app was signed; they do not for
+# one that is signed without a certificate.
+timestamp=--timestamp
+[ "$identity" != - ] || timestamp=--timestamp=none
+# From the inside out, as Apple asks, and not with --deep.
+codesign --force --options runtime $timestamp --sign "$identity" \
+    --identifier sh.dwim.desktop.core $app/Contents/MacOS/dwim-desktop
+codesign --force --options runtime $timestamp --sign "$identity" $app
+codesign --verify --deep --strict $app

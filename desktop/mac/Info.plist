@@ -1,8 +1,15 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- scripts/mac-app adds the version, which is in desktop/core/Cargo.toml. -->
 <plist version="1.0">
 <dict>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
 	<key>CFBundleExecutable</key>
+	<string>Dwim</string>
+	<key>CFBundleIconFile</key>
 	<string>Dwim</string>
 	<key>CFBundleIdentifier</key>
 	<string>sh.dwim.desktop</string>
@@ -10,18 +17,28 @@
 	<string>Dwim</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
-	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
-	<key>CFBundleVersion</key>
-	<string>1</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.developer-tools</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>15.0</string>
-	<key>NSLocalNetworkUsageDescription</key>
-	<string>To reach a model that runs on another computer in your network.</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright © 2026 Pekka Enberg and dwim authors. MIT License.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>To reach a model that runs on another computer in your network.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>To open a project that is on your desktop.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>To open a project that is in your Documents folder.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>To open a project that is in your Downloads folder.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>To open a project that is on a network volume.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>To open a project that is on a removable volume.</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>

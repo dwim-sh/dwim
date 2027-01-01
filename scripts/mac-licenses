@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Prints the licenses of what the Mac app is made of: dwim, what it took
+from other projects, the Rust standard library and every crate in the core.
+Their licenses ask that the text goes with each copy of the app.
+
+    scripts/mac-licenses > Acknowledgements.txt
+"""
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+TARGET = "aarch64-apple-darwin"
+NAMES = ("license", "licence", "copying", "notice", "unlicense", "copyright")
+
+
+def run(*command):
+    return subprocess.run(command, cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True).stdout
+
+
+def texts(directory):
+    """The license files at the top of `directory`."""
+    return [
+        path.read_text(errors="replace").strip()
+        for path in sorted(directory.iterdir())
+        if path.is_file() and path.name.lower().startswith(NAMES)
+    ]
+
+
+def linked():
+    """The crates that end up in the program, without those that build it."""
+    tree = run("cargo", "tree", "--locked", "-p", "dwim-desktop", "-e", "normal",
+               "--target", TARGET, "--prefix", "none", "-f", "{p}")
+    used = {tuple(line.split()[:2]) for line in tree.splitlines() if line}
+    metadata = json.loads(run("cargo", "metadata", "--locked", "--format-version", "1",
+                              "--filter-platform", TARGET))
+    return sorted(
+        (package for package in metadata["packages"]
+         if package["source"] and (package["name"], "v" + package["version"]) in used),
+        key=lambda package: package["name"])
+
+
+def main():
+    sections = [("dwim", (ROOT / "LICENSE.md").read_text().strip())]
+    for path in sorted((ROOT / "licenses").iterdir()):
+        sections.append((path.stem, path.read_text().strip()))
+
+    rust = Path(run("rustc", "--print", "sysroot").strip()) / "share/doc/rust/licenses"
+    mit = (rust / "MIT.txt").read_text().strip().replace("Copyright (c) <year> <copyright holders>\n\n", "")
+    sections.append(("The Rust standard library, MIT OR Apache-2.0, https://github.com/rust-lang/rust",
+                     "Copyright The Rust Project Contributors\n\n" + mit))
+
+    for package in linked():
+        found = texts(Path(package["manifest_path"]).parent)
+        if not found:
+            # Some say which license they have without a copy of it.
+            if "MIT" not in package["license"]:
+                sys.exit(f"{package['name']} comes without the text of its license, {package['license']}")
+            found = ["Copyright " + (", ".join(package["authors"]) or f"the {package['name']} authors"), mit]
+        about = [f"{package['name']} {package['version']}", package["license"], package["repository"]]
+        sections.append((", ".join(filter(None, about)), "\n\n".join(found)))
+
+    # Many crates have the very same text: it is given once and then named.
+    first = {}
+    for title, text in sections:
+        if text and text in first:
+            text = f"The same text as for {first[text]}."
+        elif text:
+            first[text] = title.split(",")[0]
+        print("=" * 72, title, "=" * 72, "", text, "", sep="\n")
+
+
+main()

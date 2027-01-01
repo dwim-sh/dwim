@@ -1,0 +1,83 @@
+#!/bin/sh
+# Makes the disk image that people download: builds the app, signs it, has
+# Apple notarize it, and staples Apple's answer to it, so that it opens on
+# a Mac that is offline.
+#
+#     DWIM_SIGN_IDENTITY="Developer ID Application: NAME (TEAM)" \
+#     DWIM_NOTARY_PROFILE=dwim scripts/mac-dist
+#
+# CONTRIBUTING.md says how to get the two. Without them the image is made
+# all the same, to try, and macOS refuses it on other Macs.
+
+set -eu
+
+fail() {
+    printf 'mac-dist: %s\n' "$1" >&2
+    exit 1
+}
+
+cd "$(dirname "$0")/.."
+app=target/Dwim.app
+identity="${DWIM_SIGN_IDENTITY:-}"
+profile="${DWIM_NOTARY_PROFILE:-}"
+
+[ "$(uname -m)" = arm64 ] || fail "the app is for Apple silicon; build it there"
+if [ -n "$identity" ]; then
+    [ -n "$profile" ] || fail "DWIM_NOTARY_PROFILE is not set"
+    case "$identity" in
+    "Developer ID Application: "*) ;;
+    *) fail "Apple notarizes only what a 'Developer ID Application' certificate signed" ;;
+    esac
+    security find-identity -v -p codesigning | grep -qF "\"$identity\"" ||
+        fail "the keychain has no certificate '$identity'"
+    [ -z "$(git status --porcelain)" ] || fail "the working tree has changes; commit them first"
+fi
+
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+
+# Sends $1 to Apple, and shows what it found if it did not accept it.
+notarize() {
+    xcrun notarytool submit "$1" --keychain-profile "$profile" --wait \
+        --output-format plist > "$scratch/answer.plist" || {
+        cat "$scratch/answer.plist" >&2
+        fail "$1 could not be sent to Apple"
+    }
+    [ "$(plutil -extract status raw "$scratch/answer.plist")" = Accepted ] || {
+        xcrun notarytool log "$(plutil -extract id raw "$scratch/answer.plist")" \
+            --keychain-profile "$profile" >&2
+        fail "Apple did not accept $1"
+    }
+}
+
+scripts/mac-app --published
+
+# Nothing that is published names who built it.
+for file in $app/Contents/MacOS/*; do
+    ! strings -a "$file" | grep -qF "$HOME" || fail "$file has paths of $HOME in it"
+done
+
+if [ -n "$identity" ]; then
+    ditto -c -k --keepParent $app "$scratch/Dwim.zip"
+    notarize "$scratch/Dwim.zip"
+    xcrun stapler staple $app
+fi
+
+version="$(plutil -extract CFBundleShortVersionString raw $app/Contents/Info.plist)"
+image="target/Dwim-$version.dmg"
+mkdir "$scratch/image"
+ditto $app "$scratch/image/Dwim.app"
+ln -s /Applications "$scratch/image/Applications"
+hdiutil create -quiet -ov -volname Dwim -srcfolder "$scratch/image" -fs HFS+ -format UDZO "$image"
+
+if [ -z "$identity" ]; then
+    echo "Made $image, NOT signed or notarized: it is only to try on this Mac."
+    exit
+fi
+codesign --force --timestamp --sign "$identity" "$image"
+notarize "$image"
+xcrun stapler staple "$image"
+spctl --assess --type open --context context:primary-signature "$image"
+spctl --assess --type execute $app
+(cd target && shasum -a 256 "Dwim-$version.dmg" > "Dwim-$version.dmg.sha256")
+echo "Made $image, notarized and ready to publish."

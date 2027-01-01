@@ -29,10 +29,12 @@ Installing, GPU drivers, the weights, and the server are in
 - **Format**: `cargo fmt --check`
 - **`desktop/`**: `cargo clippy -p dwim-desktop --all-targets -- -D warnings`
   and `cargo test -p dwim-desktop`; on a Mac, `make mac` builds
-  `target/Dwim.app` and `make mac-test` tests it. `Dwim --measure DIR`,
-  the program in the app, moves over a project's map and prints how long
-  its frames took: they have 8 ms. `Dwim --rehearse DIR TEXT PICTURES`
-  asks the agent for `TEXT` in the project and leaves a picture of the
+  `target/Dwim.app`, `make mac-test` tests it and `make mac-fmt` checks
+  its format. `make mac-dist` makes the disk image to publish, without
+  what is in `App/Driving`. `Dwim --measure DIR`, the program in the
+  app, moves over a project's map and prints how long its frames took:
+  they have 8 ms. `Dwim --rehearse DIR TEXT PICTURES` asks the agent for
+  `TEXT` in the project, which it changes, and leaves a picture of the
   window a second.
 - **Code against its Lean spec**: `make difftest-compaction`,
   `make difftest-read`
@@ -107,7 +109,7 @@ are the binaries.
   the drawing: `project` (parts, files, links and changes, from the files
   and git; a file in `languages/` for each language links are read from),
   `work` (the agent, in a copy of the project that it cannot write outside
-  of, and what it did kept or discarded), `themes`, `sys`, and `bridge`,
+  of, and what it did put in the project once it is done), `themes`, `sys`, and `bridge`,
   the messages to the apps: `project` and `work` do not know of each
   other, and git is never run on the copy's own `.git`. `mac/` is the Mac's
   app in Swift: `Map` draws, with a file in `Layers/` for each thing drawn
