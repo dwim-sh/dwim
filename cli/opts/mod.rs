@@ -1,6 +1,6 @@
 mod help;
 
-use std::{env, path::PathBuf, time::Duration};
+use std::{env, io, path::PathBuf, time::Duration};
 
 use argh::{EarlyExit, FromArgs};
 use dwim::{
@@ -12,7 +12,7 @@ use dwim::{
 
 use crate::{
     config::Config,
-    session::{self, Settings},
+    session::{self, Engine, Places, Settings},
 };
 
 /// A coding agent at the command line
@@ -79,6 +79,10 @@ pub struct Opts {
     /// (/verbose toggles)
     #[argh(switch)]
     pub thinking: bool,
+
+    /// open the GTK interface (requires a build with --features gtk)
+    #[argh(switch)]
+    pub gtk: bool,
 
     /// most tokens the model may think at a time before it is made to act,
     /// or 0 for no limit (default: 2048)
@@ -162,7 +166,7 @@ impl Opts {
     /// `/model` last picked, where it picked it, if they name neither a
     /// model nor a provider. A command that runs the model only on this
     /// machine takes a kept pick only when it was picked there.
-    pub fn settings(&self, command: &Command, config: &Config) -> Settings {
+    pub fn settings(&self, command: &Command, config: &Config) -> io::Result<Settings> {
         let kept = match (self.model, self.provider) {
             (None, None) => {
                 session::kept(config).filter(|&(kind, _)| command.is_session() || kind.is_local())
@@ -173,7 +177,12 @@ impl Opts {
             .model
             .or(kept.map(|(_, model)| model))
             .unwrap_or_default();
-        Settings {
+        Ok(Settings {
+            dir: env::current_dir()?,
+            engine: Engine::Server {
+                program: env::current_exe()?,
+            },
+            places: Places::default(),
             model,
             model_given: self.model.is_some(),
             provider: self.provider.or(kept.map(|(provider, _)| provider)),
@@ -192,7 +201,9 @@ impl Opts {
             tools: self.tools,
             time_limit: self.time_limit.map(Duration::from_secs),
             served: None,
-        }
+            custom: Vec::new(),
+            instructions: None,
+        })
     }
 
     /// What the options ask dwim to do. A switch that does something
@@ -209,6 +220,8 @@ impl Opts {
             Command::Bench
         } else if self.serve {
             Command::Serve
+        } else if self.gtk {
+            Command::Gtk(prompt.to_string())
         } else if prompt.is_empty() {
             Command::Shell
         } else {
@@ -229,6 +242,8 @@ pub enum Command {
     Serve,
     /// Start an interactive session.
     Shell,
+    /// Start the graphical interface, optionally with an initial prompt.
+    Gtk(String),
     /// Answer a prompt without the shell.
     Once(String),
 }
@@ -237,7 +252,7 @@ impl Command {
     /// Whether the command runs a conversation with the model, which
     /// starts on what `/model` last picked, wherever it runs.
     pub fn is_session(&self) -> bool {
-        matches!(self, Command::Shell | Command::Once(_))
+        matches!(self, Command::Shell | Command::Gtk(_) | Command::Once(_))
     }
 }
 
@@ -333,7 +348,7 @@ mod tests {
 
     fn settings(args: &[&str], config: &Config) -> Settings {
         let opts = Opts::from_args(&["dwim"], args).unwrap();
-        opts.settings(&opts.command(), config)
+        opts.settings(&opts.command(), config).unwrap()
     }
 
     #[test]

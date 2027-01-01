@@ -2,6 +2,7 @@
 #
 #   make install                     # in ~/.local
 #   make install PREFIX=/usr/local   # system-wide, which may need sudo
+#   make install GTK=0               # without the optional GTK interface
 #
 # `make` builds as you, so `make && sudo make install PREFIX=/usr/local`
 # builds nothing as root.
@@ -15,10 +16,18 @@ PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
 MANDIR ?= $(PREFIX)/share/man
 CHECK_JOBS ?= $(shell getconf _NPROCESSORS_ONLN)
+PKG_CONFIG ?= pkg-config
+
+# Build the desktop interface when GTK's development libraries are here.
+# GTK=0 leaves it out; GTK=1 requires it even if the probe fails.
+GTK ?= $(shell $(PKG_CONFIG) --exists gtk4 >/dev/null 2>&1 && echo 1 || echo 0)
+GTK_ENABLED := $(GTK)
+CARGO_FEATURES = $(if $(filter 1,$(GTK_ENABLED)),--features gtk)
 
 BINARY = target/release/dwim
-SOURCES = Cargo.toml Cargo.lock rust-toolchain.toml build.rs lib.rs \
-	$(wildcard */*.rs */*/*.rs */*/*/*.rs gpu/*/kernels/*)
+BUILD_CONFIG = target/release/.dwim-build
+SOURCES = Makefile Cargo.toml Cargo.lock rust-toolchain.toml build.rs lib.rs \
+	$(wildcard */*.rs */*/*.rs */*/*/*.rs ui/gtk/*.css gpu/*/kernels/*)
 
 # $(Q) hides a command, and $(call msg,VERB,what) announces it. With V=1
 # the command is shown instead; with `make -s` nothing is.
@@ -35,23 +44,35 @@ endif
 
 all: $(BINARY)
 
+# The record is written after the binary, so a build outside make also
+# causes Cargo to check the features again. An unchanged `make install`
+# still needs no Cargo invocation, including after `make` before sudo.
+ifneq ($(shell test $(BUILD_CONFIG) -nt $(BINARY) && cat $(BUILD_CONFIG)),gtk=$(GTK_ENABLED))
+$(BINARY): FORCE
+endif
+
 # Brief documentation of the targets, shown by `make help`.
 help:
 	@echo '  all       - Build the binary (release)'
 	@echo '  install   - Install the binary and the man page under PREFIX'
+	@echo '              GTK is detected automatically; GTK=0 disables it'
 	@echo '  uninstall - Remove what `make install` installed'
 	@echo '  test      - Run the test suite with nextest, then the doc tests'
 	@echo '  check     - Check the format, lints, tests, Lean specs, and the code'
 	@echo '              against the specs with difftest'
 	@echo '  specs     - Check the Lean specs: examples and proofs'
 	@echo '  coverage-<subject> - Line coverage of a test (test, compaction, read)'
+	@echo '  mac       - Build the Mac app in target/Dwim.app'
+	@echo '  mac-test  - Test the Mac app; mac-fmt checks its format'
+	@echo '  mac-dist  - Make the disk image of the Mac app to publish'
 	@echo '  site      - Build the Lean specs as a web site'
 	@echo '  clean     - Remove build artifacts'
 
 $(BINARY): $(SOURCES)
 	$(call msg,CARGO,$@)
-	$(Q)cargo build --release --locked
+	$(Q)cargo build --release --locked $(CARGO_FEATURES)
 	$(Q)touch $@
+	$(Q)printf 'gtk=%s\n' '$(GTK_ENABLED)' > $(BUILD_CONFIG)
 
 install: all
 	$(call msg,INSTALL,$(DESTDIR)$(BINDIR)/dwim)
@@ -117,4 +138,24 @@ clean:
 	$(call msg,CLEAN,target)
 	$(Q)cargo clean
 
-.PHONY: help all install uninstall test check fmt clippy specs site clean
+.PHONY: help all install uninstall test check fmt clippy specs site clean FORCE
+
+# The desktop app for the Mac, with the core in it. `mac` is to work on it
+# and `mac-dist` makes the disk image to publish.
+.PHONY: mac mac-dist mac-test mac-fmt
+mac:
+	$(Q)scripts/mac-app
+
+mac-dist:
+	$(Q)scripts/mac-dist
+
+mac-fmt:
+	$(Q)cd desktop/mac && xcrun swift-format lint --strict --recursive App Client Code Icon Map Tests Theme
+
+# Without Xcode, Swift has to be told where its testing library is.
+TOOLS := $(shell xcode-select -p 2>/dev/null)/Library/Developer
+mac-test:
+	swift test --package-path desktop/mac -Xswiftc -F$(TOOLS)/Frameworks \
+		-Xlinker -F$(TOOLS)/Frameworks \
+		-Xlinker -rpath -Xlinker $(TOOLS)/Frameworks \
+		-Xlinker -rpath -Xlinker $(TOOLS)/usr/lib

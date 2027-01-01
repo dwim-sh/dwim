@@ -59,6 +59,53 @@ pub struct Served {
     pub warning: Option<&'static str>,
 }
 
+/// Lists choices before signing in. Only the key supplied for this address
+/// may go to it. Discovery does not generate a completion.
+pub fn discover(address: &Address, key: Option<&str>) -> Result<Vec<String>, String> {
+    let base = address.base();
+    let host = base
+        .strip_prefix("https://")
+        .or_else(|| base.strip_prefix("http://"));
+    if host.is_none_or(|s| s.starts_with('/')) || base.contains(['@', '?', '#']) {
+        return Err(
+            "Enter an http:// or https:// server address without credentials or a query.".into(),
+        );
+    }
+    let agent: Agent = Agent::config_builder()
+        .timeout_global(Some(ASKING))
+        .max_redirects(0)
+        .build()
+        .into();
+    let mut request = agent.get(format!("{base}/models"));
+    if let Some(key) = key {
+        request = request.header("Authorization", format!("Bearer {key}"));
+    }
+    let mut response = request.call().map_err(|error| match error {
+        ureq::Error::StatusCode(401 | 403) => "Check the API key for this server.".to_string(),
+        _ => format!("Could not list models at {base}/models. Check the address and server."),
+    })?;
+    let list: Value = response
+        .body_mut()
+        .read_to_string()
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .ok_or("Expected a JSON model list. Check the server’s API base URL.")?;
+    let mut names: Vec<_> = list["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry["id"].as_str())
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
+    names.sort();
+    names.dedup();
+    if names.is_empty() {
+        return Err("No models found. Load a model on the server and try again.".into());
+    }
+    Ok(names)
+}
+
 /// Asks the server at `address` what it serves.
 pub fn served(address: &Address) -> Served {
     let key = keys::stored(Kind::Endpoint);

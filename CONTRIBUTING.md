@@ -15,6 +15,14 @@ tests, commits, and pull requests are in [`AGENTS.md`](AGENTS.md), which
   into `~/.local`; `make install PREFIX=/usr/local` installs system-wide
   (may need `sudo`); `make uninstall` removes what `make install` put
   there.
+- **GTK interface**: optional, in `ui/gtk`. With GTK 4's development
+  libraries installed, `make install` finds them with `pkg-config` and
+  includes it; `GTK=0` leaves it out. For development, build with
+  `cargo build --features gtk` and run `./target/debug/dwim --gtk`. Its
+  widget tests need a display: `xvfb-run -a cargo test --features gtk
+  ui::gtk` on Linux without one.
+- **Mac app**: `make mac` builds `target/Dwim.app`. See
+  [desktop/mac/TRYING.md](desktop/mac/TRYING.md) for testing.
 - **GPUs**: Metal on macOS; elsewhere an NVIDIA driver with the CUDA
   toolkit's NVRTC library (tried first), or Vulkan 1.1 with
   `VK_KHR_push_descriptor`. `--device cuda` or `--device vulkan` insists
@@ -46,7 +54,8 @@ side is `server`, `inference`, and `gpu`. Neither side imports the other:
 a provider reaches the `dwim` server over a Unix socket, so the agent
 builds and runs without the transformer or a GPU. `model` is what both
 sides know of the model (the chat format, the tokenizer, its size), `sys`
-is what is asked of the operating system, and `cli` puts it all together.
+is what is asked of the operating system, and `agent` puts it all
+together, for `ui`, `cli`, and any program that has the library in it.
 
 Every arrow points down, and a new import should too. A module does not
 import one above it or beside it, and `model` imports nothing but `sys`.

@@ -27,6 +27,10 @@ Installing, GPU drivers, the weights, and the server are in
 - **One test**: `cargo test <name>`
 - **Lint**: `cargo clippy --all-targets -- -D warnings`
 - **Format**: `cargo fmt --check`
+- **Desktop core**: `cargo clippy -p dwim-desktop --all-targets -- -D warnings`
+  and `cargo test -p dwim-desktop`.
+- **Mac app**: `make mac`, `make mac-test`, `make mac-fmt`. See
+  `desktop/mac/TRYING.md` for running the app.
 - **Code against its Lean spec**: `make difftest-compaction`,
   `make difftest-read`
 
@@ -73,8 +77,12 @@ are the binaries.
 
 - `cli/` - the `dwim` command: options, and a module in `cmd/` for each
   thing it does
+- `agent/` - an agent put together, for every interface and for a program
+  that has the library in it: `Settings`, where the model runs, `Agent`,
+  and `engine`, the model loaded in the program
 - `ui/` - what the interfaces share (config, session settings, the
-  worker thread), and `tui/`, the terminal shell
+  worker thread), and `tui/`, the terminal shell, and `gtk/`, the desktop
+  interface built with `--features gtk`
 - `harness/` - the agent: system prompt (includes this file), tool loop,
   plan, compaction, thinking budget, transcript
 - `providers/` - where a session's model runs: `dwim/` is the local
@@ -92,6 +100,12 @@ are the binaries.
   `vulkan` (WGSL kernels, compiled by `build.rs`) and `metal`
 - `sys/` - what is asked of the operating system: `darwin/`, `linux/`,
   and `unix/` for what both do the same way
+- `desktop/core/` - the `dwim-desktop` crate. `project` reads files, links
+  and changes. `work` runs the agent in an isolated copy and brings back
+  completed changes. Only `bridge` connects the two. Never run git on
+  the copy's own `.git`.
+- `desktop/mac/` - the Swift app. `App` owns the windows, `Map` draws the
+  project, `Code` shows files and `Client` talks to the core.
 - `specs/` - Lean specs, a file for each Rust file they specify
 - `evals/` - the benchmark runners
 - `third_party/` - references to read, not built

@@ -66,14 +66,14 @@ struct Pending {
 impl Transcript {
     /// The session's transcript, opened before anything else so that a file
     /// it cannot be written to is found out at once: in `path`, if the
-    /// options name one, or in a new file in the working directory's folder
-    /// of the user's state directory (`~/.local/state`, or on macOS, where
+    /// options name one, or in a new file in the folder for `dir`, the
+    /// directory the agent works in, of the user's state directory (`~/.local/state`, or on macOS, where
     /// there is none, `~/Library/Application Support`), out of the agent's
     /// sight; and where that cannot be written, in the same folder of the
     /// temporary directory, with a warning. A compaction removes turns on
     /// the grounds that the transcript keeps them, so the session goes on
     /// without one only if neither can be written.
-    pub fn open(path: Option<&Path>) -> io::Result<Self> {
+    pub fn open(path: Option<&Path>, dir: &Path) -> io::Result<Self> {
         if let Some(path) = path {
             return Self::create(path).map_err(|e| {
                 io::Error::other(format!(
@@ -84,7 +84,7 @@ impl Transcript {
         }
         let file = Path::new("dwim")
             .join("projects")
-            .join(project(&env::current_dir()?))
+            .join(project(dir))
             .join(Self::name());
         let dirs = sys::dirs::state().into_iter().chain([env::temp_dir()]);
         Ok(Self::create_first(dirs.map(|dir| dir.join(&file))))

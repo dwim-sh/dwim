@@ -18,7 +18,7 @@ use crate::{
     },
 };
 
-pub use probe::{Address, Served, recognize, served};
+pub use probe::{Address, Served, discover, recognize, served};
 
 /// Dialect for a user-run chat completions server (such as llama.cpp or vLLM).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -380,6 +380,8 @@ mod tests {
                 model,
                 None,
                 crate::tools::Toolset::Separate,
+                &[],
+                None,
             ),
             turns: vec![Turn::User(message.to_string())],
         }
@@ -419,6 +421,8 @@ mod tests {
             model,
             None,
             crate::tools::Toolset::Separate,
+            &[],
+            None,
         );
         let mut session = Conversation::new(provider);
         session.start(&system, |_, _| {}).unwrap();

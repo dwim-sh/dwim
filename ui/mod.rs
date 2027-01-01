@@ -1,8 +1,11 @@
 //! User interfaces and the session they share.
 
 pub mod config;
+#[cfg(feature = "gtk")]
+pub mod gtk;
 pub mod report;
 pub mod session;
+#[cfg(feature = "cli")]
 pub mod tui;
 pub mod units;
 pub mod worker;

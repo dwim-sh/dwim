@@ -13,7 +13,6 @@ mod view;
 mod welcome;
 
 use std::{
-    env,
     error::Error,
     mem,
     path::{Path, PathBuf},
@@ -75,7 +74,7 @@ pub fn run(
     verbose: bool,
     transcript: Option<&Path>,
 ) -> Result<(), Box<dyn Error>> {
-    let log = Transcript::open(transcript)?;
+    let log = Transcript::open(transcript, &settings.dir)?;
     let transcript = log.path().map(Path::to_path_buf);
     // The user's own server is asked what it serves, unless the command
     // line named the model, and what it said is shown in the conversation.
@@ -92,8 +91,8 @@ pub fn run(
     let thinking_budget = settings.thinking_budget;
     let served = settings.served.as_ref().and_then(|served| served.model);
     let shell = settings.shell.clone();
+    let cwd = settings.dir.clone();
     let worker = Worker::spawn(settings, log, first_run);
-    let cwd = env::current_dir().unwrap_or_default();
     // The terminal is titled with the directory's name, which tells one
     // session from another on a row of tabs.
     let place = match cwd.file_name() {
@@ -2031,7 +2030,7 @@ impl App {
             Event::Output(output)
                 if (self.call == "plan" || self.call == "done")
                     && !output.starts_with("error:") => {}
-            Event::Call { name, detail } => {
+            Event::Call { name, detail, .. } => {
                 self.finish();
                 self.work.call(&name, &detail, self.verbose);
                 self.call = name;
@@ -2039,6 +2038,8 @@ impl App {
                 self.sync_work();
             }
             Event::Progress(progress) => self.work.progress(&progress),
+            // The code that uses them is shown.
+            Event::Step { .. } | Event::Stepped { .. } => {}
             Event::Output(output) => {
                 if !self.work.active() {
                     self.finish();
